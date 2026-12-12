@@ -285,7 +285,7 @@ bool PrepareDX9Frame(gpu::Device& device, gpu::ImagePtr& color, gpu::ImagePtr& d
     return true;
 }
 
-void CompositeDX9Frame()
+void CompositeDX9Frame(bool preserve_background)
 {
     auto& device = *interop.device;
     auto& frame = interop.frames[interop.next_frame];
@@ -312,7 +312,11 @@ void CompositeDX9Frame()
         struct RenderState { D3DRENDERSTATETYPE type; DWORD value; };
         RenderState const states[] = {
             {D3DRS_ZENABLE, D3DZB_TRUE}, {D3DRS_ZWRITEENABLE, TRUE}, {D3DRS_ZFUNC, D3DCMP_ALWAYS},
-            {D3DRS_ALPHABLENDENABLE, FALSE}, {D3DRS_ALPHATESTENABLE, FALSE}, {D3DRS_STENCILENABLE, FALSE},
+            // Transparent fragments over the native sky have accumulated premultiplied color.
+            {D3DRS_ALPHABLENDENABLE, static_cast<DWORD>(preserve_background)},
+            {D3DRS_SRCBLEND, D3DBLEND_ONE}, {D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA},
+            {D3DRS_BLENDOP, D3DBLENDOP_ADD}, {D3DRS_SEPARATEALPHABLENDENABLE, FALSE},
+            {D3DRS_ALPHATESTENABLE, FALSE}, {D3DRS_STENCILENABLE, FALSE},
             {D3DRS_CULLMODE, D3DCULL_NONE}, {D3DRS_FILLMODE, D3DFILL_SOLID}, {D3DRS_CLIPPLANEENABLE, 0},
             {D3DRS_SCISSORTESTENABLE, FALSE}, {D3DRS_FOGENABLE, FALSE}, {D3DRS_DITHERENABLE, FALSE},
             {D3DRS_SRGBWRITEENABLE, FALSE}, {D3DRS_COLORWRITEENABLE, 0xf}, {D3DRS_MULTISAMPLEMASK, 0xffffffff}

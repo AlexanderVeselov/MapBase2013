@@ -42,6 +42,13 @@ char const* SkyRenderTask::GetName() const
 
 void SkyRenderTask::Execute(RenderTaskContext& context)
 {
+    if (context.preserve_background)
+    {
+        TransitionRenderImage(context.backend, context.backend_resources.scene_color_texture, gpu::ImageLayout::kRenderTarget);
+        context.backend.cmd_buffer->ClearImage(context.backend_resources.scene_color_texture, 0.0f, 0.0f, 0.0f, 0.0f);
+        return;
+    }
+
     TransitionRenderImage(context.backend, context.backend_resources.scene_color_texture, gpu::ImageLayout::kShaderReadWrite);
     descriptor_set_->BindImage(*context.backend_resources.scene_color_texture, 6);
     context.backend.cmd_buffer->BindPipeline(pipeline_);

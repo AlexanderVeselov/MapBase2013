@@ -14,10 +14,11 @@ class SourceTextureManager
 {
 public:
     static constexpr uint32_t kTextureLimit = 2048;
+    enum class Usage { kRaw, kSrgb, kCubemap };
     void Reset();
 
     uint32_t LoadTexture(gpu::DevicePtr const& device, gpu::CommandBuffer& cmd_buffer,
-        std::unordered_map<gpu::Image*, gpu::ImageLayout>& image_layouts, char const* texture_name, bool cubemap = false);
+        std::unordered_map<gpu::Image*, gpu::ImageLayout>& image_layouts, char const* texture_name, Usage usage = Usage::kRaw);
 
     uint32_t GetTextureCount() const;
     gpu::ImagePtr const& GetTexture(uint32_t texture_id) const;

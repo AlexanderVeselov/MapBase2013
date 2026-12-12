@@ -21,6 +21,8 @@
 #include "dlight.h"
 #include "iefx.h"
 #include "materialsystem/imaterialsystem.h"
+#include "materialsystem/materialsystem_config.h"
+#include "materialsystem/imaterialsystemhardwareconfig.h"
 #include "ivrenderview.h"
 #include "view_shared.h"
 #include "ienginevgui.h"
@@ -31,10 +33,15 @@
 #include <array>
 #include <cmath>
 #include <exception>
+#include <memory>
 #include <string>
 
 static ConVar r_shadowmaps("r_shadowmaps", "0", FCVAR_ARCHIVE,
     "Enable experimental RenderNext shadow maps for dynamic models.", true, 0.0f, true, 1.0f);
+static ConVar r_rendernext("r_rendernext", "1", 0,
+    "Use RenderNext for the main view. Set to 0 to compare against the original Source renderer.");
+static ConVar r_rendernext_taa("r_rendernext_taa", "1", FCVAR_ARCHIVE,
+    "Enable RenderNext temporal anti-aliasing (sub-pixel projection jitter and history resolve).", true, 0.0f, true, 1.0f);
 
 namespace
 {
@@ -86,11 +93,10 @@ CON_COMMAND_F(rendernext_video_options, "Open the RenderNext graphics settings."
 class RenderImpl : public RenderNext
 {
 public:
-    ~RenderImpl() { ReleaseDX9Interop(); }
     void Init() override;
     void Shutdown() override;
     void LoadLevel(char const* level_name) override;
-    bool RenderView(CViewSetup const& view_setup, float fog_max_density, bool flashlight_on) override;
+    bool RenderView(CViewSetup const& view_setup, float fog_max_density, bool flashlight_on, bool preserve_background, CClientRenderablesList const* renderables) override;
     bool DrawsEntity(IClientRenderable const* renderable) const override
     {
         return engine_adapter_.renderable_entity_adapter_.DrawsEntity(renderable);
@@ -109,9 +115,9 @@ private:
     void UpdateLightStyles();
     void UpdateDynamicLights();
     void PrepareFrame(CViewSetup const& view_setup, float fog_max_density);
-    void DrawScene();
-    void FinalizeFrame();
-    void UpdateRenderableEntities();
+    void DrawScene(bool preserve_background);
+    void FinalizeFrame(bool preserve_background);
+    void UpdateRenderableEntities(CClientRenderablesList const* renderables);
 
 private:
     SourceAdapter engine_adapter_;
@@ -143,11 +149,27 @@ private:
     Vector camera_forward_;
     VMatrix previous_view_projection_matrix_ = {};
     VMatrix current_view_projection_matrix_ = {};
+    VMatrix clip_reprojection_matrix_ = {};
+    Vector2D jitter_ndc_ = Vector2D(0.0f, 0.0f);
+    uint32_t jitter_frame_index_ = 0;
     bool has_previous_view_projection_ = false;
 };
 
 namespace
 {
+float ComputeHalton(uint32_t index, uint32_t base)
+{
+    float result = 0.0f;
+    float fraction = 1.0f;
+    while (index > 0)
+    {
+        fraction /= static_cast<float>(base);
+        result += fraction * static_cast<float>(index % base);
+        index /= base;
+    }
+    return result;
+}
+
 std::array<Vector, 8> ComputeCameraFrustumCorners(CViewSetup const& view_setup)
 {
     std::array<Vector, 8> corners = {};
@@ -210,11 +232,15 @@ void RenderImpl::Init()
 
 void RenderImpl::Shutdown()
 {
+    ready_ = false;
     if (release_callback_registered_)
     {
         materials->RemoveReleaseFunc(ReleaseDX9Interop);
         release_callback_registered_ = false;
     }
+    backend_.cmd_buffer.reset();
+    if (backend_.device)
+        backend_.device->WaitIdle();
     ClearSharedTargets();
     ReleaseDX9Interop();
 }
@@ -229,12 +255,12 @@ void RenderImpl::Initialize()
     scene_.transforms.Sync(backend_.device, *backend_.cmd_buffer);
     SnapshotCurrentTransformsAsPrevious();
     scene_.bones.Sync(backend_.device, *backend_.cmd_buffer);
+    scene_.static_colors.Sync(backend_.device, *backend_.cmd_buffer);
     scene_.ambient_cubes.Sync(backend_.device, *backend_.cmd_buffer);
     scene_.lights.Sync(backend_.device, *backend_.cmd_buffer);
     scene_.shadow_matrices.Append(MakeIdentityShadowMatrix());
     scene_.shadow_matrices.Sync(backend_.device, *backend_.cmd_buffer);
     scene_.instances.Sync(backend_.device, *backend_.cmd_buffer);
-    scene_.vertex_colors.Sync(backend_.device, *backend_.cmd_buffer);
     scene_.materials.Sync(backend_.device, *backend_.cmd_buffer);
     scene_.face_lightmaps.Sync(backend_.device, *backend_.cmd_buffer);
     UpdateLightStyles();
@@ -271,12 +297,12 @@ void RenderImpl::LoadLevel(char const* level_name)
     SyncSceneToGpu();
 }
 
-bool RenderImpl::RenderView(CViewSetup const& view_setup, float fog_max_density, bool flashlight_on)
+bool RenderImpl::RenderView(CViewSetup const& view_setup, float fog_max_density, bool flashlight_on, bool preserve_background, CClientRenderablesList const* renderables)
 {
     if (!ready_)
         return false;
 
-    if (flashlight_on)
+    if (!r_rendernext.GetBool() || flashlight_on)
     {
         // The native projected flashlight needs the legacy world and model material passes.
         if (has_previous_view_projection_)
@@ -303,10 +329,10 @@ bool RenderImpl::RenderView(CViewSetup const& view_setup, float fog_max_density,
         RefreshShadowmaps();
         UpdateLightStyles();
         UpdateDynamicLights();
-        UpdateRenderableEntities();
+        UpdateRenderableEntities(renderables);
         PrepareFrame(view_setup, fog_max_density);
-        DrawScene();
-        FinalizeFrame();
+        DrawScene(preserve_background);
+        FinalizeFrame(preserve_background);
         ClearSharedTargets();
         if (first_frame)
             DevMsg("RenderNext: composited the first frame into Source.\n");
@@ -521,7 +547,11 @@ void RenderImpl::PrepareFrame(CViewSetup const& view_setup, float fog_max_densit
         float fog_max_density;
         uint32_t dynamic_light_count;
         uint32_t directional_light_count;
-        uint32_t padding[2];
+        float linear_tone_scale;
+        uint32_t coverage_samples;
+        Vector2D jitter_ndc;
+        uint32_t fullbright;
+        float padding;
     };
 
     viewport_width_ = backend_resources_.color_texture->GetWidth();
@@ -544,6 +574,24 @@ void RenderImpl::PrepareFrame(CViewSetup const& view_setup, float fog_max_densit
     MatrixTranspose(inverse_view_projection_matrix, inverse_view_projection_matrix);
     MatrixTranspose(view_projection_matrix, current_view_projection_matrix_);
 
+    // TAA: offset the rasterized positions by a sub-pixel Halton sample. Velocity and every
+    // matrix shared with Source stay unjittered; the depth copy removes the offset again.
+    jitter_ndc_.Init(0.0f, 0.0f);
+    if (r_rendernext_taa.GetBool())
+    {
+        uint32_t sample_index = jitter_frame_index_++ % 8u + 1u;
+        jitter_ndc_.x = (ComputeHalton(sample_index, 2) - 0.5f) * 2.0f / static_cast<float>(Max(viewport_width_, 1u));
+        jitter_ndc_.y = (ComputeHalton(sample_index, 3) - 0.5f) * -2.0f / static_cast<float>(Max(viewport_height_, 1u));
+    }
+
+    // Maps current clip-space positions to the previous frame (row-vector convention like the shaders).
+    VMatrix previous_view_projection;
+    MatrixTranspose(has_previous_view_projection_ ? previous_view_projection_matrix_ : current_view_projection_matrix_,
+        previous_view_projection);
+    VMatrix clip_reprojection;
+    MatrixMultiply(previous_view_projection, inverse_view_projection_matrix.Transpose(), clip_reprojection);
+    MatrixTranspose(clip_reprojection, clip_reprojection_matrix_);
+
     CameraFrameData camera_frame_data = {};
     camera_frame_data.current_view_projection = current_view_projection_matrix_;
     camera_frame_data.previous_view_projection = has_previous_view_projection_
@@ -561,6 +609,19 @@ void RenderImpl::PrepareFrame(CViewSetup const& view_setup, float fog_max_densit
     camera_frame_data.fog_max_density = fog_max_density;
     camera_frame_data.dynamic_light_count = dynamic_light_count_;
     camera_frame_data.directional_light_count = scene_.lights.Size();
+    static ConVarRef alpha_coverage("mat_alphacoverage", true);
+    scene_.coverage_samples = alpha_coverage.IsValid() && alpha_coverage.GetBool()
+        ? (std::max)(1, materials->GetCurrentConfigForVideoCard().m_nAASamples) : 1;
+    camera_frame_data.coverage_samples = scene_.coverage_samples;
+    camera_frame_data.jitter_ndc = jitter_ndc_;
+    static ConVarRef mat_fullbright("mat_fullbright", true);
+    camera_frame_data.fullbright = mat_fullbright.IsValid() ? static_cast<uint32_t>(mat_fullbright.GetInt()) : 0u;
+    camera_frame_data.linear_tone_scale = 1.0f;
+    if (g_pMaterialSystemHardwareConfig->GetHDRType() == HDR_TYPE_INTEGER)
+    {
+        // Source applies this exposure to linear lighting before writing the 8-bit framebuffer.
+        camera_frame_data.linear_tone_scale = render_context->GetToneMappingScaleLinear().x;
+    }
 
     UploadBufferData(backend_.device, *backend_.cmd_buffer, backend_resources_.camera_staging_buffer,
         backend_resources_.camera_buffer, &camera_frame_data, sizeof(camera_frame_data));
@@ -570,14 +631,15 @@ void RenderImpl::PrepareFrame(CViewSetup const& view_setup, float fog_max_densit
     TransitionRenderImage(backend_, backend_resources_.depth_texture, gpu::ImageLayout::kRenderTarget);
 }
 
-void RenderImpl::DrawScene()
+void RenderImpl::DrawScene(bool preserve_background)
 {
     RenderTaskContext task_context{backend_, backend_resources_, scene_, current_camera_frustum_corners_,
-        viewport_width_, viewport_height_, shadowmaps_enabled_, camera_origin_, camera_forward_};
+        viewport_width_, viewport_height_, shadowmaps_enabled_, preserve_background, camera_origin_, camera_forward_,
+        &clip_reprojection_matrix_, jitter_ndc_, r_rendernext_taa.GetBool()};
     render_graph_.Execute(task_context);
 }
 
-void RenderImpl::FinalizeFrame()
+void RenderImpl::FinalizeFrame(bool preserve_background)
 {
     SnapshotCurrentTransformsAsPrevious();
     // GpuApi maps kUndefined to DX12 COMMON. Return both imports to it before the DX9 reads.
@@ -586,10 +648,10 @@ void RenderImpl::FinalizeFrame()
     SubmitRenderCommandsAndWait(backend_);
     previous_view_projection_matrix_ = current_view_projection_matrix_;
     has_previous_view_projection_ = true;
-    CompositeDX9Frame();
+    CompositeDX9Frame(preserve_background);
 }
 
-void RenderImpl::UpdateRenderableEntities()
+void RenderImpl::UpdateRenderableEntities(CClientRenderablesList const* renderables)
 {
     if (!backend_.device)
     {
@@ -602,20 +664,20 @@ void RenderImpl::UpdateRenderableEntities()
         return std::array{
             scene_.transforms.GpuBuffer()->GetSize(), scene_.instances.GpuBuffer()->GetSize(),
             scene_.bones.GpuBuffer()->GetSize(), scene_.ambient_cubes.GpuBuffer()->GetSize(),
-            scene_.vertex_colors.GpuBuffer()->GetSize(), scene_.materials.GpuBuffer()->GetSize()
+            scene_.static_colors.GpuBuffer()->GetSize(), scene_.materials.GpuBuffer()->GetSize()
         };
     };
     auto previous_buffer_sizes = draw_buffer_sizes();
     uint32_t texture_count_before_update = texture_manager_.GetTextureCount();
-    engine_adapter_.UpdateRenderableEntities(scene_, backend_.device, *backend_.cmd_buffer,
+    engine_adapter_.UpdateRenderableEntities(scene_, renderables, backend_.device, *backend_.cmd_buffer,
         backend_.image_layouts, texture_manager_, material_manager_);
     scene_.transforms.Sync(backend_.device, *backend_.cmd_buffer);
     scene_.bones.Sync(backend_.device, *backend_.cmd_buffer);
+    scene_.static_colors.Sync(backend_.device, *backend_.cmd_buffer);
     scene_.ambient_cubes.Sync(backend_.device, *backend_.cmd_buffer);
     scene_.lights.Sync(backend_.device, *backend_.cmd_buffer);
     scene_.instances.Sync(backend_.device, *backend_.cmd_buffer);
     scene_.materials.Sync(backend_.device, *backend_.cmd_buffer);
-    scene_.vertex_colors.Sync(backend_.device, *backend_.cmd_buffer);
     scene_.vertices.Sync(backend_.device, *backend_.cmd_buffer);
     scene_.indices.Sync(backend_.device, *backend_.cmd_buffer);
     uint32_t texture_count_after_update = texture_manager_.GetTextureCount();
@@ -633,15 +695,29 @@ void RenderImpl::UpdateRenderableEntities()
     }
 }
 
+static std::unique_ptr<RenderImpl> renderer;
+
 RenderNext* GetRenderNextInstance()
 {
-    static RenderImpl instance;
-    return &instance;
+    if (!renderer)
+        renderer = std::make_unique<RenderImpl>();
+    return renderer.get();
+}
+
+void DestroyRenderNextInstance()
+{
+    // The D3D12 driver joins worker threads on device destruction. Do this before DLL detach.
+    if (renderer)
+    {
+        renderer->Shutdown();
+        renderer.reset();
+    }
 }
 
 CON_COMMAND_F(reloadpipelines, "Reload render_next GPU pipelines.", FCVAR_CLIENTDLL)
 {
-    GetRenderNextInstance()->ReloadPipelines();
+    if (renderer)
+        renderer->ReloadPipelines();
 }
 
 #else
@@ -652,7 +728,7 @@ public:
     void Init() override {}
     void Shutdown() override {}
     void LoadLevel(char const* level_name) override {}
-    bool RenderView(CViewSetup const& view_setup, float fog_max_density, bool flashlight_on) override { return false; }
+    bool RenderView(CViewSetup const&, float, bool, bool, CClientRenderablesList const*) override { return false; }
     bool DrawsEntity(IClientRenderable const* renderable) const override { return false; }
     void ReloadPipelines() override {}
 };
@@ -661,6 +737,11 @@ RenderNext* GetRenderNextInstance()
 {
     static RenderNull instance;
     return &instance;
+}
+
+void DestroyRenderNextInstance()
+{
+    GetRenderNextInstance()->Shutdown();
 }
 
 #endif

@@ -373,7 +373,10 @@ void CViewRender::LevelShutdown( void )
 void CViewRender::Shutdown( void )
 {
 	if ( m_RenderNext )
-		m_RenderNext->Shutdown();
+	{
+		DestroyRenderNextInstance();
+		m_RenderNext = NULL;
+	}
 
 	m_TranslucentSingleColor.Shutdown( );
 	m_ModulateSingleColor.Shutdown( );

@@ -5,35 +5,56 @@
 #include "datacache/imdlcache.h"
 #include "engine/ivmodelinfo.h"
 #include "istudiorender.h"
+#include "filesystem.h"
+#include "gamebspfile.h"
+#include "materialsystem/hardwareverts.h"
+#include "materialsystem/imaterialsystemhardwareconfig.h"
+#include "tier1/utlbuffer.h"
+#include "materialsystem/imaterialsystem.h"
+#include "materialsystem/materialsystem_config.h"
 #include "optimize.h"
 #include "source_scene_utils.h"
+#include "source_light_adapter.h"
+#include "engine/IEngineTrace.h"
 
 #include <algorithm>
+#include <cstring>
 #include <string>
 #include <unordered_map>
 
 namespace
 {
-void ComputeStaticPropVertexColor(Vertex const& source_vertex, matrix3x4_t const& model_to_world, float out_color[3])
+void ReadColorGroups(CUtlBuffer& file, uint32_t checksum, uint32_t lod,
+    std::vector<HardwareVerts::MeshHeader_t>& groups)
 {
-    Vector world_position;
-    Vector world_normal;
-    VectorTransform(source_vertex.pos, model_to_world, world_position);
-    VectorRotate(source_vertex.normal, model_to_world, world_normal);
-    if (world_normal.Dot(world_normal) > 0.0f)
-    {
-        world_normal.NormalizeInPlace();
-    }
+    using namespace HardwareVerts;
+    size_t size = file.TellPut();
+    if (size < sizeof(FileHeader_t))
+        return;
+    auto const* header = static_cast<FileHeader_t const*>(file.Base());
+    if (header->m_nVersion != VHV_VERSION || header->m_nChecksum != checksum
+        || header->m_nVertexFlags != VERTEX_COLOR || header->m_nVertexSize != sizeof(uint32_t)
+        || header->m_nMeshes <= 0 || size_t(header->m_nMeshes) > (size - sizeof(*header)) / sizeof(MeshHeader_t))
+        return;
 
-    Vector lighting(1.0f, 1.0f, 1.0f);
-    if (engine)
+    size_t start = sizeof(*header) + header->m_nMeshes * sizeof(MeshHeader_t);
+    uint32_t remaining = header->m_nVertexes;
+    for (int i = 0; i < header->m_nMeshes; ++i)
     {
-        engine->ComputeLighting(world_position, &world_normal, true, lighting);
+        auto const& mesh = *header->pMesh(i);
+        if (mesh.m_nOffset < start || mesh.m_nOffset > size || mesh.m_nVertexes > remaining
+            || mesh.m_nVertexes > (size - mesh.m_nOffset) / sizeof(uint32_t))
+        {
+            groups.clear();
+            return;
+        }
+        start = mesh.m_nOffset + mesh.m_nVertexes * sizeof(uint32_t);
+        remaining -= mesh.m_nVertexes;
+        if (mesh.m_nLod == lod)
+            groups.push_back(mesh);
     }
-
-    out_color[0] = lighting.x;
-    out_color[1] = lighting.y;
-    out_color[2] = lighting.z;
+    if (remaining)
+        groups.clear();
 }
 
 uint32_t FindOrAddMaterial(std::unordered_map<std::string, uint32_t>& material_indices, std::string const& material_name,
@@ -56,18 +77,6 @@ uint32_t FindOrAddMaterial(std::unordered_map<std::string, uint32_t>& material_i
         material_name.c_str());
     material_indices.emplace(material_name, material_index);
     return material_index;
-}
-
-Vertex MakeStaticPropVertex(GetTriangles_Vertex_t const& source_vertex, float fallback_lightmap_u, float fallback_lightmap_v)
-{
-    Vertex vertex = {};
-    vertex.pos = source_vertex.m_Position;
-    vertex.normal = source_vertex.m_Normal;
-    vertex.uv[0] = source_vertex.m_TexCoord.x;
-    vertex.uv[1] = source_vertex.m_TexCoord.y;
-    vertex.lightmap_uv[0] = fallback_lightmap_u;
-    vertex.lightmap_uv[1] = fallback_lightmap_v;
-    return vertex;
 }
 
 Vertex MakeStudioMeshVertex(Vector const& position, Vector const& normal, Vector2D const& texcoord,
@@ -106,20 +115,6 @@ void FillStudioBoneData(mstudioboneweight_t const& bone_weights, Vertex& out_ver
     }
 }
 
-uint32_t AppendStaticPropVertexColors(MirroredBuffer<Vertex> const& vertices, uint32_t first_vertex, uint32_t vertex_count,
-    matrix3x4_t const& model_to_world, MirroredBuffer<VertexColorData>& out_vertex_colors)
-{
-    uint32_t vertex_color_offset = out_vertex_colors.Size();
-    for (uint32_t vertex_offset = 0; vertex_offset < vertex_count; ++vertex_offset)
-    {
-        VertexColorData vertex_color = {};
-        ComputeStaticPropVertexColor(vertices[first_vertex + vertex_offset], model_to_world, vertex_color.color);
-        out_vertex_colors.Append(vertex_color);
-    }
-
-    return vertex_color_offset;
-}
-
 void ApplyFallbackLightmapUvs(std::vector<Vertex>& io_vertices, RenderScene const& scene)
 {
     float fallback_lightmap_u = 0.5f / static_cast<float>((std::max)(scene.lightmap_atlas.width, 1));
@@ -137,35 +132,232 @@ std::string BuildModelCacheKey(char const* model_name, int skin)
     return std::string(model_name ? model_name : "") + "#" + std::to_string(skin);
 }
 
-uint32_t AppendAmbientCube(matrix3x4_t const& model_to_world, MirroredBuffer<AmbientCubeColorData>& out_ambient_cubes)
+}
+
+namespace
 {
-    Vector world_position(model_to_world[0][3], model_to_world[1][3], model_to_world[2][3]);
-    Vector lighting(1.0f, 1.0f, 1.0f);
-    Vector box_colors[6] = {
-        Vector(1.0f, 1.0f, 1.0f),
-        Vector(1.0f, 1.0f, 1.0f),
-        Vector(1.0f, 1.0f, 1.0f),
-        Vector(1.0f, 1.0f, 1.0f),
-        Vector(1.0f, 1.0f, 1.0f),
-        Vector(1.0f, 1.0f, 1.0f)};
+// Source model lighting state (engine lightcache.cpp): an ambient cube plus up to r_worldlights
+// local lights evaluated per vertex (common_vs_fxc.h DoLighting). The engine only exposes the
+// cube with its own local lights folded out, so the local lights are rebuilt from the BSP.
+struct LocalLightCandidate
+{
+    dworldlight_t const* light;
+    Vector color;     // intensity scaled by the light style
+    float rank;       // intensity reaching the model, used to pick the strongest lights
+    Vector fold;      // light reaching the lighting origin (ratio * color), for the cube fold
+    Vector direction; // lighting origin to light
+    bool selectable;  // false for the shadow-mapped sun, which is only folded out of the cube
+};
+
+// Engine_WorldLightDistanceFalloff (Valve, see game/client/worldlight.cpp).
+float WorldLightDistanceFalloff(dworldlight_t const& light, Vector const& delta)
+{
+    float dist2 = delta.LengthSqr();
+    switch (light.type)
+    {
+    case emit_surface:
+        if (light.radius != 0.0f && dist2 > light.radius * light.radius)
+            return 0.0f;
+        return 1.0f / (std::max)(dist2, 1.0f);
+    case emit_point:
+    case emit_spotlight:
+    {
+        float dist = sqrtf(dist2);
+        if (light.radius != 0.0f && dist > light.radius)
+            return 0.0f;
+        float denominator = light.constant_attn + light.linear_attn * dist + light.quadratic_attn * dist2;
+        return denominator > 0.0f ? 1.0f / denominator : 0.0f;
+    }
+    default:
+        return 1.0f;
+    }
+}
+
+// LightIntensityAndDirectionAtPoint without the occlusion test.
+float WorldLightRatio(dworldlight_t const& light, Vector const& point, Vector& out_direction)
+{
+    Vector delta = light.origin - point;
+    float ratio = WorldLightDistanceFalloff(light, delta);
+    if (ratio <= 0.0f)
+        return 0.0f;
+    out_direction = delta;
+    VectorNormalize(out_direction);
+    float dot = -DotProduct(out_direction, light.normal);
+    if (light.type == emit_surface)
+        return dot > 0.0f ? ratio * dot : 0.0f;
+    if (light.type == emit_spotlight)
+    {
+        if (dot <= light.stopdot2)
+            return 0.0f;
+        if (dot <= light.stopdot)
+        {
+            float fringe = (dot - light.stopdot2) / (light.stopdot - light.stopdot2);
+            ratio *= (light.exponent != 0.0f && light.exponent != 1.0f) ? powf(fringe, light.exponent) : fringe;
+        }
+    }
+    return ratio;
+}
+
+bool WorldLightVisible(Vector const& point, Vector const& light_origin)
+{
+    CTraceFilterWorldOnly world_only;
+    Ray_t ray;
+    ray.Init(point, light_origin);
+    trace_t trace;
+    enginetrace->TraceRay(ray, MASK_OPAQUE, &world_only, &trace);
+    return trace.fraction >= 0.99f;
+}
+
+bool SkyVisible(Vector const& point, Vector const& to_light)
+{
+    CTraceFilterWorldOnly world_only;
+    Ray_t ray;
+    ray.Init(point, point + to_light * MAX_TRACE_LENGTH);
+    trace_t trace;
+    enginetrace->TraceRay(ray, MASK_OPAQUE, &world_only, &trace);
+    return (trace.surface.flags & (SURF_SKY | SURF_SKY2D)) != 0;
+}
+
+void AppendFloat4(MirroredBuffer<AmbientCubeColorData>& out, float x, float y, float z, float w)
+{
+    AmbientCubeColorData data;
+    data.color[0] = x;
+    data.color[1] = y;
+    data.color[2] = z;
+    data.color[3] = w;
+    out.Append(data);
+}
+}
+
+uint32_t AppendAmbientCube(Vector const& world_position, RenderScene& io_scene, Vector const* bounds_min,
+    Vector const* bounds_max)
+{
+    static Vector const axes[6] = {Vector(1, 0, 0), Vector(-1, 0, 0), Vector(0, 1, 0),
+        Vector(0, -1, 0), Vector(0, 0, 1), Vector(0, 0, -1)};
+    static ConVarRef r_worldlights("r_worldlights");
+    Vector cube[6];
+    for (Vector& color : cube)
+        color.Init(1.0f, 1.0f, 1.0f);
+    std::vector<LocalLightCandidate> selected;
     if (engine)
     {
-        engine->ComputeLighting(world_position, nullptr, true, lighting, box_colors);
+        // ComputeLighting with a normal returns the cube plus the engine's own local lights.
+        for (int i = 0; i < 6; ++i)
+            engine->ComputeLighting(world_position, &axes[i], false, cube[i]);
+
+        bool const shadowed_sun = !io_scene.shadowmap_textures.empty();
+        std::vector<LocalLightCandidate> candidates;
+        for (dworldlight_t const& light : GetSourceWorldLights())
+        {
+            if (light.type != emit_point && light.type != emit_spotlight && light.type != emit_surface
+                && light.type != emit_skylight)
+                continue;
+            float style = light.style == 0 ? 1.0f : engine->LightStyleValue(light.style);
+            if (style <= 0.0f)
+                continue;
+            LocalLightCandidate candidate = {&light, light.intensity * style, 0.0f, vec3_origin, vec3_origin, true};
+            if (light.type == emit_skylight)
+            {
+                candidate.direction = -light.normal;
+                // With shadow maps the sun is added by the shader (EvaluateShadowedModelLighting);
+                // sort it first so it is always folded out.
+                candidate.selectable = !shadowed_sun;
+                candidate.rank = shadowed_sun ? FLT_MAX : candidate.color.x + candidate.color.y + candidate.color.z;
+                candidate.fold = candidate.color;
+                candidates.push_back(candidate);
+                continue;
+            }
+
+            float point_ratio = WorldLightRatio(light, world_position, candidate.direction);
+            candidate.fold = candidate.color * point_ratio;
+            float rank_ratio = point_ratio;
+            if (bounds_min && bounds_max)
+            {
+                // Static props pick their lights against their bounds, so a light close to one end of
+                // a large prop is evaluated per vertex even when it misses the lighting origin.
+                Vector closest;
+                for (int axis = 0; axis < 3; ++axis)
+                    closest[axis] = clamp(light.origin[axis], (*bounds_min)[axis], (*bounds_max)[axis]);
+                Vector unused;
+                rank_ratio = (std::max)(rank_ratio, WorldLightRatio(light, closest, unused));
+            }
+            if (rank_ratio <= 0.0f && point_ratio <= 0.0f)
+                continue;
+            candidate.rank = rank_ratio * (candidate.color.x + candidate.color.y + candidate.color.z);
+            candidates.push_back(candidate);
+        }
+
+        std::sort(candidates.begin(), candidates.end(),
+            [](LocalLightCandidate const& a, LocalLightCandidate const& b) { return a.rank > b.rank; });
+        int const max_lights = (std::min)(r_worldlights.IsValid() ? r_worldlights.GetInt() : 4, 4);
+        for (LocalLightCandidate& candidate : candidates)
+        {
+            dworldlight_t const& light = *candidate.light;
+            bool const sky = light.type == emit_skylight;
+            bool const selectable = candidate.selectable;
+            if (selectable && int(selected.size()) >= max_lights)
+                break;
+            bool const origin_sees = sky ? SkyVisible(world_position, candidate.direction)
+                : WorldLightVisible(world_position, light.origin);
+            bool const visible = origin_sees
+                || (!sky && bounds_min && bounds_max && WorldLightVisible((*bounds_min + *bounds_max) * 0.5f, light.origin));
+            if (!visible)
+                continue;
+
+            // The engine's sample at the origin already contains this light (as one of its local
+            // lights or folded into the cube, with the same N.L weights); take it out before it is
+            // added back per vertex, or by the shadowed sun pass.
+            if (origin_sees)
+            {
+                for (int i = 0; i < 6; ++i)
+                {
+                    cube[i] -= candidate.fold * (std::max)(DotProduct(axes[i], candidate.direction), 0.0f);
+                    cube[i] = cube[i].Max(vec3_origin);
+                }
+            }
+            if (selectable)
+                selected.push_back(candidate);
+        }
     }
 
-    uint32_t ambient_cube_offset = out_ambient_cubes.Size();
-    for (Vector const& box_color : box_colors)
+    // Layout: 6 cube faces (w of the first = local light count), then 4 float4 per local light.
+    MirroredBuffer<AmbientCubeColorData>& out = io_scene.ambient_cubes;
+    uint32_t ambient_cube_offset = out.Size();
+    for (int i = 0; i < 6; ++i)
+        AppendFloat4(out, cube[i].x, cube[i].y, cube[i].z, i == 0 ? float(selected.size()) : 0.0f);
+    for (LocalLightCandidate const& candidate : selected)
     {
-        AmbientCubeColorData ambient_cube_color = {};
-        ambient_cube_color.color[0] = box_color.x;
-        ambient_cube_color.color[1] = box_color.y;
-        ambient_cube_color.color[2] = box_color.z;
-        ambient_cube_color.color[3] = 1.0f;
-        out_ambient_cubes.Append(ambient_cube_color);
+        dworldlight_t const& light = *candidate.light;
+        // WorldLightToMaterialLight: surfaces are 180 degree spotlights with a cosine falloff.
+        float type = light.type == emit_skylight ? 2.0f : (light.type == emit_point ? 0.0f : 1.0f);
+        float atten0 = light.constant_attn, atten1 = light.linear_attn, atten2 = light.quadratic_attn;
+        float theta_dot = 1.0f, phi_dot = 0.0f, falloff = 1.0f;
+        if (light.type == emit_surface)
+        {
+            atten0 = 0.0f;
+            atten1 = 0.0f;
+            atten2 = 1.0f;
+        }
+        else if (light.type == emit_spotlight)
+        {
+            theta_dot = light.stopdot;
+            phi_dot = light.stopdot2;
+            falloff = light.exponent != 0.0f ? light.exponent : 1.0f;
+        }
+        if (atten0 == 0.0f && atten1 == 0.0f && atten2 == 0.0f)
+            atten0 = 1.0f;
+        float spot_scale = theta_dot != phi_dot ? 1.0f / (theta_dot - phi_dot) : 1.0f;
+        AppendFloat4(out, candidate.color.x, candidate.color.y, candidate.color.z, type);
+        AppendFloat4(out, light.origin.x, light.origin.y, light.origin.z, falloff);
+        AppendFloat4(out, light.normal.x, light.normal.y, light.normal.z, phi_dot);
+        AppendFloat4(out, atten0, atten1, atten2, spot_scale);
     }
 
     return ambient_cube_offset;
 }
+
+namespace
+{
 
 uint32_t ResolveMaterialIndex(studiohdr_t const& studio_hdr, studioloddata_t const& lod_data,
     mstudiomesh_t const& mesh, int skin, RenderScene& scene, gpu::DevicePtr const& device,
@@ -240,23 +432,78 @@ void AppendStripAsTriangleList(std::vector<uint32_t>& io_indices, std::vector<ui
 
 bool SourceModelManager::AppendInstanceRanges(std::vector<ModelMeshRange> const& cached_instances, int body,
     matrix3x4_t const& model_to_world,
-    bool use_per_vertex_lighting, uint32_t bone_offset, uint32_t bone_count, RenderScene& io_scene, float const* modulation)
+    Vector const* lighting_origin, uint32_t bone_offset, uint32_t bone_count, RenderScene& io_scene, float const* modulation, StaticPropInstance const* prop)
 {
-    if (cached_instances.empty())
+    if (cached_instances.empty() || (prop && !lighting_origin))
     {
         return false;
     }
 
+    auto selected = [body](ModelMeshRange const& range)
+    {
+        int index = range.bodygroup_base > 0
+            ? ((std::max)(0, body) / range.bodygroup_base) % range.bodygroup_count : 0;
+        return range.bodygroup_model == index;
+    };
+
+    // The DX12 target is single-sampled. Source can only draw a whole studio model,
+    // so keep its color pass intact when a selected mesh needs MSAA alpha-to-coverage.
+    static ConVarRef alpha_coverage("mat_alphacoverage", true);
+    if (!prop && lighting_origin && alpha_coverage.IsValid() && alpha_coverage.GetBool()
+        && g_pMaterialSystem->GetCurrentConfigForVideoCard().m_nAASamples > 1
+        && std::any_of(cached_instances.begin(), cached_instances.end(), [&](ModelMeshRange const& range)
+        {
+            Material const& material = io_scene.materials[range.instance.material_index];
+            return material.alpha_test && material.blend == Material::kOpaque && selected(range);
+        }))
+    {
+        if (io_scene.shadowmap_textures.empty())
+            return false;
+        lighting_origin = nullptr;
+    }
+
     uint32_t transform_index = io_scene.transforms.Append(MakeSceneTransform(model_to_world)).offset;
-    uint32_t ambient_cube_offset = use_per_vertex_lighting ? RenderInstance::kInvalidAmbientCubeOffset
-        : AppendAmbientCube(model_to_world, io_scene.ambient_cubes);
+    // A VHV mesh is a VTX strip group, ordered by body, model, LOD and mesh.
+    // Filter the directory by LOD before selecting the active bodygroup.
+    std::vector<HardwareVerts::MeshHeader_t> groups;
+    CUtlBuffer vhv(0, 0, CUtlBuffer::READ_ONLY);
+    if (prop && !(prop->flags & STATIC_PROP_NO_PER_VERTEX_LIGHTING))
+    {
+        bool hdr = g_pMaterialSystemHardwareConfig->GetHDRType() != HDR_TYPE_NONE;
+        char filename[64];
+        V_snprintf(filename, sizeof(filename), hdr ? "sp_hdr_%d.vhv" : "sp_%d.vhv", prop->index);
+        if (g_pFullFileSystem->ReadFile(filename, "GAME", vhv))
+            ReadColorGroups(vhv, cached_instances.front().checksum, cached_instances.front().lod, groups);
+    }
+    if (!groups.empty())
+    {
+        size_t index = 0;
+        bool matches = std::all_of(cached_instances.begin(), cached_instances.end(), [&](ModelMeshRange const& range)
+        {
+            for (auto count : range.group_sizes)
+                if (index >= groups.size() || groups[index++].m_nVertexes != count)
+                    return false;
+            return true;
+        });
+        if (matches && index == groups.size())
+            ++io_scene.vhv_count;
+        else
+            groups.clear();
+    }
+    size_t group_index = 0;
+    // Maps without baked prop lighting (LVLFLAGS_BAKED_STATIC_PROP_LIGHTING_*) light static props
+    // from the lighting cache at the lighting origin, like dynamic models. The cube is refreshed
+    // every frame (SourceRenderableEntityAdapter) so switchable light styles are followed.
+    bool const ambient_lit = lighting_origin && (!prop || groups.empty());
+    uint32_t ambient_cube_offset = ambient_lit ? AppendAmbientCube(*lighting_origin, io_scene)
+        : RenderInstance::kInvalidAmbientCubeOffset;
 
     bool appended = false;
     for (ModelMeshRange const& range : cached_instances)
     {
-        int selected_bodygroup = range.bodygroup_base > 0
-            ? ((std::max)(0, body) / range.bodygroup_base) % range.bodygroup_count : 0;
-        if (range.bodygroup_model != selected_bodygroup)
+        size_t first_group = group_index;
+        group_index += range.group_sizes.size();
+        if (!selected(range))
             continue;
 
         RenderInstance const& cached_instance = range.instance;
@@ -264,25 +511,30 @@ bool SourceModelManager::AppendInstanceRanges(std::vector<ModelMeshRange> const&
         instance.transform_index = transform_index;
         instance.bone_offset = bone_offset;
         instance.bone_count = bone_count;
-        instance.is_visible = RenderInstance::kVisible;
-        if (use_per_vertex_lighting)
+        if (prop && !groups.empty())
         {
-            instance.vertex_color_offset = AppendStaticPropVertexColors(io_scene.vertices, cached_instance.vertex_offset,
-                cached_instance.padding0, model_to_world, io_scene.vertex_colors);
-            instance.ambient_cube_offset = RenderInstance::kInvalidAmbientCubeOffset;
+            instance.static_color_offset = io_scene.static_colors.Size();
+            for (size_t j = 0; j < range.group_sizes.size(); ++j)
+            {
+                uint32_t count = range.group_sizes[j];
+                auto* bytes = static_cast<unsigned char const*>(vhv.Base()) + groups[first_group + j].m_nOffset;
+                for (uint32_t i = 0; i < count; ++i)
+                {
+                    uint32_t bgra;
+                    std::memcpy(&bgra, bytes + i * sizeof(bgra), sizeof(bgra));
+                    io_scene.static_colors.Append(bgra);
+                }
+            }
         }
-        else
-        {
-            instance.vertex_color_offset = RenderInstance::kInvalidVertexColorOffset;
-            instance.ambient_cube_offset = ambient_cube_offset;
-        }
+        instance.is_visible = lighting_origin ? RenderInstance::kVisible : RenderInstance::kShadowOnly;
+        instance.ambient_cube_offset = ambient_cube_offset;
         if (modulation)
             std::copy_n(modulation, 3, instance.color);
         io_scene.instances.Append(instance);
         appended = true;
     }
 
-    return appended;
+    return appended && lighting_origin != nullptr;
 }
 
 void SourceModelManager::Reset()
@@ -366,34 +618,43 @@ bool SourceModelManager::AppendLoadedModelGeometry(char const* model_name, int s
                 std::vector<Vertex> mesh_vertices;
                 std::vector<uint32_t> mesh_indices;
 
+                std::vector<uint32_t> group_sizes;
                 for (int group_index = 0; group_index < mesh_data.m_NumGroup; ++group_index)
                 {
                     studiomeshgroup_t const& mesh_group = mesh_data.m_pMeshGroup[group_index];
+                    // Keep the original hardware vertex order. The VHV stream has one color per
+                    // group vertex, not one per index and not one per unique MDL position.
+                    uint32_t first = static_cast<uint32_t>(mesh_vertices.size());
+                    group_sizes.push_back(mesh_group.m_NumVertices);
+                    for (int i = 0; i < mesh_group.m_NumVertices; ++i)
+                    {
+                        int index = mesh_group.m_pGroupIndexToMeshIndex[i];
+                        if (index >= mesh->numvertices)
+                        {
+                            mdlcache->UnlockStudioHdr(mdl_handle);
+                            return false;
+                        }
+                        Vertex vertex = MakeStudioMeshVertex(*mesh_vertex_data->Position(index),
+                            *mesh_vertex_data->Normal(index), *mesh_vertex_data->Texcoord(index),
+                            fallback_lightmap_u, fallback_lightmap_v);
+                        FillStudioBoneData(*mesh_vertex_data->BoneWeights(index), vertex);
+                        mesh_vertices.push_back(vertex);
+                    }
                     for (int strip_index = 0; strip_index < mesh_group.m_NumStrips; ++strip_index)
                     {
                         OptimizedModel::StripHeader_t const& strip = mesh_group.m_pStripData[strip_index];
                         std::vector<uint32_t> strip_vertices;
                         strip_vertices.reserve(strip.numIndices);
-                        for (int index_in_strip = 0; index_in_strip < strip.numIndices; ++index_in_strip)
+                        for (int i = 0; i < strip.numIndices; ++i)
                         {
-                            int group_index_offset = strip.indexOffset + index_in_strip;
-                            int mesh_vertex_index = mesh_group.MeshIndex(group_index_offset);
-                            if (mesh_vertex_index < 0 || mesh_vertex_index >= mesh->numvertices)
+                            unsigned short index = mesh_group.m_pIndices[strip.indexOffset + i];
+                            if (index >= mesh_group.m_NumVertices)
                             {
-                                continue;
+                                mdlcache->UnlockStudioHdr(mdl_handle);
+                                return false;
                             }
-
-                            Vector const& position = *mesh_vertex_data->Position(mesh_vertex_index);
-                            Vector const& normal = *mesh_vertex_data->Normal(mesh_vertex_index);
-                            Vector2D const& texcoord = *mesh_vertex_data->Texcoord(mesh_vertex_index);
-                            mstudioboneweight_t const& bone_weights = *mesh_vertex_data->BoneWeights(mesh_vertex_index);
-                            Vertex vertex = MakeStudioMeshVertex(position, normal, texcoord,
-                                fallback_lightmap_u, fallback_lightmap_v);
-                            FillStudioBoneData(bone_weights, vertex);
-                            mesh_vertices.push_back(vertex);
-                            strip_vertices.push_back(static_cast<uint32_t>(mesh_vertices.size() - 1));
+                            strip_vertices.push_back(first + index);
                         }
-
                         bool is_triangle_strip = (strip.flags & OptimizedModel::STRIP_IS_TRISTRIP) != 0;
                         AppendStripAsTriangleList(mesh_indices, strip_vertices, is_triangle_strip);
                     }
@@ -414,12 +675,11 @@ bool SourceModelManager::AppendLoadedModelGeometry(char const* model_name, int s
                 instance.index_count = index_slice.count;
                 instance.material_index = material_index;
                 instance.transform_index = 0;
-                instance.vertex_color_offset = RenderInstance::kInvalidVertexColorOffset;
                 instance.bone_offset = RenderInstance::kInvalidBoneOffset;
                 instance.bone_count = 0;
                 instance.is_visible = RenderInstance::kVisible;
-                instance.padding0 = vertex_slice.count;
-                out_cached_instances.push_back({instance, body_part->base, body_part->nummodels, model_index});
+                out_cached_instances.push_back({instance, body_part->base, body_part->nummodels, model_index,
+                    static_cast<uint32_t>(studio_hdr->checksum), static_cast<uint32_t>(lod_index), std::move(group_sizes)});
             }
         }
     }
@@ -429,17 +689,17 @@ bool SourceModelManager::AppendLoadedModelGeometry(char const* model_name, int s
 }
 
 bool SourceModelManager::LoadModel(char const* model_name, int skin, int body, matrix3x4_t const& model_to_world,
-    bool use_per_vertex_lighting, RenderScene& io_scene, uint32_t bone_offset, uint32_t bone_count,
+    Vector const* lighting_origin, RenderScene& io_scene, uint32_t bone_offset, uint32_t bone_count,
     gpu::DevicePtr const& device, gpu::CommandBuffer& cmd_buffer,
     std::unordered_map<gpu::Image*, gpu::ImageLayout>& image_layouts, SourceTextureManager& texture_manager,
-    SourceMaterialManager& material_manager, float const* modulation)
+    SourceMaterialManager& material_manager, float const* modulation, StaticPropInstance const* prop)
 {
     std::string model_key = BuildModelCacheKey(model_name, skin);
     auto existing_instance = model_instances_by_key_.find(model_key);
     if (existing_instance != model_instances_by_key_.end())
     {
-        return AppendInstanceRanges(existing_instance->second, body, model_to_world, use_per_vertex_lighting,
-            bone_offset, bone_count, io_scene, modulation);
+        return AppendInstanceRanges(existing_instance->second, body, model_to_world, lighting_origin,
+            bone_offset, bone_count, io_scene, modulation, prop);
     }
 
     std::vector<ModelMeshRange> cached_instances;
@@ -449,8 +709,8 @@ bool SourceModelManager::LoadModel(char const* model_name, int skin, int body, m
         return false;
     }
 
-    model_instances_by_key_.emplace(model_key, cached_instances);
+    auto it = model_instances_by_key_.emplace(std::move(model_key), std::move(cached_instances)).first;
 
-    return AppendInstanceRanges(cached_instances, body, model_to_world, use_per_vertex_lighting,
-        bone_offset, bone_count, io_scene, modulation);
+    return AppendInstanceRanges(it->second, body, model_to_world, lighting_origin,
+        bone_offset, bone_count, io_scene, modulation, prop);
 }

@@ -1,6 +1,5 @@
 #include "bsp_loader.h"
 #include "render_scene.h"
-#include "source_adapter/source_model_manager.h"
 #include "source_adapter/source_scene_utils.h"
 #include "bspfile.h"
 #include "gamebspfile.h"
@@ -91,11 +90,79 @@ PackedLightmapRect PackLightmapRect(int width, int height, int max_row_width, in
     return rect;
 }
 
-uint16_t EncodeLightmapComponent(int channel, int exponent)
+uint16_t EncodeLightmapComponent(float linear)
 {
     float16 encoded;
-    encoded.SetFloat((std::min)(TexLightToLinear(channel, exponent), 65504.0f));
+    encoded.SetFloat((std::min)(linear, 65504.0f));
     return encoded.GetBits();
+}
+
+Vector DecodeLightmapLuxel(ColorRGBExp32 const& sample)
+{
+    return Vector(TexLightToLinear(sample.r, sample.exponent), TexLightToLinear(sample.g, sample.exponent),
+        TexLightToLinear(sample.b, sample.exponent));
+}
+
+void ConvertLdrLightmapLuxels(std::array<Vector, 4>& luxels, int directions)
+{
+    // Source's LDR atlas stores half of the gamma-encoded flat light. Match the flat map's
+    // brightness by scaling the directional average to it in that packed color space.
+    static constexpr float kOverbright = 2.0f;
+    // mathlib LinearToLightmap indexes its table with round(linear * 1024) over 0..4, so light
+    // below half a step is black in Source.
+    for (int direction = 0; direction < directions; ++direction)
+        for (int channel = 0; channel < 3; ++channel)
+            luxels[direction][channel] = (std::min)(RoundFloatToInt((std::max)(luxels[direction][channel], 0.0f) * 1024.0f), 4095) / 1024.0f;
+    for (int channel = 0; channel < 3; ++channel)
+        luxels[0][channel] = LinearToGammaFullRange(luxels[0][channel]) / kOverbright;
+
+    if (directions == 4)
+    {
+        Vector average = (luxels[1] + luxels[2] + luxels[3]) / 3.0f;
+        for (int channel = 0; channel < 3; ++channel)
+        {
+            float scale = average[channel] > 0.0f ? luxels[0][channel] / average[channel] : 0.0f;
+            for (int direction = 1; direction < 4; ++direction)
+                luxels[direction][channel] *= scale;
+        }
+
+        // Redistribute overbright directional values in the same order as Source's LDR packer.
+        std::array<int, 3> order = {3, 2, 1};
+        auto sort_pair = [&](int& a, int& b) {
+            if (VectorMaximum(luxels[a]) < VectorMaximum(luxels[b]))
+                std::swap(a, b);
+        };
+        sort_pair(order[0], order[1]);
+        sort_pair(order[1], order[2]);
+        sort_pair(order[0], order[1]);
+        for (int direction : order)
+        {
+            float peak = VectorMaximum(luxels[direction]);
+            if (peak <= 1.0f)
+                continue;
+            Vector excess = luxels[direction] * ((peak - 1.0f) / peak);
+            luxels[direction] -= excess;
+            for (int other : order)
+                if (other != direction)
+                    luxels[other] += excess * 0.5f;
+        }
+    }
+
+    // Decode the 8-bit LDR representation before bilinear filtering in our linear atlas.
+    static const std::array<float, 256> decoded = [] {
+        std::array<float, 256> values;
+        float lightmap_scale = GammaToLinearFullRange(kOverbright);
+        for (size_t i = 0; i < values.size(); ++i)
+            values[i] = lightmap_scale * SrgbGammaToLinear(i / 255.0f);
+        return values;
+    }();
+    for (int direction = 0; direction < directions; ++direction)
+    {
+        Vector& color = luxels[direction];
+        ColorClamp(color);
+        for (int channel = 0; channel < 3; ++channel)
+            color[channel] = decoded[RoundFloatToByte(color[channel] * 255.0f)];
+    }
 }
 
 char const* GetTexdataString(std::vector<int32_t> const& string_table, std::vector<char> const& string_data,
@@ -377,7 +444,8 @@ std::vector<PackedLightmapRect> BuildLightmapAtlas(BspLoadData const& bsp, Light
     if (lightmaps.Size() == 1)
         return rects;
 
-    atlas.pixels.resize(size_t(atlas.width) * atlas.height * 4, EncodeLightmapComponent(255, 0));
+    atlas.pixels.resize(size_t(atlas.width) * atlas.height * 4, EncodeLightmapComponent(1.0f));
+    bool const ldr = g_pMaterialSystemHardwareConfig->GetHDRType() == HDR_TYPE_NONE;
     for (size_t i = 0; i < rects.size(); ++i)
     {
         PackedLightmapRect const& rect = rects[i];
@@ -390,6 +458,10 @@ std::vector<PackedLightmapRect> BuildLightmapAtlas(BspLoadData const& bsp, Light
         int const height = face.m_LightmapTextureSizeInLuxels[1] + 1;
         int const directions = lightmap.samples_per_style;
         int const style_count = rect.height / (height + 2);
+        int const luxel_count = width * height;
+        // Source blends animated styles in linear space before packing. Style zero can be packed once.
+        bool const pack_ldr = ldr && style_count == 1 && face.styles[0] == 0;
+        lightmap.ldr_transfer = ldr && !pack_ldr ? 1u : 0u;
         lightmap.direction_stride = float(width + 2) / atlas.width;
         lightmap.style_stride = float(height + 2) / atlas.height;
 
@@ -397,23 +469,27 @@ std::vector<PackedLightmapRect> BuildLightmapAtlas(BspLoadData const& bsp, Light
         // VRAD packs each style as one flat map followed by the three directional maps.
         for (int style = 0; style < style_count; ++style)
         {
-            for (int direction = 0; direction < directions; ++direction)
+            int const base_y = rect.y + (height + 2) * style;
+            for (int y = -1; y <= height; ++y)
             {
-                int const base_x = rect.x + (width + 2) * direction;
-                int const base_y = rect.y + (height + 2) * style;
-                for (int y = -1; y <= height; ++y)
+                for (int x = -1; x <= width; ++x)
                 {
-                    for (int x = -1; x <= width; ++x)
+                    int const index = std::clamp(y, 0, height - 1) * width + std::clamp(x, 0, width - 1);
+                    std::array<Vector, 4> luxels;
+                    for (int direction = 0; direction < directions; ++direction)
+                        luxels[direction] = DecodeLightmapLuxel(samples[index + luxel_count * direction]);
+                    if (pack_ldr)
+                        ConvertLdrLightmapLuxels(luxels, directions);
+                    for (int direction = 0; direction < directions; ++direction)
                     {
-                        ColorRGBExp32 const& sample = samples[std::clamp(y, 0, height - 1) * width + std::clamp(x, 0, width - 1)];
+                        int const base_x = rect.x + (width + 2) * direction;
                         uint16_t* pixel = atlas.pixels.data() + (size_t(base_y + y + 1) * atlas.width + base_x + x + 1) * 4;
-                        pixel[0] = EncodeLightmapComponent(sample.r, sample.exponent);
-                        pixel[1] = EncodeLightmapComponent(sample.g, sample.exponent);
-                        pixel[2] = EncodeLightmapComponent(sample.b, sample.exponent);
+                        for (int channel = 0; channel < 3; ++channel)
+                            pixel[channel] = EncodeLightmapComponent(luxels[direction][channel]);
                     }
                 }
-                samples += width * height;
             }
+            samples += luxel_count * directions;
         }
     }
 
@@ -834,97 +910,9 @@ struct BspGeometryBuilder
     }
 };
 
-void LoadBsp(char const* filename, RenderScene& io_scene, gpu::DevicePtr const& device, gpu::CommandBuffer& cmd_buffer,
-    std::unordered_map<gpu::Image*, gpu::ImageLayout>& image_layouts, SourceTextureManager& texture_manager,
-    SourceMaterialManager& material_manager, SourceModelManager& model_manager, LightmapAtlas& out_lightmap_atlas,
-    std::vector<BrushModelSourceRange>& out_brush_model_ranges)
+static void ReadStaticProps(uint8_t const* bsp_bytes, size_t bsp_size, dheader_t const& hdr,
+    std::vector<StaticPropInstance>& out_static_props)
 {
-    CUtlBuffer bsp_file_data(0, 0, CUtlBuffer::READ_ONLY);
-    out_brush_model_ranges.clear();
-    out_lightmap_atlas = {};
-
-    if (!ReadBspFileBytes(filename, bsp_file_data))
-        return;
-
-    uint8_t const* bsp_bytes = static_cast<uint8_t const*>(bsp_file_data.Base());
-    size_t bsp_size = static_cast<size_t>(bsp_file_data.TellPut());
-
-    dheader_t hdr;
-    if (!LoadBspHeader(bsp_bytes, bsp_size, hdr))
-    {
-        return;
-    }
-
-    BspLoadData bsp = {};
-    if (!LoadBspGeometryLumps(bsp_bytes, bsp_size, hdr, bsp)) return;
-    if (!LoadBspMaterialLumps(bsp_bytes, bsp_size, hdr, bsp)) return;
-    if (!LoadBspDisplacementLumps(bsp_bytes, bsp_size, hdr, bsp)) return;
-    if (!LoadBspLightingLumps(bsp_bytes, bsp_size, hdr, bsp)) return;
-
-    std::vector<PackedLightmapRect> face_lightmap_rects = BuildLightmapAtlas(bsp, out_lightmap_atlas, io_scene.face_lightmaps);
-    if (bsp.models.empty())
-    {
-        return;
-    }
-
-    std::vector<Vertex> vertices;
-    std::vector<uint32_t> indices;
-    BspGeometryBuilder geometry_builder{
-        bsp,
-        face_lightmap_rects,
-        vertices,
-        indices,
-        io_scene,
-        device,
-        cmd_buffer,
-        image_layouts,
-        texture_manager,
-        material_manager,
-        out_lightmap_atlas,
-        {}
-    };
-
-    geometry_builder.BuildWorldGeometry();
-    for (int submodel_index = 1; submodel_index < static_cast<int>(bsp.models.size()); ++submodel_index)
-    {
-        geometry_builder.BuildBrushModelGeometry(submodel_index, out_brush_model_ranges);
-    }
-
-    io_scene.vertices.Append(vertices);
-    io_scene.indices.Append(indices);
-
-    std::vector<StaticPropInstance> static_props;
-    LoadStaticProps(filename, static_props);
-
-    for (StaticPropInstance const& static_prop : static_props)
-    {
-        matrix3x4_t model_to_world;
-        AngleMatrix(static_prop.angles, static_prop.origin, model_to_world);
-        model_manager.LoadModel(static_prop.model_name.c_str(), static_prop.skin, 0, model_to_world, true, io_scene,
-            RenderInstance::kInvalidBoneOffset, 0, device, cmd_buffer,
-            image_layouts, texture_manager, material_manager);
-    }
-}
-
-void LoadStaticProps(char const* filename, std::vector<StaticPropInstance>& out_static_props)
-{
-    out_static_props.clear();
-
-    CUtlBuffer bsp_file_data(0, 0, CUtlBuffer::READ_ONLY);
-    if (!ReadBspFileBytes(filename, bsp_file_data))
-    {
-        return;
-    }
-
-    uint8_t const* bsp_bytes = static_cast<uint8_t const*>(bsp_file_data.Base());
-    size_t bsp_size = static_cast<size_t>(bsp_file_data.TellPut());
-
-    dheader_t hdr;
-    if (!LoadBspHeader(bsp_bytes, bsp_size, hdr))
-    {
-        return;
-    }
-
     lump_t const& game_lump = hdr.lumps[LUMP_GAME_LUMP];
     if (game_lump.fileofs <= 0 || game_lump.filelen <= 0)
     {
@@ -978,19 +966,16 @@ void LoadStaticProps(char const* filename, std::vector<StaticPropInstance>& out_
         return;
     }
 
-    std::vector<uint8_t> static_prop_bytes(static_cast<size_t>(static_prop_lump_info->filelen));
     if (static_cast<size_t>(static_prop_lump_info->fileofs) + static_cast<size_t>(static_prop_lump_info->filelen) > bsp_size)
     {
         return;
     }
-    std::memcpy(static_prop_bytes.data(), bsp_bytes + static_prop_lump_info->fileofs, static_prop_bytes.size());
-
-    uint8_t const* cursor = static_prop_bytes.data();
-    uint8_t const* end = static_prop_bytes.data() + static_prop_bytes.size();
+    uint8_t const* cursor = bsp_bytes + static_prop_lump_info->fileofs;
+    uint8_t const* end = cursor + static_prop_lump_info->filelen;
 
     auto read_int = [&](int& out_value) -> bool
     {
-        if (cursor + sizeof(int) > end)
+        if (size_t(end - cursor) < sizeof(int))
         {
             return false;
         }
@@ -1002,7 +987,7 @@ void LoadStaticProps(char const* filename, std::vector<StaticPropInstance>& out_
 
     auto read_bytes = [&](void* out_data, size_t size) -> bool
     {
-        if (cursor + size > end)
+        if (size > size_t(end - cursor))
         {
             return false;
         }
@@ -1013,7 +998,7 @@ void LoadStaticProps(char const* filename, std::vector<StaticPropInstance>& out_
     };
 
     int dict_count = 0;
-    if (!read_int(dict_count) || dict_count < 0)
+    if (!read_int(dict_count) || dict_count < 0 || size_t(dict_count) > size_t(end - cursor) / sizeof(StaticPropDictLump_t))
     {
         return;
     }
@@ -1025,7 +1010,7 @@ void LoadStaticProps(char const* filename, std::vector<StaticPropInstance>& out_
     }
 
     int leaf_count = 0;
-    if (!read_int(leaf_count) || leaf_count < 0)
+    if (!read_int(leaf_count) || leaf_count < 0 || size_t(leaf_count) > size_t(end - cursor) / sizeof(StaticPropLeafLump_t))
     {
         return;
     }
@@ -1038,7 +1023,7 @@ void LoadStaticProps(char const* filename, std::vector<StaticPropInstance>& out_
     cursor += leaf_bytes;
 
     int prop_count = 0;
-    if (!read_int(prop_count) || prop_count < 0)
+    if (!read_int(prop_count) || prop_count < 0 || size_t(prop_count) > size_t(end - cursor) / sizeof(StaticPropLumpV4_t))
     {
         return;
     }
@@ -1047,7 +1032,18 @@ void LoadStaticProps(char const* filename, std::vector<StaticPropInstance>& out_
     for (int prop_index = 0; prop_index < prop_count; ++prop_index)
     {
         StaticPropInstance instance;
+        instance.index = prop_index;
         unsigned short prop_type = 0;
+
+        auto unpack = [&](auto const& data)
+        {
+            prop_type = data.m_PropType;
+            instance.origin = data.m_Origin;
+            instance.angles = data.m_Angles;
+            instance.skin = data.m_Skin;
+            instance.flags = data.m_Flags;
+            instance.lighting_origin = data.m_LightingOrigin;
+        };
 
         if (static_prop_lump_info->version == 4)
         {
@@ -1058,10 +1054,7 @@ void LoadStaticProps(char const* filename, std::vector<StaticPropInstance>& out_
                 return;
             }
 
-            prop_type = prop_data.m_PropType;
-            instance.origin = prop_data.m_Origin;
-            instance.angles = prop_data.m_Angles;
-            instance.skin = prop_data.m_Skin;
+            unpack(prop_data);
         }
         else if (static_prop_lump_info->version == 5)
         {
@@ -1072,10 +1065,7 @@ void LoadStaticProps(char const* filename, std::vector<StaticPropInstance>& out_
                 return;
             }
 
-            prop_type = prop_data.m_PropType;
-            instance.origin = prop_data.m_Origin;
-            instance.angles = prop_data.m_Angles;
-            instance.skin = prop_data.m_Skin;
+            unpack(prop_data);
         }
         else
         {
@@ -1086,10 +1076,7 @@ void LoadStaticProps(char const* filename, std::vector<StaticPropInstance>& out_
                 return;
             }
 
-            prop_type = prop_data.m_PropType;
-            instance.origin = prop_data.m_Origin;
-            instance.angles = prop_data.m_Angles;
-            instance.skin = prop_data.m_Skin;
+            unpack(prop_data);
         }
 
         if (prop_type >= dict_entries.size())
@@ -1097,10 +1084,93 @@ void LoadStaticProps(char const* filename, std::vector<StaticPropInstance>& out_
             continue;
         }
 
-        instance.model_name = dict_entries[prop_type].m_Name;
+        char const* name = dict_entries[prop_type].m_Name;
+        instance.model_name.assign(name, strnlen(name, STATIC_PROP_NAME_LENGTH));
         if (!instance.model_name.empty())
         {
             out_static_props.push_back(instance);
         }
     }
+}
+
+void LoadBsp(char const* filename, RenderScene& io_scene, gpu::DevicePtr const& device, gpu::CommandBuffer& cmd_buffer,
+    std::unordered_map<gpu::Image*, gpu::ImageLayout>& image_layouts, SourceTextureManager& texture_manager,
+    SourceMaterialManager& material_manager, LightmapAtlas& out_lightmap_atlas,
+    std::vector<BrushModelSourceRange>& out_brush_model_ranges, std::vector<StaticPropInstance>& out_static_props)
+{
+    CUtlBuffer bsp_file_data(0, 0, CUtlBuffer::READ_ONLY);
+    out_brush_model_ranges.clear();
+    out_static_props.clear();
+    out_lightmap_atlas = {};
+
+    if (!ReadBspFileBytes(filename, bsp_file_data))
+        return;
+
+    uint8_t const* bsp_bytes = static_cast<uint8_t const*>(bsp_file_data.Base());
+    size_t bsp_size = static_cast<size_t>(bsp_file_data.TellPut());
+
+    dheader_t hdr;
+    if (!LoadBspHeader(bsp_bytes, bsp_size, hdr))
+    {
+        return;
+    }
+
+    ReadStaticProps(bsp_bytes, bsp_size, hdr, out_static_props);
+    BspLoadData bsp = {};
+    if (!LoadBspGeometryLumps(bsp_bytes, bsp_size, hdr, bsp)) return;
+    if (!LoadBspMaterialLumps(bsp_bytes, bsp_size, hdr, bsp)) return;
+    if (!LoadBspDisplacementLumps(bsp_bytes, bsp_size, hdr, bsp)) return;
+    if (!LoadBspLightingLumps(bsp_bytes, bsp_size, hdr, bsp)) return;
+
+    // Keep only the metadata here. Studio models request the nearest baked probe on demand.
+    std::vector<dcubemapsample_t> probes;
+    if (ReadLump(bsp_bytes, bsp_size, hdr.lumps[LUMP_CUBEMAPS], probes))
+    {
+        std::string map_path(filename);
+        std::replace(map_path.begin(), map_path.end(), '\\', '/');
+        if (auto dot = map_path.rfind('.'); dot != std::string::npos)
+            map_path.resize(dot);
+        if (map_path.find('/') == std::string::npos)
+            map_path = "maps/" + map_path;
+        io_scene.default_cubemap = map_path + "/cubemapdefault";
+        io_scene.reflection_probes.reserve(probes.size());
+        for (auto const& probe : probes)
+        {
+            auto const& p = probe.origin;
+            std::string name = map_path + "/c" + std::to_string(p[0]) + "_" + std::to_string(p[1]) + "_" + std::to_string(p[2]);
+            io_scene.reflection_probes.push_back({Vector(float(p[0]), float(p[1]), float(p[2])), std::move(name)});
+        }
+    }
+
+    std::vector<PackedLightmapRect> face_lightmap_rects = BuildLightmapAtlas(bsp, out_lightmap_atlas, io_scene.face_lightmaps);
+    if (bsp.models.empty())
+    {
+        return;
+    }
+
+    std::vector<Vertex> vertices;
+    std::vector<uint32_t> indices;
+    BspGeometryBuilder geometry_builder{
+        bsp,
+        face_lightmap_rects,
+        vertices,
+        indices,
+        io_scene,
+        device,
+        cmd_buffer,
+        image_layouts,
+        texture_manager,
+        material_manager,
+        out_lightmap_atlas,
+        {}
+    };
+
+    geometry_builder.BuildWorldGeometry();
+    for (int submodel_index = 1; submodel_index < static_cast<int>(bsp.models.size()); ++submodel_index)
+    {
+        geometry_builder.BuildBrushModelGeometry(submodel_index, out_brush_model_ranges);
+    }
+
+    io_scene.vertices.Append(vertices);
+    io_scene.indices.Append(indices);
 }

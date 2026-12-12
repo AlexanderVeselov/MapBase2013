@@ -91,6 +91,8 @@ bool g_bLargeDispSampleRadius = false;
 
 bool g_bOnlyStaticProps = false;
 bool g_bShowStaticPropNormals = false;
+bool g_bWriteEnvIndirectToDisk = false;
+bool g_bEnvIndirectOnlySidecarPass = false;
 
 
 float		gamma_value = 0.5;
@@ -119,6 +121,26 @@ bool        g_bStaticPropPolys = false;
 bool        g_bTextureShadows = false;
 bool        g_bDisablePropSelfShadowing = false;
 
+struct envindirectdiskheader_t
+{
+	char magic[4];
+	int version;
+	int mapRevision;
+	int isHdr;
+	int faceCount;
+	int lightDataSize;
+};
+
+struct envindirectdiskface_t
+{
+	int lightofs;
+	int width;
+	int height;
+	unsigned char styles[MAXLIGHTMAPS];
+	unsigned char bumpSampleCount;
+	unsigned char reserved[3];
+};
+
 
 CUtlVector<byte> g_FacesVisibleToLights;
 
@@ -141,6 +163,126 @@ MISC
 
 int		leafparents[MAX_MAP_LEAFS];
 int		nodeparents[MAX_MAP_NODES];
+
+static void ResetLightingStateForEnvIndirectPass()
+{
+	for ( int i = 0; i < numfaces; ++i )
+	{
+		memset( &facelight[i], 0, sizeof( facelight[i] ) );
+	}
+
+	for ( int i = 0; i < g_Patches.Count(); ++i )
+	{
+		CPatch &patch = g_Patches[i];
+		patch.samplearea = 0.0f;
+		VectorClear( patch.samplelight );
+		VectorClear( patch.directlight );
+		for ( int j = 0; j < NUM_BUMP_VECTS + 1; ++j )
+		{
+			VectorClear( patch.totallight.light[j] );
+		}
+	}
+
+	emitlight.RemoveAll();
+	addlight.RemoveAll();
+}
+
+static void WriteEnvIndirectLightmapsToDisk()
+{
+	if ( g_pIncremental )
+	{
+		Warning( "Skipping env-indirect sidecar export during incremental lighting.\n" );
+		return;
+	}
+
+	if ( g_bUseMPI )
+	{
+		Warning( "Skipping env-indirect sidecar export: MPI mode is not supported yet.\n" );
+		return;
+	}
+
+	if ( g_Patches.Count() == 0 )
+	{
+		Warning( "Skipping env-indirect sidecar export: no lighting patches were built.\n" );
+		return;
+	}
+
+	Msg( "Generating light_environment indirect sidecar\n" );
+
+	ResetLightingStateForEnvIndirectPass();
+	g_bEnvIndirectOnlySidecarPass = true;
+
+	CreateDirectLights();
+
+	g_iCurFace = 0;
+	BuildFacesVisibleToLights( true );
+	RunThreadsOnIndividual( numfaces, true, BuildFacelights );
+	PrecompLightmapOffsets();
+
+	if ( numbounce > 0 )
+	{
+		emitlight.SetSize( g_Patches.Size() );
+		memset( emitlight.Base(), 0, g_Patches.Size() * sizeof( Vector ) );
+		addlight.SetSize( g_Patches.Size() );
+		memset( addlight.Base(), 0, g_Patches.Size() * sizeof( bumplights_t ) );
+		BounceLight();
+	}
+
+	StaticDispMgr()->StartTimer( "Build Env Patch/Sample Hash Table(s)....." );
+	StaticDispMgr()->InsertSamplesDataIntoHashTable();
+	StaticDispMgr()->InsertPatchSampleDataIntoHashTable();
+	StaticDispMgr()->EndTimer();
+
+	RunThreadsOnIndividual( numfaces, true, FinalLightFace );
+
+	CUtlVector<envindirectdiskface_t> faceRecords;
+	faceRecords.SetCount( numfaces );
+	for ( int i = 0; i < numfaces; ++i )
+	{
+		envindirectdiskface_t &record = faceRecords[i];
+		dface_t *face = &g_pFaces[i];
+		record.lightofs = face->lightofs;
+		record.width = face->m_LightmapTextureSizeInLuxels[0] + 1;
+		record.height = face->m_LightmapTextureSizeInLuxels[1] + 1;
+		memcpy( record.styles, face->styles, sizeof( record.styles ) );
+		record.bumpSampleCount = ( texinfo[face->texinfo].flags & SURF_BUMPLIGHT ) ? ( NUM_BUMP_VECTS + 1 ) : 1;
+		memset( record.reserved, 0, sizeof( record.reserved ) );
+	}
+
+	char outputFilename[MAX_PATH];
+	Q_StripExtension( source, outputFilename, sizeof( outputFilename ) );
+	Q_SetExtension( outputFilename, g_bHDR ? ".envindirect_hdr.lmp" : ".envindirect.lmp", sizeof( outputFilename ) );
+
+	FileHandle_t fp = g_pFileSystem->Open( outputFilename, "wb" );
+	if ( !fp )
+	{
+		Warning( "Failed to open env-indirect sidecar '%s' for writing.\n", outputFilename );
+		g_bEnvIndirectOnlySidecarPass = false;
+		return;
+	}
+
+	envindirectdiskheader_t header;
+	memcpy( header.magic, "EILM", sizeof( header.magic ) );
+	header.version = 1;
+	header.mapRevision = g_MapRevision;
+	header.isHdr = g_bHDR ? 1 : 0;
+	header.faceCount = numfaces;
+	header.lightDataSize = pdlightdata->Count();
+
+	g_pFileSystem->Write( &header, sizeof( header ), fp );
+	if ( faceRecords.Count() > 0 )
+	{
+		g_pFileSystem->Write( faceRecords.Base(), faceRecords.Count() * sizeof( faceRecords[0] ), fp );
+	}
+	if ( pdlightdata->Count() > 0 )
+	{
+		g_pFileSystem->Write( pdlightdata->Base(), pdlightdata->Count(), fp );
+	}
+	g_pFileSystem->Close( fp );
+
+	Msg( "Wrote env-indirect sidecar: %s\n", outputFilename );
+	g_bEnvIndirectOnlySidecarPass = false;
+}
 
 void MakeParents (int nodenum, int parent)
 {
@@ -2312,6 +2454,11 @@ void VRAD_Finish()
 	VMPI_SetCurrentStage( "WriteBSPFile" );
 	WriteBSPFile(platformPath);
 
+	if ( g_bWriteEnvIndirectToDisk )
+	{
+		WriteEnvIndirectLightmapsToDisk();
+	}
+
 	if ( g_bDumpPatches )
 	{
 		for ( int iStyle = 0; iStyle < 4; ++iStyle )
@@ -2403,6 +2550,10 @@ int ParseCommandLine( int argc, char **argv, bool *onlydetail )
 		else if ( !Q_stricmp( argv[i], "-LargeDispSampleRadius" ) )
 		{
 			g_bLargeDispSampleRadius = true;
+		}
+		else if ( !Q_stricmp( argv[i], "-envindirectdisk" ) )
+		{
+			g_bWriteEnvIndirectToDisk = true;
 		}
 		else if (!Q_stricmp(argv[i],"-bounce"))
 		{
@@ -2861,6 +3012,8 @@ void PrintUsage( int argc, char **argv )
 		"  -LargeDispSampleRadius: This can be used if there are splotches of bounced light\n"
 		"                          on terrain. The compile will take longer, but it will gather\n"
 		"                          light across a wider area.\n"
+		"  -envindirectdisk : Write light_environment indirect lightmaps to a sidecar file\n"
+		"                     next to the BSP after the normal bake completes.\n"
         "  -StaticPropLighting   : generate backed static prop vertex lighting\n"
         "  -StaticPropPolys   : Perform shadow tests of static props at polygon precision\n"
         "  -OnlyStaticProps   : Only perform direct static prop lighting (vrad debug option)\n"

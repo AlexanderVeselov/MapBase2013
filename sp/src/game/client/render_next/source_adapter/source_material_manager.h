@@ -19,13 +19,13 @@ struct Material
     {
         kUnlit = 1, kSelfIllum = 2, kWater = 4, kSsBump = 8, kNoDiffuseBump = 16, kNoFog = 32,
         kEnvBaseAlpha = 64, kEnvNormalAlpha = 128, kEnvParallax = 256, kPhong = 512,
-        kPhongBaseAlpha = 1024, kInvertPhongMask = 2048
+        kPhongBaseAlpha = 1024, kInvertPhongMask = 2048, kLocalCubemap = 4096, kHalfLambert = 8192, kSrgbAlbedo = 16384, kLinearModulation = 32768
     };
 
     uint32_t albedo_texture_id = 0;
     uint32_t alpha_test = 0;
     uint32_t blend = kOpaque;
-    float alpha_test_reference = 0.5f;
+    float alpha_test_reference = 0.0f; // Use the pass default when the material has no override.
     uint32_t flags = 0;
     float opacity = 1.0f;
     float tint[3] = {1.0f, 1.0f, 1.0f};

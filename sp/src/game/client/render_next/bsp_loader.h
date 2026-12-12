@@ -16,7 +16,6 @@
 #include <vector>
 
 struct RenderScene;
-class SourceModelManager;
 
 struct Vertex
 {
@@ -43,6 +42,9 @@ struct FaceLightmap
     uint32_t samples_per_style = 1;
     float direction_stride = 0.0f;
     float style_stride = 0.0f;
+    // LDR faces with animated styles are packed by the engine after the styles are summed,
+    // so the shader applies the 8-bit lightmap transfer to the sum.
+    uint32_t ldr_transfer = 0;
 };
 
 struct LightmapAtlas
@@ -60,6 +62,9 @@ struct StaticPropInstance
     Vector origin;
     QAngle angles;
     int skin = 0;
+    int index = 0;
+    unsigned char flags = 0;
+    Vector lighting_origin;
 };
 
 struct BrushModelSourceRange
@@ -74,6 +79,5 @@ struct BrushModelSourceRange
 
 void LoadBsp(char const* filename, RenderScene& io_scene, gpu::DevicePtr const& device, gpu::CommandBuffer& cmd_buffer,
     std::unordered_map<gpu::Image*, gpu::ImageLayout>& image_layouts, SourceTextureManager& texture_manager,
-    SourceMaterialManager& material_manager, SourceModelManager& model_manager, LightmapAtlas& out_lightmap_atlas,
-    std::vector<BrushModelSourceRange>& out_brush_model_ranges);
-void LoadStaticProps(char const* filename, std::vector<StaticPropInstance>& out_static_props);
+    SourceMaterialManager& material_manager, LightmapAtlas& out_lightmap_atlas,
+    std::vector<BrushModelSourceRange>& out_brush_model_ranges, std::vector<StaticPropInstance>& out_static_props);

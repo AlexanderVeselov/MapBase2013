@@ -1,6 +1,6 @@
 #include "render_surface.hlsli"
 
-float4 main(PSInput input) : SV_TARGET0
+float4 main(PSInput input, bool front_face : SV_IsFrontFace) : SV_TARGET0
 {
-    return ShadeSurface(input);
+    return ShadeSurface(input, true, front_face);
 }

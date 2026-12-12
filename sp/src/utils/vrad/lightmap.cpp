@@ -27,6 +27,7 @@ enum
 {
 	AMBIENT_ONLY = 0x1,
 	NON_AMBIENT_ONLY = 0x2,
+	LIGHTENV_ONLY = 0x4,
 };
 
 #define SMOOTHING_GROUP_HARD_EDGE	0xff000000
@@ -1554,30 +1555,32 @@ void CreateDirectLights (void)
 	//
 	// surfaces
 	//
-	unsigned int uiPatchCount = g_Patches.Count();
-	for (i=0; i< uiPatchCount; i++)
 	{
-		p = &g_Patches.Element( i );
-
-		// skip parent patches
-		if (p->child1 != g_Patches.InvalidIndex() )
-			continue;
-
-		if (p->basearea < 1e-6)
-			continue;
-
-		if( VectorAvg( p->baselight ) >= dlight_threshold )
+		unsigned int uiPatchCount = g_Patches.Count();
+		for (i=0; i< uiPatchCount; i++)
 		{
-			dl = AllocDLight( p->origin, true );
+			p = &g_Patches.Element( i );
 
-			dl->light.type = emit_surface;
-			VectorCopy (p->normal, dl->light.normal);
-			Assert( VectorLength( p->normal ) > 1.0e-20 );
-			// scale intensity by number of texture instances
-			VectorScale( p->baselight, lightscale * p->area * p->scale[0] * p->scale[1] / p->basearea, dl->light.intensity );
+			// skip parent patches
+			if (p->child1 != g_Patches.InvalidIndex() )
+				continue;
 
-			// scale to a range that results in actual light
-			VectorScale( dl->light.intensity, DIRECT_SCALE, dl->light.intensity );
+			if (p->basearea < 1e-6)
+				continue;
+
+			if( VectorAvg( p->baselight ) >= dlight_threshold )
+			{
+				dl = AllocDLight( p->origin, true );
+
+				dl->light.type = emit_surface;
+				VectorCopy (p->normal, dl->light.normal);
+				Assert( VectorLength( p->normal ) > 1.0e-20 );
+				// scale intensity by number of texture instances
+				VectorScale( p->baselight, lightscale * p->area * p->scale[0] * p->scale[1] / p->basearea, dl->light.intensity );
+
+				// scale to a range that results in actual light
+				VectorScale( dl->light.intensity, DIRECT_SCALE, dl->light.intensity );
+			}
 		}
 	}
 	
@@ -2585,6 +2588,9 @@ static void ResampleLightAt4Points( SSE_SampleInfo_t& info, int lightStyleIndex,
 	// Iterate over all direct lights and add them to the particular sample
 	for (directlight_t *dl = activelights; dl != NULL; dl = dl->next)
 	{
+		if ( ( flags & LIGHTENV_ONLY ) && ( dl->light.type != emit_skylight ) && ( dl->light.type != emit_skyambient ) )
+			continue;
+
 		if ((flags & AMBIENT_ONLY) && (dl->light.type != emit_skyambient))
 			continue;
 
@@ -2635,6 +2641,45 @@ static void ResampleLightAt4Points( SSE_SampleInfo_t& info, int lightStyleIndex,
 				pLightmap[i][n].AddLight( SubFloat( fxdot[n], i ), dl->light.intensity, SubFloat( out.m_flSunAmount, i ) );
 			}
 		}
+	}
+}
+
+void SampleLightEnvironmentDirectAtPoint( int facenum, int iThread, Vector const &worldPos,
+	Vector const &worldNormal, int lightStyleIndex, LightingValue_t outLight[NUM_BUMP_VECTS + 1] )
+{
+	lightinfo_t l;
+	InitLightinfo( &l, facenum );
+
+	SSE_SampleInfo_t info;
+	InitSampleInfo( l, iThread, info );
+	info.m_NumSamples = 1;
+	info.m_NumSampleGroups = 1;
+
+	info.m_Points.DuplicateVector( worldPos );
+	info.m_Clusters[0] = info.m_Clusters[1] = info.m_Clusters[2] = info.m_Clusters[3] = ClusterFromPoint( worldPos );
+	info.m_PointNormals[0].DuplicateVector( worldNormal );
+
+	if ( info.m_NormalCount > 1 )
+	{
+		Vector bumpVects[NUM_BUMP_VECTS];
+		GetBumpNormals( info.m_pTexInfo->textureVecsTexelsPerWorldUnits[0],
+			info.m_pTexInfo->textureVecsTexelsPerWorldUnits[1], worldNormal, worldNormal, bumpVects );
+		for ( int b = 0; b < NUM_BUMP_VECTS; ++b )
+		{
+			info.m_PointNormals[b + 1].DuplicateVector( bumpVects[b] );
+		}
+	}
+
+	LightingValue_t result[4][NUM_BUMP_VECTS + 1];
+	ResampleLightAt4Points( info, lightStyleIndex, LIGHTENV_ONLY, result );
+
+	for ( int n = 0; n < info.m_NormalCount; ++n )
+	{
+		outLight[n] = result[0][n];
+	}
+	for ( int n = info.m_NormalCount; n < NUM_BUMP_VECTS + 1; ++n )
+	{
+		outLight[n].Zero();
 	}
 }
 

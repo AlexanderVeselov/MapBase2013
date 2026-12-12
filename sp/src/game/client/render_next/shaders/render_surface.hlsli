@@ -13,13 +13,14 @@ struct PSInput
     nointerpolation uint lightmap_index : TEXCOORD8;
     float blend_weight : TEXCOORD9;
     nointerpolation uint ambient_cube_offset : TEXCOORD10;
-    nointerpolation float3 modulation : TEXCOORD11;
+    nointerpolation float4 modulation : TEXCOORD11;
+    nointerpolation uint local_cubemap : TEXCOORD12;
 };
 
 static const uint RENDER_NEW_MAX_TEXTURES = 2048;
 static const uint RENDER_NEXT_MAX_SHADOWMAPS = 4;
 
-#include "surface_material.hlsli"
+#include "scene_lighting.hlsli"
 
 struct Light
 {
@@ -34,49 +35,20 @@ struct FaceLightmap
     uint samples_per_style;
     float direction_stride;
     float style_stride;
+    uint ldr_transfer;
 };
 
 StructuredBuffer<FaceLightmap> g_face_lightmaps : register(t10);
 StructuredBuffer<float> g_light_styles : register(t11);
-StructuredBuffer<float4> g_scene_ambient_cubes : register(t5);
-
-struct RuntimeLight
-{
-    float3 position;
-    float radius;
-    float3 color;
-    uint flags;
-    float3 direction;
-    float outer_cos;
-    float inner_cos;
-};
-StructuredBuffer<RuntimeLight> g_runtime_lights : register(t12);
 
 Texture2D g_textures[RENDER_NEW_MAX_TEXTURES] : register(t0, space1);
 Texture2D g_lightmap : register(t0, space3);
 Texture2D<float> g_shadowmaps[RENDER_NEXT_MAX_SHADOWMAPS] : register(t0, space4);
 StructuredBuffer<Light> g_scene_lights : register(t7);
-StructuredBuffer<MaterialData> g_scene_materials : register(t8);
 StructuredBuffer<float4x4> g_shadow_matrices : register(t9);
 SamplerState g_sampler : register(s0, space2);
 SamplerState g_lightmap_sampler : register(s1, space2);
 SamplerComparisonState g_shadowmap_sampler : register(s2, space2);
-
-cbuffer CameraCB : register(b0)
-{
-    float4x4 g_view_projection;
-    float4x4 g_prev_view_projection;
-    uint g_shadow_light_count;
-    uint g_fog_mode;
-    float g_fog_start;
-    float g_fog_end;
-    float3 g_fog_color;
-    float g_fog_z;
-    float3 g_camera_origin;
-    float g_fog_max_density;
-    uint g_dynamic_light_count;
-    uint g_directional_light_count;
-};
 
 float3 SrgbToLinear(float3 color)
 {
@@ -174,12 +146,77 @@ float4 ApplyDetail(float4 base, float4 detail, uint mode, float factor)
     return base;
 }
 
+// LDR lightmap page round trip, as bsp_loader.cpp ConvertLdrLightmapLuxels does on the CPU for
+// unstyled faces: the engine packs LinearToGamma(light) / overbright into 8 bits after summing the
+// styles, and the shader reads it with an sRGB decode scaled by GammaToLinear(overbright).
+static const float kLdrLightmapScale = 4.5947938f; // pow(2, 2.2)
+
+float3 LdrColorClamp(float3 color)
+{
+    float peak = max(color.r, max(color.g, color.b));
+    return peak > 1.0f ? color / peak : color;
+}
+
+float3 DecodeLdrLightmap(float3 packed)
+{
+    packed = round(saturate(LdrColorClamp(max(packed, 0.0f))) * 255.0f) / 255.0f;
+    return kLdrLightmapScale * SrgbToLinear(packed);
+}
+
+void PackLdrLightmap(inout float3 sums[4], bool bumped)
+{
+    // mathlib LinearToLightmap quantizes linear light to 1/1024 steps over 0..4 first.
+    [unroll]
+    for (int q = 0; q < 4; ++q)
+        sums[q] = min(round(max(sums[q], 0.0f) * 1024.0f), 4095.0f) / 1024.0f;
+    sums[0] = pow(sums[0], 1.0f / 2.2f) * 0.5f;
+    if (bumped)
+    {
+        // Directional maps are rescaled so their average matches the packed flat map.
+        float3 average = (sums[1] + sums[2] + sums[3]) / 3.0f;
+        float3 scale = average > 0.0f ? sums[0] / max(average, 1e-12f) : 0.0f;
+        [unroll]
+        for (int i = 1; i < 4; ++i)
+            sums[i] *= scale;
+
+        // Redistribute overbright directional values like Source's LDR packer: brightest first,
+        // half of the excess going to each other direction.
+        uint order[3] = {3u, 2u, 1u};
+        float peaks[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        [unroll]
+        for (int j = 1; j < 4; ++j)
+            peaks[j] = max(sums[j].r, max(sums[j].g, sums[j].b));
+        if (peaks[order[0]] < peaks[order[1]]) { uint t = order[0]; order[0] = order[1]; order[1] = t; }
+        if (peaks[order[1]] < peaks[order[2]]) { uint t = order[1]; order[1] = order[2]; order[2] = t; }
+        if (peaks[order[0]] < peaks[order[1]]) { uint t = order[0]; order[0] = order[1]; order[1] = t; }
+        [unroll]
+        for (int k = 0; k < 3; ++k)
+        {
+            uint direction = order[k];
+            float peak = max(sums[direction].r, max(sums[direction].g, sums[direction].b));
+            if (peak <= 1.0f)
+                continue;
+            float3 excess = sums[direction] * ((peak - 1.0f) / peak);
+            sums[direction] -= excess;
+            [unroll]
+            for (int m = 0; m < 3; ++m)
+                if (order[m] != direction)
+                    sums[order[m]] += excess * 0.5f;
+        }
+    }
+    [unroll]
+    for (int n = 0; n < 4; ++n)
+        sums[n] = DecodeLdrLightmap(sums[n]);
+}
+
 float3 ReadBakedLight(float2 uv, FaceLightmap face, float3 weights, bool use_bump)
 {
     if ((face.styles & 255u) == 255u)
         return 1.0f;
 
-    float3 sum = 0.0f;
+    bool const bumped = face.samples_per_style == 4;
+    // [0] is the flat map, [1..3] the bump basis directions; all are summed over styles.
+    float3 sums[4] = {float3(0, 0, 0), float3(0, 0, 0), float3(0, 0, 0), float3(0, 0, 0)};
     [loop]
     for (uint slot = 0; slot < 4; ++slot)
     {
@@ -192,22 +229,24 @@ float3 ReadBakedLight(float2 uv, FaceLightmap face, float3 weights, bool use_bum
             continue;
 
         float2 sample_uv = uv + float2(0, face.style_stride * slot);
-        if (use_bump && face.samples_per_style == 4)
+        sums[0] += intensity * g_lightmap.SampleLevel(g_lightmap_sampler, sample_uv, 0).rgb;
+        if (use_bump && bumped)
         {
             [unroll]
-            for (int i = 0; i < 3; ++i)
+            for (int i = 1; i < 4; ++i)
             {
-                float2 bump_uv = sample_uv + float2(face.direction_stride * (i + 1), 0);
-                sum += g_lightmap.SampleLevel(g_lightmap_sampler, bump_uv, 0).rgb * (intensity * weights[i]);
+                float2 bump_uv = sample_uv + float2(face.direction_stride * i, 0);
+                sums[i] += intensity * g_lightmap.SampleLevel(g_lightmap_sampler, bump_uv, 0).rgb;
             }
-        }
-        else
-        {
-            sum += intensity * g_lightmap.SampleLevel(g_lightmap_sampler, sample_uv, 0).rgb;
         }
     }
 
-    return sum;
+    if (face.ldr_transfer != 0)
+        PackLdrLightmap(sums, use_bump && bumped);
+
+    if (use_bump && bumped)
+        return sums[1] * weights[0] + sums[2] * weights[1] + sums[3] * weights[2];
+    return sums[0];
 }
 
 float3 ApplyTangentNormal(float3 normal, float3 tangent_normal, float3 position_x, float3 position_y,
@@ -279,43 +318,10 @@ float3 CorrectReflectionParallax(float3 reflection, float3 position, MaterialDat
         dot(reflection, material.envmap_bounds[1].xyz), dot(reflection, material.envmap_bounds[2].xyz));
     float3 sign_dir = lerp(-1.0f, 1.0f, step(0.0f, box_direction));
     float3 reciprocals = sign_dir / max(abs(box_direction), 1e-6f);
-    float3 exit = max((1.0f - box_position) * reciprocals, (-1.0f - box_position) * reciprocals);
+    // Mapbase's OBB maps the probe volume to [0, 1] (lightmappedgeneric_ps2_3_x.h PARALLAXCORRECT).
+    float3 exit = max((1.0f - box_position) * reciprocals, -box_position * reciprocals);
     float distance_to_exit = min(exit.x, min(exit.y, exit.z));
     return normalize(position + reflection * distance_to_exit - material.envmap_origin);
-}
-
-float3 EvaluateDynamicLights(float3 position, float3 normal, float3 eye_reflection, uint lighting_kind,
-    bool phong, float phong_exponent, out float3 specular)
-{
-    float3 diffuse = 0.0f;
-    specular = 0.0f;
-    uint skip_flag = lighting_kind == 0 ? 1u : 2u; // DLIGHT_NO_WORLD/MODEL_ILLUMINATION
-    [loop]
-    for (uint i = 0; i < g_dynamic_light_count; ++i)
-    {
-        RuntimeLight light = g_runtime_lights[i];
-        float3 delta = light.position - position;
-        float distance_squared = dot(delta, delta);
-        float radius_squared = light.radius * light.radius;
-        if ((light.flags & skip_flag) != 0 || distance_squared >= radius_squared || distance_squared < 1e-8f)
-            continue;
-
-        float3 to_light = delta * rsqrt(distance_squared);
-        float attenuation = (1.0f - distance_squared / radius_squared) * saturate(dot(normal, to_light));
-        if (light.outer_cos > -1.0f)
-        {
-            float cone = dot(-to_light, light.direction);
-            attenuation *= saturate((cone - light.outer_cos) / max(light.inner_cos - light.outer_cos, 1e-4f));
-        }
-        float3 radiance = light.color * attenuation;
-        // The studio ambient cube already comes from the engine's model light cache.
-        if (lighting_kind == 0)
-            diffuse += radiance;
-        if (phong)
-            specular += radiance * pow(saturate(dot(eye_reflection, to_light)), phong_exponent);
-    }
-
-    return diffuse;
 }
 
 float3 EvaluateDirectionalPhong(float3 position, float3 normal, float3 eye_reflection, float exponent)
@@ -336,7 +342,7 @@ float3 EvaluateDirectionalPhong(float3 position, float3 normal, float3 eye_refle
     return specular;
 }
 
-float4 ShadeSurface(PSInput input)
+float4 ShadeSurface(PSInput input, bool translucent_pass, bool front_face)
 {
     MaterialData material = g_scene_materials[input.material_index];
     float2 uv = input.texcoord;
@@ -346,7 +352,8 @@ float4 ShadeSurface(PSInput input)
     float3 position_y = ddy(input.world_position);
 
     float4 base = SampleMaterial(material.albedo_texture_id, material.base_transform, uv, uv_x, uv_y);
-    base.rgb = SrgbToLinear(base.rgb);
+    if ((material.flags & MATERIAL_SRGB_ALBEDO) == 0)
+        base.rgb = SrgbToLinear(base.rgb);
     float blend_weight = saturate(input.blend_weight);
     [branch]
     if (material.albedo2_texture_id != 0)
@@ -354,30 +361,57 @@ float4 ShadeSurface(PSInput input)
         if (material.blend_mask_id != 0)
         {
             float2 mask = SampleMaterial(material.blend_mask_id, material.blend_mask_transform, uv, uv_x, uv_y).rg;
-            blend_weight = smoothstep(mask.g - mask.r, mask.g + max(mask.r, 1.0f / 255.0f), blend_weight);
+            // FANCY_BLENDING: smoothstep(max(0, g - r), min(1, g + r), blend).
+            float min_blend = saturate(mask.g - mask.r);
+            float max_blend = max(saturate(mask.g + mask.r), min_blend + 1.0f / 255.0f);
+            blend_weight = smoothstep(min_blend, max_blend, blend_weight);
         }
         float4 layer = SampleMaterial(material.albedo2_texture_id, material.base2_transform, uv, uv_x, uv_y);
-        layer.rgb = SrgbToLinear(layer.rgb);
+        if ((material.flags & MATERIAL_SRGB_ALBEDO) == 0)
+            layer.rgb = SrgbToLinear(layer.rgb);
         base = lerp(base, layer, blend_weight);
     }
 
-    float selfillum = base.a;
+    // mat_fullbright 2 binds TEXTURE_GREY (128, read as sRGB) and drops detail/specular.
+    if (g_fullbright == 2)
+        base.rgb = SrgbToLinear(128.0f / 255.0f);
+    float base_alpha = base.a;
     float4 detail = 1.0f;
     [branch]
-    if (material.detail_texture_id != 0)
+    if (material.detail_texture_id != 0 && g_fullbright != 2)
     {
+        // The texture view already matches the dx9 sampler sRGB state for this shader and mode.
         detail = SampleMaterial(material.detail_texture_id, material.detail_transform, uv, uv_x, uv_y);
-        if (material.detail_mode == 1 || material.detail_mode == 2 || material.detail_mode == 3
-            || material.detail_mode == 5 || material.detail_mode == 6)
-        {
-            detail.rgb = SrgbToLinear(detail.rgb);
-        }
         detail.rgb *= material.detail_tint;
         base = ApplyDetail(base, detail, material.detail_mode, material.detail_factor);
     }
 
-    if (material.alpha_test != 0)
-        clip(base.a - material.alpha_test_reference);
+    // LightmappedGeneric takes opacity from the blended base layer before applying detail.
+    float alpha = input.lighting_kind == 0 ? base_alpha : base.a;
+    if ((material.flags & (MATERIAL_ENVMAP_BASE_ALPHA | MATERIAL_SELFILLUM)) != 0)
+        alpha = 1.0f;
+    alpha *= material.opacity;
+    bool coverage = input.lighting_kind == 1 && material.alpha_test != 0 && material.blend == 0
+        && g_coverage_samples > 1;
+    if (coverage)
+    {
+        // Resolve alpha-to-coverage on the single-sample DX12 target. Keep opaque texels
+        // in the depth buffer and blend fractional coverage only once, on front faces.
+        alpha = round(saturate(alpha) * g_coverage_samples) / g_coverage_samples;
+        bool full = alpha == 1.0f && input.modulation.a >= 1.0f;
+        if (translucent_pass ? (full || !front_face || alpha == 0.0f) : !full)
+            discard;
+    }
+    else
+    {
+        if (material.alpha_test != 0)
+        {
+            float reference = material.alpha_test_reference > 0.0f ? material.alpha_test_reference : 0.5f;
+            clip(alpha - reference);
+        }
+        if (material.blend == 0)
+            alpha = 1.0f;
+    }
 
     float3 lighting = 1.0f;
     float3 normal = normalize(input.normal);
@@ -428,37 +462,49 @@ float4 ShadeSurface(PSInput input)
             lighting = ReadBakedLight(input.lightmap_texcoord, g_face_lightmaps[input.lightmap_index], bump_weights,
                 use_bump && (material.flags & MATERIAL_NO_DIFFUSE_BUMP) == 0);
         }
-        else
+        bool phong = (material.flags & MATERIAL_PHONG) != 0;
+        // Bump-mapped and Phong models light per pixel; the rest got their lights per vertex.
+        bool const pixel_model_lighting = input.lighting_kind == 2 && (use_bump || phong);
+        if (input.lighting_kind != 0)
         {
-            lighting = use_bump && input.lighting_kind == 2
-                ? SampleAmbientCube(input.ambient_cube_offset, normal) : input.color;
+            lighting = pixel_model_lighting ? SampleAmbientCube(input.ambient_cube_offset, normal) : input.color;
         }
 
         [branch]
         if (g_shadow_light_count != 0 && input.lighting_kind == 2)
             lighting += EvaluateShadowedModelLighting(input.world_position, normal);
 
-        bool phong = (material.flags & MATERIAL_PHONG) != 0;
         [branch]
-        if (phong || (input.lighting_kind == 0 && g_dynamic_light_count != 0))
+        if (phong || pixel_model_lighting
+            || ((input.lighting_kind == 0 || (input.lighting_kind == 1 && use_bump)) && g_dynamic_light_count != 0))
         {
             float3 to_eye = normalize(g_camera_origin - input.world_position);
             float3 reflection = reflect(-to_eye, normal);
             float exponent = max(material.phong_exponent, 1.0f);
+            // C++ only binds the exponent texture when $phongexponent does not override it.
             if (phong && material.phong_exponent_id != 0)
             {
                 exponent = 1.0f + 149.0f * SampleMaterial(material.phong_exponent_id, material.base_transform, uv, uv_x, uv_y).r;
             }
 
             float3 specular;
-            lighting += EvaluateDynamicLights(input.world_position, normal, reflection, input.lighting_kind, phong, exponent, specular);
+            lighting += EvaluateDynamicLights(input.world_position, normal, reflection, input.lighting_kind,
+                input.lighting_kind == 1 && (material.flags & MATERIAL_HALF_LAMBERT) != 0, phong, exponent, specular);
+            if (pixel_model_lighting)
+            {
+                lighting += EvaluateModelLocalLights(input.ambient_cube_offset, input.world_position, normal,
+                    (material.flags & MATERIAL_HALF_LAMBERT) != 0, phong, reflection, exponent, specular);
+            }
             if (phong)
             {
-                specular += EvaluateDirectionalPhong(input.world_position, normal, reflection, exponent);
+                // Without shadow maps the sun is one of the model's local lights.
+                if (input.lighting_kind != 2 || g_shadow_light_count != 0)
+                    specular += EvaluateDirectionalPhong(input.world_position, normal, reflection, exponent);
+                // skin_ps20b: $invertphongmask only affects the envmap mask, not the specular mask.
                 float mask = (material.flags & MATERIAL_PHONG_BASE_ALPHA) != 0 ? base.a : normal_alpha;
-                if ((material.flags & MATERIAL_INVERT_PHONG_MASK) != 0)
-                    mask = 1.0f - mask;
-                float facing = 1.0f - saturate(dot(normal, to_eye));
+                // common_vertexlitgeneric_dx9.h Fresnel(N, V, ranges) uses the squared term.
+                float facing = saturate(1.0f - dot(normal, to_eye));
+                facing *= facing;
                 float fresnel = facing < 0.5f ? lerp(material.phong_fresnel.x, material.phong_fresnel.y, facing * 2.0f)
                     : lerp(material.phong_fresnel.y, material.phong_fresnel.z, facing * 2.0f - 1.0f);
                 phong_color = specular * (mask * fresnel * material.phong_boost) * material.phong_tint;
@@ -467,21 +513,34 @@ float4 ShadeSurface(PSInput input)
 
         if ((material.flags & MATERIAL_SELFILLUM) != 0 || material.selfillum_mask_id != 0)
         {
+            float selfillum = base_alpha;
             if (material.selfillum_mask_id != 0)
                 selfillum = SampleMaterial(material.selfillum_mask_id, material.base_transform, uv, uv_x, uv_y).r;
             lighting = lerp(lighting, material.selfillum_tint, selfillum);
         }
     }
 
-    float3 color = base.rgb * material.tint * input.modulation * lighting + phong_color;
+    float3 modulation = input.modulation.rgb;
+    if ((material.flags & MATERIAL_LINEAR_MODULATION) != 0)
+        modulation = modulation > 1.0f ? modulation : pow(max(modulation, 0.0f), 2.2f);
+    if (g_fullbright == 1)
+        lighting = 1.0f;
+    float3 tint = material.tint;
+    if (g_fullbright == 2)
+    {
+        tint = 1.0f;
+        modulation = 1.0f;
+        phong_color = 0.0f;
+    }
+    float3 color = base.rgb * tint * modulation * lighting + phong_color;
     [branch]
-    if (material.envmap_id != 0)
+    if ((material.envmap_id != 0 || input.local_cubemap != 0) && g_fullbright != 2)
     {
         float3 to_eye = normalize(g_camera_origin - input.world_position);
         float3 direction = reflect(-to_eye, normal);
         if ((material.flags & MATERIAL_ENVMAP_PARALLAX) != 0)
             direction = CorrectReflectionParallax(direction, input.world_position, material);
-        float3 reflected = SampleReflection(material.envmap_id, direction);
+        float3 reflected = SampleReflection(input.local_cubemap != 0 ? input.local_cubemap : material.envmap_id, direction);
         float3 mask = 1.0f;
         if (material.envmap_mask_id != 0)
             mask = SampleMaterial(material.envmap_mask_id, material.envmap_mask_transform, uv, uv_x, uv_y).rgb;
@@ -489,6 +548,8 @@ float4 ShadeSurface(PSInput input)
             mask *= 1.0f - base.a;
         if ((material.flags & MATERIAL_ENVMAP_NORMAL_ALPHA) != 0)
             mask *= normal_alpha;
+        if ((material.flags & (MATERIAL_PHONG | MATERIAL_INVERT_PHONG_MASK)) == (MATERIAL_PHONG | MATERIAL_INVERT_PHONG_MASK))
+            mask = 1.0f - mask;
         reflected *= mask * material.envmap_tint;
         reflected = lerp(reflected, reflected * reflected, material.envmap_contrast);
         float grey = dot(reflected, float3(0.299f, 0.587f, 0.114f));
@@ -508,12 +569,23 @@ float4 ShadeSurface(PSInput input)
             color += saturate(multiplier * detail.rgb + offset);
         }
     }
+    color *= g_linear_tone_scale;
     if (g_fog_mode != 0 && (material.flags & MATERIAL_NO_FOG) == 0)
     {
         float inv_range = rcp(max(g_fog_end - g_fog_start, 1e-5f));
-        float fog = g_fog_mode == 2 ? saturate((g_fog_z - input.world_position.z - 2.0f) * inv_range)
-            : min(g_fog_max_density, saturate((distance(g_camera_origin, input.world_position) - g_fog_start) * inv_range));
+        float fog;
+        if (g_fog_mode == 2)
+        {
+            fog = saturate((g_fog_z - input.world_position.z - 2.0f) * inv_range);
+        }
+        else
+        {
+            // Source's BlendPixelFog squares only the density-limited range fog.
+            float range = (distance(g_camera_origin, input.world_position) - g_fog_start) * inv_range;
+            fog = saturate(min(g_fog_max_density, range));
+            fog *= fog;
+        }
         color = lerp(color, material.blend == 2 ? 0.0f : SrgbToLinear(g_fog_color), fog);
     }
-    return float4(LinearToSrgb(color), base.a * material.opacity);
+    return float4(LinearToSrgb(color), alpha * input.modulation.a);
 }

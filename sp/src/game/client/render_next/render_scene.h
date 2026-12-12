@@ -9,6 +9,7 @@
 
 #include <cstdint>
 #include <array>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -56,7 +57,8 @@ inline SceneTransform MakeSceneTransform(matrix3x4_t const& source_transform)
 
 struct RenderInstance
 {
-    static constexpr uint32_t kInvalidVertexColorOffset = UINT32_MAX;
+    static constexpr uint32_t kShadowOnly = 2;
+    static constexpr uint32_t kColorOnly = 3;
     static constexpr uint32_t kInvalidAmbientCubeOffset = UINT32_MAX;
     static constexpr uint32_t kInvalidBoneOffset = UINT32_MAX;
     static constexpr uint32_t kVisible = 1;
@@ -68,21 +70,16 @@ struct RenderInstance
     uint32_t index_count = 0;
     uint32_t material_index = 0;
     uint32_t transform_index = 0;
-    uint32_t vertex_color_offset = kInvalidVertexColorOffset;
+    uint32_t local_cubemap = 0;
     uint32_t ambient_cube_offset = kInvalidAmbientCubeOffset;
     uint32_t bone_offset = kInvalidBoneOffset;
     uint32_t bone_count = 0;
     uint32_t is_visible = kVisible;
-    uint32_t padding0 = 0;
+    uint32_t static_color_offset = UINT32_MAX;
     uint32_t lightmap_index = 0;
 };
 
 static_assert(sizeof(RenderInstance) == 64, "RenderInstance must match HLSL InstanceData layout");
-
-struct VertexColorData
-{
-    float color[4] = {1.0f, 1.0f, 1.0f, 1.0f};
-};
 
 struct AmbientCubeColorData
 {
@@ -159,6 +156,13 @@ inline SceneBoneMatrix MakeSceneBoneMatrix(matrix3x4_t const& source_transform)
     return bone_matrix;
 }
 
+struct ReflectionProbe
+{
+    Vector origin;
+    std::string texture_name;
+    uint32_t texture_id = UINT32_MAX;
+};
+
 struct RenderScene
 {
     static constexpr uint32_t kMaxShadowmaps = 4;
@@ -168,8 +172,10 @@ struct RenderScene
     MirroredBuffer<uint32_t> indices;
     MirroredBuffer<SceneTransform> transforms{gpu::BufferFlags::kShaderResource};
     gpu::BufferPtr prev_transforms;
+    unsigned vhv_count = 0;
+    uint32_t coverage_samples = 1;
+    MirroredBuffer<uint32_t> static_colors{gpu::BufferFlags::kShaderResource};
     MirroredBuffer<SceneBoneMatrix> bones{gpu::BufferFlags::kShaderResource};
-    MirroredBuffer<VertexColorData> vertex_colors{gpu::BufferFlags::kShaderResource};
     MirroredBuffer<AmbientCubeColorData> ambient_cubes{gpu::BufferFlags::kShaderResource};
     MirroredBuffer<SceneLight> lights{gpu::BufferFlags::kShaderResource};
     MirroredBuffer<ShadowMatrix> shadow_matrices{gpu::BufferFlags::kShaderResource};
@@ -183,6 +189,8 @@ struct RenderScene
     gpu::ImagePtr fallback_shadowmap_texture;
     gpu::ImagePtr lightmap_texture;
     std::vector<gpu::ImagePtr> shadowmap_textures;
+    std::vector<ReflectionProbe> reflection_probes;
+    std::string default_cubemap;
     std::array<uint32_t, 6> skybox_texture_ids = {};
 
     void Reset()
@@ -192,7 +200,8 @@ struct RenderScene
         transforms.Reset();
         prev_transforms.reset();
         bones.Reset();
-        vertex_colors.Reset();
+        vhv_count = 0;
+        static_colors.Reset();
         ambient_cubes.Reset();
         lights.Reset();
         shadow_matrices.Reset();
@@ -206,6 +215,8 @@ struct RenderScene
         fallback_shadowmap_texture.reset();
         lightmap_texture.reset();
         shadowmap_textures.clear();
+        reflection_probes.clear();
+        default_cubemap.clear();
         skybox_texture_ids.fill(0);
     }
 

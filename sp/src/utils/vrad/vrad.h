@@ -340,6 +340,8 @@ extern  float	gamma_value;
 extern	float	indirect_sun;
 extern	float	smoothing_threshold;
 extern	int		dlight_map;
+extern	bool	g_bWriteEnvIndirectToDisk;
+extern	bool	g_bEnvIndirectOnlySidecarPass;
 
 extern float	g_flMaxDispSampleSize;
 extern float	g_SunAngularExtent;
@@ -455,6 +457,8 @@ void GatherSampleLightSSE( SSE_sampleLightOutput_t &out, directlight_t *dl, int 
 					   int nLFlags = 0,					// GATHERLFLAGS_xxx
 					   int static_prop_to_skip=-1,
 					   float flEpsilon = 0.0 );
+void SampleLightEnvironmentDirectAtPoint( int facenum, int iThread, Vector const &worldPos,
+	Vector const &worldNormal, int lightStyleIndex, LightingValue_t outLight[NUM_BUMP_VECTS + 1] );
 //void GatherSampleSkyLightSSE( SSE_sampleLightOutput_t &out, directlight_t *dl, int facenum, 
 //							 FourVectors const& pos, FourVectors *pNormals, int normalCount, int iThread,
 //							 int nLFlags = 0,

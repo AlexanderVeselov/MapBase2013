@@ -2,6 +2,7 @@
 
 #include "../render_backend.h"
 #include "../render_scene.h"
+#include "mathlib/vmatrix.h"
 
 #include <array>
 #include <vector>
@@ -15,8 +16,12 @@ struct RenderTaskContext
     uint32_t viewport_width = 0;
     uint32_t viewport_height = 0;
     bool shadowmaps_enabled = false;
+    bool preserve_background = false;
     Vector camera_origin;
     Vector camera_forward;
+    VMatrix const* clip_reprojection = nullptr; // current clip -> previous clip, row-vector convention
+    Vector2D jitter_ndc = Vector2D(0.0f, 0.0f);
+    bool taa_enabled = false;
 };
 
 class RenderTask

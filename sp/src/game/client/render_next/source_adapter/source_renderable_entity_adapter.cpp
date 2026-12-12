@@ -3,16 +3,41 @@
 
 #include "c_baseanimating.h"
 #include "cliententitylist.h"
+#include "clientleafsystem.h"
+#include "engine/ICollideable.h"
+#include "engine/istaticpropmgr.h"
+#include "gamebspfile.h"
 #include "engine/ivmodelinfo.h"
 #include "icliententity.h"
 #include "model_types.h"
 #include "source_scene_utils.h"
+#include "source_model_manager.h"
+#include "dlight.h"
+#include "iefx.h"
+
+#include <cstring>
 
 #include <cstdlib>
 #include <unordered_map>
 
 namespace
 {
+ReflectionProbe& NearestProbe(std::vector<ReflectionProbe>& probes, Vector const& origin)
+{
+    ReflectionProbe* nearest = &probes.front();
+    float best_distance = nearest->origin.DistToSqr(origin);
+    for (auto& probe : probes)
+    {
+        float distance = probe.origin.DistToSqr(origin);
+        if (distance < best_distance)
+        {
+            nearest = &probe;
+            best_distance = distance;
+        }
+    }
+    return *nearest;
+}
+
 bool TryParseBrushSubmodelIndex(char const* model_name, int& out_submodel_index)
 {
     if (!model_name || model_name[0] != '*')
@@ -32,7 +57,8 @@ bool TryParseBrushSubmodelIndex(char const* model_name, int& out_submodel_index)
 }
 }
 
-void SourceRenderableEntityAdapter::UpdateRenderableEntities(RenderScene& scene, SourceSceneBuildCache const& build_cache,
+void SourceRenderableEntityAdapter::UpdateRenderableEntities(RenderScene& scene, CClientRenderablesList const* renderables,
+    SourceSceneBuildCache& build_cache,
     SourceModelManager& model_manager, gpu::DevicePtr const& device, gpu::CommandBuffer& cmd_buffer,
     std::unordered_map<gpu::Image*, gpu::ImageLayout>& image_layouts, SourceTextureManager& texture_manager,
     SourceMaterialManager& material_manager)
@@ -41,12 +67,138 @@ void SourceRenderableEntityAdapter::UpdateRenderableEntities(RenderScene& scene,
     scene.transforms.Clear();
     scene.transforms.Append(build_cache.static_transforms);
     scene.bones.Clear();
-    scene.vertex_colors.Clear();
-    scene.vertex_colors.Append(build_cache.static_vertex_colors);
     scene.ambient_cubes.Clear();
-    scene.ambient_cubes.Append(build_cache.static_ambient_cubes);
     scene.instances.Clear();
     scene.instances.Append(build_cache.static_instances);
+
+    auto bind_reflections = [&](uint32_t first_instance, Vector const& lighting_origin)
+    {
+        if (scene.reflection_probes.empty())
+            return;
+        ReflectionProbe* probe = nullptr;
+        for (uint32_t i = first_instance; i < scene.instances.Size(); ++i)
+        {
+            RenderInstance& instance = scene.instances.Data()[i];
+            if (!(scene.materials[instance.material_index].flags & Material::kLocalCubemap))
+                continue;
+            if (!probe)
+            {
+                probe = &NearestProbe(scene.reflection_probes, lighting_origin);
+                if (probe->texture_id == UINT32_MAX)
+                {
+                    probe->texture_id = texture_manager.LoadTexture(device, cmd_buffer, image_layouts,
+                        probe->texture_name.c_str(), SourceTextureManager::Usage::kCubemap);
+                }
+            }
+            instance.local_cubemap = probe->texture_id;
+        }
+    };
+
+    if (!build_cache.pending_props.empty() && staticpropmgr && modelinfo)
+    {
+        auto const& props = build_cache.pending_props;
+        build_cache.props.reserve(props.size());
+        for (auto const& prop : props)
+        {
+            ICollideable* collideable = staticpropmgr->GetStaticPropByIndex(prop.index);
+            IClientUnknown* unknown = collideable ? collideable->GetIClientUnknown() : nullptr;
+            IClientRenderable* renderable = unknown ? unknown->GetClientRenderable() : nullptr;
+            if (!renderable || !renderable->GetModel())
+                continue;
+            matrix3x4_t transform;
+            AngleMatrix(prop.angles, prop.origin, transform);
+            Vector lighting_origin = prop.lighting_origin;
+            if (!(prop.flags & STATIC_PROP_USE_LIGHTING_ORIGIN))
+                modelinfo->GetIlluminationPoint(renderable->GetModel(), renderable, prop.origin, prop.angles, &lighting_origin);
+
+            uint32_t first = scene.instances.Size();
+            if (!model_manager.LoadModel(prop.model_name.c_str(), prop.skin, 0, transform, &lighting_origin, scene,
+                    RenderInstance::kInvalidBoneOffset, 0, device, cmd_buffer, image_layouts, texture_manager, material_manager,
+                    nullptr, &prop))
+                continue;
+            bind_reflections(first, lighting_origin);
+            for (uint32_t i = first; i < scene.instances.Size(); ++i)
+                scene.instances.Data()[i].is_visible = (prop.flags & STATIC_PROP_NO_SHADOW)
+                    ? RenderInstance::kHidden : RenderInstance::kShadowOnly;
+            bool ambient_lit = first < scene.instances.Size()
+                && scene.instances[first].ambient_cube_offset != RenderInstance::kInvalidAmbientCubeOffset;
+            Vector bounds_min, bounds_max;
+            collideable->WorldSpaceSurroundingBounds(&bounds_min, &bounds_max);
+            build_cache.props[renderable] = {first, scene.instances.Size(), lighting_origin, bounds_min, bounds_max,
+                ambient_lit};
+        }
+        build_cache.static_transforms = scene.transforms.ToVector();
+        build_cache.static_instances = scene.instances.ToVector();
+        DevMsg("RenderNext: %u/%u static props, %u VHV, %u vertex colors.\n",
+            unsigned(build_cache.props.size()), unsigned(props.size()), scene.vhv_count, scene.static_colors.Size());
+        build_cache.pending_props.clear();
+    }
+
+    // Follow Source's visibility list, including static props moved into the translucent
+    // group by distance fading. Never suppress the native draw for an unhandled prop.
+    if (renderables && !build_cache.props.empty())
+    {
+        // Static prop lighting only changes with light styles, dynamic lights or the shadow map
+        // mode; rebuild it (engine samples plus traces) only then.
+        uint64_t lighting_signature = 14695981039346656037ull;
+        auto hash = [&](uint32_t value) { lighting_signature = (lighting_signature ^ value) * 1099511628211ull; };
+        for (int style = 0; style < MAX_LIGHTSTYLES; ++style)
+        {
+            float value = engine->LightStyleValue(style);
+            uint32_t bits;
+            std::memcpy(&bits, &value, sizeof(bits));
+            hash(bits);
+        }
+        hash(scene.shadowmap_textures.empty() ? 0u : 1u);
+        dlight_t* active_dlights[MAX_DLIGHTS];
+        bool const dynamic_lights = effects && effects->CL_GetActiveDLights(active_dlights) != 0;
+
+        static ConVarRef draw_props("r_drawstaticprops", true);
+        bool draw = !draw_props.IsValid() || draw_props.GetBool();
+        auto submit_group = [&](int group)
+        {
+            for (int n = 0; n < renderables->m_RenderGroupCounts[group]; ++n)
+            {
+                auto* renderable = renderables->m_RenderGroups[group][n].m_pRenderable;
+                auto it = build_cache.props.find(renderable);
+                if (it == build_cache.props.end())
+                    continue;
+                float opacity = renderable->GetFxBlend() / 255.0f;
+                uint32_t ambient_cube_offset = RenderInstance::kInvalidAmbientCubeOffset;
+                SourceSceneBuildCache::PropRange& range = it->second;
+                if (range.ambient_lit && opacity > 0.0f && draw)
+                {
+                    ambient_cube_offset = scene.ambient_cubes.Size();
+                    if (!dynamic_lights && range.lighting_signature == lighting_signature && !range.lighting.empty())
+                    {
+                        for (AmbientCubeColorData const& data : range.lighting)
+                            scene.ambient_cubes.Append(data);
+                    }
+                    else
+                    {
+                        AppendAmbientCube(range.lighting_origin, scene, &range.bounds_min, &range.bounds_max);
+                        range.lighting.assign(scene.ambient_cubes.Data() + ambient_cube_offset,
+                            scene.ambient_cubes.Data() + scene.ambient_cubes.Size());
+                        range.lighting_signature = dynamic_lights ? 0 : lighting_signature;
+                    }
+                }
+                for (uint32_t i = it->second.first; i < it->second.end; ++i)
+                {
+                    if (it->second.ambient_lit)
+                        scene.instances.Data()[i].ambient_cube_offset = ambient_cube_offset;
+                    RenderInstance& instance = scene.instances.Data()[i];
+                    if (opacity > 0.0f && draw)
+                        instance.is_visible = build_cache.static_instances[i].is_visible == RenderInstance::kHidden
+                            ? RenderInstance::kColorOnly : RenderInstance::kVisible;
+                    instance.color[3] = opacity;
+                }
+                drawn_entities_.insert(renderable);
+            }
+        };
+        for (int group = RENDER_GROUP_OPAQUE_STATIC_HUGE; group <= RENDER_GROUP_OPAQUE_STATIC; group += 2)
+            submit_group(group);
+        submit_group(RENDER_GROUP_TRANSLUCENT_ENTITY);
+    }
 
     if (!cl_entitylist || !modelinfo)
     {
@@ -139,11 +291,16 @@ void SourceRenderableEntityAdapter::UpdateRenderableEntities(RenderScene& scene,
 
             float modulation[3];
             renderable->GetColorModulation(modulation);
-            if (!model_manager.LoadModel(model_name, renderable->GetSkin(), renderable->GetBody(), model_to_world, false,
+            Vector lighting_origin;
+            modelinfo->GetIlluminationPoint(model, renderable, renderable->GetRenderOrigin(),
+                renderable->GetRenderAngles(), &lighting_origin);
+            uint32_t first_instance = scene.instances.Size();
+            if (!model_manager.LoadModel(model_name, renderable->GetSkin(), renderable->GetBody(), model_to_world, &lighting_origin,
                     scene, bone_offset, bone_count, device, cmd_buffer, image_layouts, texture_manager, material_manager, modulation))
             {
                 continue;
             }
+            bind_reflections(first_instance, lighting_origin);
         }
         else if (model_type == mod_brush)
         {

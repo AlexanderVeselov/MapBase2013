@@ -4460,9 +4460,8 @@ static void DrawOpaqueRenderables_DrawStaticProps( CClientRenderablesList::CEntr
 
 	for( CClientRenderablesList::CEntry *itEntity = pEntitiesBegin; itEntity < pEntitiesEnd; ++ itEntity )
 	{
-		if ( itEntity->m_pRenderable )
-			/**/;
-		else
+		if ( !itEntity->m_pRenderable ||
+			( bRenderNextComposited && GetRenderNextInstance()->DrawsEntity( itEntity->m_pRenderable ) ) )
 			continue;
 
 		if ( g_pStudioStatsEntity != NULL && g_CurrentViewID == VIEW_MAIN && itEntity->m_pRenderable == g_pStudioStatsEntity )
@@ -6098,7 +6097,9 @@ void CBaseWorldView::DrawExecute( float waterHeight, view_id_t viewID, float wat
 				C_BasePlayer *pPlayer = C_BasePlayer::GetLocalPlayer();
 				float fogMaxDensity = GetFogMaxDensity( pPlayer ? pPlayer->GetFogParams() : NULL );
 				bool bFlashlightOn = pPlayer && pPlayer->IsEffectActive( EF_DIMLIGHT );
-				bRenderNextComposited = m_pMainView->GetRenderNext()->RenderView( *this, fogMaxDensity, bFlashlightOn );
+				// Source can already have drawn the 3D sky or cleared to the far fog color.
+				bool preserveBackground = !( m_DrawFlags & DF_DRAWSKYBOX );
+				bRenderNextComposited = m_pMainView->GetRenderNext()->RenderView( *this, fogMaxDensity, bFlashlightOn, preserveBackground, m_pRenderablesList );
 			}
 		}
 #endif

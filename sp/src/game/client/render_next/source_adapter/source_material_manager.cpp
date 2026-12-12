@@ -6,6 +6,7 @@
 #include "materialsystem/imaterial.h"
 #include "materialsystem/imaterialvar.h"
 #include "materialsystem/itexture.h"
+#include "vtf/vtf.h"
 #include "texture_group_names.h"
 
 #include <algorithm>
@@ -81,7 +82,7 @@ bool ResolveTextureName(IMaterial* material, char const* name, std::string& out_
     return !out_texture_name.empty();
 }
 
-void ReadTextureTransform(IMaterial* material, char const* name, float (&rows)[2][4], float scale = 1.0f)
+void ReadTextureTransform(IMaterial* material, char const* name, float (&rows)[2][4])
 {
     IMaterialVar* value = DefinedMaterialVar(material, name);
     if (value && value->GetType() == MATERIAL_VAR_TYPE_MATRIX)
@@ -91,10 +92,28 @@ void ReadTextureTransform(IMaterial* material, char const* name, float (&rows)[2
             for (int col = 0; col < 4; ++col)
                 rows[row][col] = matrix[row][col];
     }
+}
 
-    for (auto& row : rows)
-        for (float& component : row)
-            component *= scale;
+// CBaseVSShader::SetVertexShaderTextureScaledTransform: $detailscale may be a float or a 2D vector.
+void ApplyTextureScale(IMaterialVar* scale_var, float (&rows)[2][4], float default_scale)
+{
+    float scale[2] = {default_scale, default_scale};
+    if (scale_var && scale_var->GetType() == MATERIAL_VAR_TYPE_VECTOR)
+        scale_var->GetVecValue(scale, 2);
+    else if (scale_var)
+        scale[0] = scale[1] = scale_var->GetFloatValue();
+    rows[0][0] *= scale[0];
+    rows[0][1] *= scale[1];
+    rows[1][0] *= scale[0];
+    rows[1][1] *= scale[1];
+    rows[0][3] *= scale[0];
+    rows[1][3] *= scale[1];
+}
+
+// GammaToLinear as used by the dx9 helpers: values above 1 are treated as already linear.
+float SourceGammaToLinear(float value)
+{
+    return value > 1.0f ? value : powf((std::max)(value, 0.0f), 2.2f);
 }
 
 void ReadMaterialTint(IMaterial* material, char const* name, float (&tint)[3])
@@ -117,12 +136,8 @@ void ResolveMaterialAlphaTestState(IMaterial* material, Material& out_material)
 
     out_material.alpha_test = 1;
 
-    bool found = false;
-    IMaterialVar* alpha_test_reference_var = material->FindVar("$alphatestreference", &found, false);
-    if (found && alpha_test_reference_var && alpha_test_reference_var->GetFloatValue() > 0.0f)
-    {
-        out_material.alpha_test_reference = alpha_test_reference_var->GetFloatValue();
-    }
+    if (auto* reference = DefinedMaterialVar(material, "$alphatestreference"))
+        out_material.alpha_test_reference = std::clamp(reference->GetFloatValue(), 0.0f, 1.0f);
 }
 
 void ResolveMaterialProperties(IMaterial* material, Material& out_material)
@@ -133,11 +148,15 @@ void ResolveMaterialProperties(IMaterial* material, Material& out_material)
     }
 
     char const* shader = material->GetShaderName();
+    // VertexLitGeneric/UnlitGeneric (and the Phong skin path) share one dx9 helper.
+    bool const vertex_lit = shader && (Q_stristr(shader, "VertexLitGeneric") || Q_stristr(shader, "UnlitGeneric"));
     if (shader && (!Q_stricmp(shader, "Water") || !Q_stricmp(shader, "SDK_Water")
         || !Q_stricmp(shader, "Water_DX90") || !Q_stricmp(shader, "SDK_Water_DX90")))
         out_material.flags |= Material::kWater;
     if (shader && (!Q_stricmp(shader, "UnlitGeneric") || !Q_stricmp(shader, "SDK_UnlitGeneric")))
         out_material.flags |= Material::kUnlit;
+    if (material->GetMaterialVarFlag(MATERIAL_VAR_HALFLAMBERT))
+        out_material.flags |= Material::kHalfLambert;
     if (material->GetMaterialVarFlag(MATERIAL_VAR_SELFILLUM))
         out_material.flags |= Material::kSelfIllum;
     if (material->GetMaterialVarFlag(MATERIAL_VAR_NOFOG))
@@ -166,14 +185,40 @@ void ResolveMaterialProperties(IMaterial* material, Material& out_material)
     IMaterialVar* alpha = material->FindVar("$alpha", &found, false);
     if (found && alpha && alpha->IsDefined())
         out_material.opacity = alpha->GetFloatValue();
+    if (auto* alpha2 = DefinedMaterialVar(material, "$alpha2"); alpha2 && alpha2->GetFloatValue() > 0.0f)
+        out_material.opacity *= alpha2->GetFloatValue();
 
     ReadMaterialTint(material, "$color", out_material.tint);
+    float color2[3] = {1.0f, 1.0f, 1.0f};
+    ReadMaterialTint(material, "$color2", color2);
+    for (int i = 0; i < 3; ++i)
+        out_material.tint[i] *= color2[i];
     ReadMaterialTint(material, "$detailtint", out_material.detail_tint);
+    if (vertex_lit)
+    {
+        // SetModulationPixelShaderDynamicState_LinearColorSpace / SetPixelShaderConstantGammaToLinear.
+        out_material.flags |= Material::kLinearModulation;
+        for (int i = 0; i < 3; ++i)
+        {
+            out_material.tint[i] = SourceGammaToLinear(out_material.tint[i]);
+            out_material.detail_tint[i] = SourceGammaToLinear(out_material.detail_tint[i]);
+        }
+    }
     ReadMaterialTint(material, "$selfillumtint", out_material.selfillum_tint);
-    ReadMaterialTint(material, "$envmaptint", out_material.envmap_tint);
+    if (auto* tint = DefinedMaterialVar(material, "$envmaptint"); tint && tint->GetType() == MATERIAL_VAR_TYPE_VECTOR)
+    {
+        // VertexLitGeneric uploads this constant with SetEnvMapTintPixelShaderDynamicStateGammaToLinear.
+        if (vertex_lit)
+            tint->GetLinearVecValue(out_material.envmap_tint, 3);
+        else
+            tint->GetVecValue(out_material.envmap_tint, 3);
+    }
     ReadMaterialTint(material, "$phongtint", out_material.phong_tint);
     ReadMaterialTint(material, "$phongfresnelranges", out_material.phong_fresnel);
-    if (auto* value = DefinedMaterialVar(material, "$phongexponent"))
+    // skin_dx9_helper: a positive $phongexponent overrides the exponent texture; otherwise the
+    // shader reads 1 + 149 * r from $phongexponenttexture, or from a white texture when absent.
+    out_material.phong_exponent = 150.0f;
+    if (auto* value = DefinedMaterialVar(material, "$phongexponent"); value && value->GetFloatValue() > 0.0f)
         out_material.phong_exponent = value->GetFloatValue();
     if (auto* value = DefinedMaterialVar(material, "$phongboost"))
         out_material.phong_boost = value->GetFloatValue();
@@ -206,17 +251,29 @@ void ResolveMaterialProperties(IMaterial* material, Material& out_material)
         }
     }
 
-    auto* detail_scale = DefinedMaterialVar(material, "$detailscale");
     ReadTextureTransform(material, "$basetexturetransform", out_material.base_transform);
+    // Without $basetexturetransform2, LightmappedGeneric samples $basetexture2 with the base coordinates.
+    std::copy(&out_material.base_transform[0][0], &out_material.base_transform[0][0] + 8, &out_material.base2_transform[0][0]);
     ReadTextureTransform(material, "$basetexturetransform2", out_material.base2_transform);
-    ReadTextureTransform(material, "$detailtexturetransform", out_material.detail_transform,
-        detail_scale ? detail_scale->GetFloatValue() : 4.0f);
+
+    // LightmappedGeneric always derives detail UVs from $basetexturetransform. VertexLitGeneric uses
+    // $detailtexturetransform when it is defined. Both scale the result by $detailscale (default 4).
+    std::copy(&out_material.base_transform[0][0], &out_material.base_transform[0][0] + 8, &out_material.detail_transform[0][0]);
+    if (vertex_lit)
+        ReadTextureTransform(material, "$detailtexturetransform", out_material.detail_transform);
+    ApplyTextureScale(DefinedMaterialVar(material, "$detailscale"), out_material.detail_transform, 4.0f);
+
     ReadTextureTransform(material, "$bumptransform", out_material.bump_transform);
     ReadTextureTransform(material, "$bumptransform2", out_material.bump2_transform);
     if (auto* value = DefinedMaterialVar(material, "$bumptransform2"); !value)
         ReadTextureTransform(material, "$bumptransform", out_material.bump2_transform);
-    ReadTextureTransform(material, "$blendmasktransform", out_material.blend_mask_transform);
-    ReadTextureTransform(material, "$envmapmasktransform", out_material.envmap_mask_transform);
+    // The LightmappedGeneric pixel shader samples $blendmodulatetexture with the base coordinates.
+    std::copy(&out_material.base_transform[0][0], &out_material.base_transform[0][0] + 8, &out_material.blend_mask_transform[0][0]);
+    // VertexLitGeneric samples $envmapmask with the base coordinates too.
+    if (vertex_lit)
+        std::copy(&out_material.base_transform[0][0], &out_material.base_transform[0][0] + 8, &out_material.envmap_mask_transform[0][0]);
+    else
+        ReadTextureTransform(material, "$envmapmasktransform", out_material.envmap_mask_transform);
 }
 }
 
@@ -256,25 +313,58 @@ uint32_t SourceMaterialManager::LoadMaterial(gpu::DevicePtr const& device, gpu::
     IMaterial* source_material = FindNamedMaterial(material_name);
     ResolveMaterialAlphaTestState(source_material, material);
     ResolveMaterialProperties(source_material, material);
-    auto load_texture = [&](char const* parameter, bool cubemap = false)
+    using Usage = SourceTextureManager::Usage;
+    auto load_texture = [&](char const* parameter, Usage usage = Usage::kRaw)
     {
         std::string name;
         return ResolveTextureName(source_material, parameter, name)
-            ? texture_manager.LoadTexture(device, cmd_buffer, image_layouts, name.c_str(), cubemap) : 0u;
+            ? texture_manager.LoadTexture(device, cmd_buffer, image_layouts, name.c_str(), usage) : 0u;
     };
-    material.albedo_texture_id = load_texture("$basetexture");
-    material.albedo2_texture_id = load_texture("$basetexture2");
-    material.detail_texture_id = load_texture("$detail");
+    // Both LightmappedGeneric and VertexLitGeneric enable sRGB reads for the base textures
+    // (samplers 0 and 7). Decode texels before filtering like the hardware does, keeping
+    // alpha and all non-color texture reads in their original representation.
+    char const* shader = source_material ? source_material->GetShaderName() : nullptr;
+    bool vertex_lit = shader && (Q_stristr(shader, "VertexLitGeneric") || Q_stristr(shader, "UnlitGeneric"));
+    material.flags |= Material::kSrgbAlbedo;
+    material.albedo_texture_id = load_texture("$basetexture", Usage::kSrgb);
+    material.albedo2_texture_id = load_texture("$basetexture2", Usage::kSrgb);
+
+    // Detail sampler sRGB state: LightmappedGeneric only for mode 1 (additive), VertexLitGeneric
+    // for every mode except 0 (mod2x). LightmappedGeneric also switches ssbump details to 10/11.
+    if (auto* detail = DefinedMaterialVar(source_material, "$detail"); detail && detail->IsTexture())
+    {
+        ITexture* detail_texture = detail->GetTextureValue();
+        if (!vertex_lit && detail_texture && !detail_texture->IsError()
+            && (detail_texture->GetFlags() & TEXTUREFLAGS_SSBUMP))
+        {
+            bool has_bump = DefinedMaterialVar(source_material, "$bumpmap") != nullptr;
+            material.detail_mode = has_bump ? 10u : 11u;
+        }
+    }
+    bool const srgb_detail = vertex_lit ? material.detail_mode != 0 : material.detail_mode == 1;
+    material.detail_texture_id = load_texture("$detail", srgb_detail ? Usage::kSrgb : Usage::kRaw);
     material.bump_texture_id = load_texture("$bumpmap");
     material.bump2_texture_id = load_texture("$bumpmap2");
     material.blend_mask_id = load_texture("$blendmodulatetexture");
-    material.selfillum_mask_id = load_texture("$selfillummask");
-    material.envmap_id = load_texture("$envmap", true);
+    // Only VertexLitGeneric has $selfillummask, and only together with $selfillum.
+    if (vertex_lit && (material.flags & Material::kSelfIllum))
+        material.selfillum_mask_id = load_texture("$selfillummask");
+    // GetTextureValue for env_cubemap can point to the last probe bound by Source.
+    if (source_material && source_material->UsesEnvCubemap())
+    {
+        material.flags |= Material::kLocalCubemap;
+        material.envmap_id = texture_manager.LoadTexture(device, cmd_buffer, image_layouts, scene.default_cubemap.c_str(), Usage::kCubemap);
+    }
+    else
+        material.envmap_id = load_texture("$envmap", Usage::kCubemap);
     material.envmap_mask_id = load_texture("$envmapmask");
-    if (material.flags & Material::kPhong)
+    // A positive $phongexponent overrides the exponent texture (skin_dx9_helper).
+    auto* phong_exponent = DefinedMaterialVar(source_material, "$phongexponent");
+    if ((material.flags & Material::kPhong) && !(phong_exponent && phong_exponent->GetFloatValue() > 0.0f))
         material.phong_exponent_id = load_texture("$phongexponenttexture");
 
     uint32_t material_id = scene.materials.Append(material).offset;
     material_ids_by_name_.emplace(material_name, material_id);
     return material_id;
 }
+

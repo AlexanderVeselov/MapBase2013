@@ -30,5 +30,7 @@ void main(PSInput input)
         float second_alpha = g_textures[NonUniformResourceIndex(material.albedo2_texture_id)].Sample(g_sampler, uv2).a;
         alpha = lerp(alpha, second_alpha, input.blend_weight);
     }
-    clip(alpha - material.alpha_test_reference);
+    // Source's DepthWrite shader has its own default for materials without an explicit cutoff.
+    float reference = material.alpha_test_reference > 0.0f ? material.alpha_test_reference : 0.7f;
+    clip(alpha - reference);
 }

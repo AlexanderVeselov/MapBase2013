@@ -92,7 +92,7 @@ void DrawSceneTask::UpdateSceneBindings(gpu::BufferPtr const& camera_buffer, Ren
     descriptor_set_->BindBuffer(*camera_buffer, 0);
     descriptor_set_->BindBuffer(*scene.transforms.GpuBuffer(), 1);
     descriptor_set_->BindBuffer(*scene.instances.GpuBuffer(), 2);
-    descriptor_set_->BindBuffer(*scene.vertex_colors.GpuBuffer(), 3);
+    descriptor_set_->BindBuffer(*scene.static_colors.GpuBuffer(), 3);
     descriptor_set_->BindBuffer(*scene.bones.GpuBuffer(), 4);
     descriptor_set_->BindBuffer(*scene.ambient_cubes.GpuBuffer(), 5);
     descriptor_set_->BindBuffer(*(scene.prev_transforms ? scene.prev_transforms : scene.transforms.GpuBuffer()), 6);
@@ -159,27 +159,33 @@ void DrawSceneTask::Execute(RenderTaskContext& context)
     for (uint32_t instance_index = 0; instance_index < context.scene.instances.Size(); ++instance_index)
     {
         RenderInstance const& instance = context.scene.instances[instance_index];
-        if (instance.index_count == 0 || instance.is_visible == RenderInstance::kHidden)
+        if (instance.index_count == 0 || instance.is_visible == RenderInstance::kHidden
+            || instance.is_visible == RenderInstance::kShadowOnly)
         {
             continue;
         }
 
         Material const& material = context.scene.materials[instance.material_index];
+        bool opaque = material.blend == Material::kOpaque && instance.color[3] >= 1.0f;
         if (pass_type_ == PassType::kOpaque)
         {
-            if (material.blend == Material::kOpaque)
+            if (opaque)
                 draw_instance(instance_index);
             continue;
         }
 
-        if (material.blend == Material::kOpaque)
+        // Full coverage writes depth in the opaque pass. Only the fractional
+        // samples are blended over the completed scene in the second pass.
+        bool coverage = instance.static_color_offset != UINT32_MAX && material.alpha_test
+            && context.scene.coverage_samples > 1;
+        if (opaque && !coverage)
         {
             continue;
         }
 
         auto const& transform = context.scene.transforms[instance.transform_index].m;
         Vector center(transform[3][0], transform[3][1], transform[3][2]);
-        if (instance.bone_count == 0)
+        if (instance.bone_count == 0 && instance.static_color_offset == UINT32_MAX)
         {
             // Use the center of the first triangle for brush faces whose origin can be far from the face.
             Vector local(0, 0, 0);

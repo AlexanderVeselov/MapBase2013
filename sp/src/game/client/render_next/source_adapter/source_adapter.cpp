@@ -136,17 +136,16 @@ void SourceAdapter::BuildWorldScene(char const* level_name, RenderScene& out_sce
     build_cache_ = {};
     model_manager_.Reset();
     out_scene.transforms.Append(MakeIdentitySceneTransform());
-    LoadBsp(resolved_level_name, out_scene, device, cmd_buffer, image_layouts, texture_manager, material_manager, model_manager_,
-        out_scene.lightmap_atlas, build_cache_.brush_model_ranges);
+    LoadBsp(resolved_level_name, out_scene, device, cmd_buffer, image_layouts, texture_manager, material_manager,
+        out_scene.lightmap_atlas, build_cache_.brush_model_ranges, build_cache_.pending_props);
     light_adapter_.LoadWorldLights(resolved_level_name, out_scene);
 
     build_cache_.static_transforms = out_scene.transforms.ToVector();
-    build_cache_.static_vertex_colors = out_scene.vertex_colors.ToVector();
-    build_cache_.static_ambient_cubes = out_scene.ambient_cubes.ToVector();
     build_cache_.static_instances = out_scene.instances.ToVector();
 }
 
-void SourceAdapter::UpdateRenderableEntities(RenderScene& scene, gpu::DevicePtr const& device, gpu::CommandBuffer& cmd_buffer,
+void SourceAdapter::UpdateRenderableEntities(RenderScene& scene, CClientRenderablesList const* renderables,
+    gpu::DevicePtr const& device, gpu::CommandBuffer& cmd_buffer,
     std::unordered_map<gpu::Image*, gpu::ImageLayout>& image_layouts, SourceTextureManager& texture_manager,
     SourceMaterialManager& material_manager)
 {
@@ -155,6 +154,6 @@ void SourceAdapter::UpdateRenderableEntities(RenderScene& scene, gpu::DevicePtr 
         return;
     }
 
-    renderable_entity_adapter_.UpdateRenderableEntities(scene, build_cache_, model_manager_, device,
+    renderable_entity_adapter_.UpdateRenderableEntities(scene, renderables, build_cache_, model_manager_, device,
         cmd_buffer, image_layouts, texture_manager, material_manager);
 }

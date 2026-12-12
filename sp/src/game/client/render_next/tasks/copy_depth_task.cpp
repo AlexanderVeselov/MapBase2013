@@ -21,6 +21,11 @@ void CopyDepthTask::Execute(RenderTaskContext& context)
     descriptor_set_->BindImage(*context.backend_resources.shared_depth_texture, 1);
     context.backend.cmd_buffer->BindPipeline(pipeline_);
     context.backend.cmd_buffer->BindDescriptorSet(descriptor_set_);
+    // The rasterizer offset is jitter_ndc * size / 2, with NDC y pointing up.
+    float jitter_pixels[2] = {
+        context.jitter_ndc.x * 0.5f * static_cast<float>(context.viewport_width),
+        -context.jitter_ndc.y * 0.5f * static_cast<float>(context.viewport_height)};
+    context.backend.cmd_buffer->SetRootConstants(jitter_pixels, sizeof(jitter_pixels));
     context.backend.cmd_buffer->Dispatch((context.viewport_width + 15) / 16, (context.viewport_height + 15) / 16, 1);
     context.backend.cmd_buffer->StorageBarrier(context.backend_resources.shared_depth_texture);
 }

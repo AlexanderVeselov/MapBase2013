@@ -18,12 +18,12 @@ struct InstanceData
     uint index_count;
     uint material_index;
     uint transform_index;
-    uint vertex_color_offset;
+    uint local_cubemap;
     uint ambient_cube_offset;
     uint bone_offset;
     uint bone_count;
     uint is_visible;
-    uint padding;
+    uint static_color_offset;
     uint lightmap_index;
 };
 

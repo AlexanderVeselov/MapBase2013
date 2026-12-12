@@ -68,6 +68,19 @@ void TaaTask::Execute(RenderTaskContext& context)
 
     context.backend.cmd_buffer->BindPipeline(pipeline_);
     context.backend.cmd_buffer->BindDescriptorSet(descriptor_set_);
+    struct TaaConstants
+    {
+        VMatrix clip_reprojection;
+        uint32_t taa_enabled;
+        uint32_t has_history;
+    } constants = {};
+    if (context.clip_reprojection)
+        constants.clip_reprojection = *context.clip_reprojection;
+    else
+        constants.clip_reprojection.Identity();
+    constants.taa_enabled = context.taa_enabled ? 1u : 0u;
+    constants.has_history = has_valid_history_ ? 1u : 0u;
+    context.backend.cmd_buffer->SetRootConstants(&constants, sizeof(constants));
     context.backend.cmd_buffer->Dispatch((context.viewport_width + 15) / 16, (context.viewport_height + 15) / 16, 1);
     context.backend.cmd_buffer->StorageBarrier(context.backend_resources.color_texture);
 

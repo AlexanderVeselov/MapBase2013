@@ -9,6 +9,9 @@ static const uint MATERIAL_ENVMAP_PARALLAX = 256u;
 static const uint MATERIAL_PHONG = 512u;
 static const uint MATERIAL_PHONG_BASE_ALPHA = 1024u;
 static const uint MATERIAL_INVERT_PHONG_MASK = 2048u;
+static const uint MATERIAL_HALF_LAMBERT = 8192u;
+static const uint MATERIAL_SRGB_ALBEDO = 16384u;
+static const uint MATERIAL_LINEAR_MODULATION = 32768u; // VertexLitGeneric: per-instance color is gamma -> linear
 
 struct MaterialData
 {

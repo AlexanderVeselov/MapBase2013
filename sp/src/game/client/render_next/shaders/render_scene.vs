@@ -1,18 +1,4 @@
-cbuffer CameraCB : register(b0)
-{
-    float4x4 g_view_projection;
-    float4x4 g_prev_view_projection;
-    uint g_shadow_light_count;
-    uint g_fog_mode;
-    float g_fog_start;
-    float g_fog_end;
-    float3 g_fog_color;
-    float g_fog_z;
-    float3 g_camera_origin;
-    float g_fog_max_density;
-    uint g_dynamic_light_count;
-    uint g_directional_light_count;
-};
+#include "scene_lighting.hlsli"
 
 cbuffer g_RootConstants : register(b1)
 {
@@ -29,20 +15,19 @@ struct InstanceData
     uint index_count;
     uint material_index;
     uint transform_index;
-    uint vertex_color_offset;
+    uint local_cubemap;
     uint ambient_cube_offset;
     uint bone_offset;
     uint bone_count;
     uint is_visible;
-    uint padding;
+    uint static_color_offset;
     uint lightmap_index;
 };
 
 StructuredBuffer<InstanceData> g_scene_instances : register(t2);
-StructuredBuffer<float4> g_scene_vertex_colors : register(t3);
 
+StructuredBuffer<uint> g_static_colors : register(t3);
 StructuredBuffer<float4x4> g_scene_bones : register(t4);
-StructuredBuffer<float4> g_scene_ambient_cubes : register(t5);
 StructuredBuffer<float4x4> g_scene_prev_transforms : register(t6);
 
 struct VSInput
@@ -71,7 +56,8 @@ struct VSOutput
     nointerpolation uint lightmap_index : TEXCOORD8;
     float blend_weight : TEXCOORD9;
     nointerpolation uint ambient_cube_offset : TEXCOORD10;
-    nointerpolation float3 modulation : TEXCOORD11;
+    nointerpolation float4 modulation : TEXCOORD11;
+    nointerpolation uint local_cubemap : TEXCOORD12;
 };
 
 float3 VertexShaderAmbientLight(const float3 worldNormal, uint ambient_cube_offset)
@@ -132,7 +118,9 @@ VSOutput main(VSInput input, uint vertex_id : SV_VertexID)
 
     float4 world_position = float4(world_position_xyz, 1.0f);
     output.curr_clip_position = mul(world_position, g_view_projection);
+    // Sub-pixel TAA jitter is applied only to the rasterized position; velocity stays unjittered.
     output.position = output.curr_clip_position;
+    output.position.xy += g_jitter_ndc * output.position.w;
     output.normal = normalize(world_normal);
     output.world_position = world_position_xyz;
     output.texcoord = input.texcoord;
@@ -141,7 +129,8 @@ VSOutput main(VSInput input, uint vertex_id : SV_VertexID)
     output.lightmap_index = instance_data.lightmap_index;
     output.blend_weight = input.blend_weight;
     output.ambient_cube_offset = instance_data.ambient_cube_offset;
-    output.modulation = instance_data.color.rgb;
+    output.modulation = instance_data.color;
+    output.local_cubemap = instance_data.local_cubemap;
 
     // Skinning keeps the current pose, but it still needs reprojection when the camera moves.
     float4 prev_world_position = world_position;
@@ -154,14 +143,37 @@ VSOutput main(VSInput input, uint vertex_id : SV_VertexID)
 
     float3 vertex_color = float3(1.0f, 1.0f, 1.0f);
     output.lighting_kind = 0;
-    if (instance_data.vertex_color_offset != 0xFFFFFFFFu)
+    if (instance_data.static_color_offset != 0xFFFFFFFFu)
     {
-        vertex_color = g_scene_vertex_colors[instance_data.vertex_color_offset + vertex_id].rgb;
+        // VHV is D3DCOLOR (BGRA). VertexLitGeneric applies overbright before GammaToLinear.
+        uint index = instance_data.static_color_offset + vertex_id;
+        uint bgra = g_static_colors[index];
+        float3 rgb = float3((bgra >> 16) & 255, (bgra >> 8) & 255, bgra & 255);
+        vertex_color = pow(rgb * (2.0f / 255.0f), 2.2f);
         output.lighting_kind = 1;
+        if (g_dynamic_light_count != 0)
+        {
+            MaterialData material = g_scene_materials[instance_data.material_index];
+            // Bump-mapped and Phong materials evaluate the light against the pixel normal.
+            if (material.bump_texture_id == 0 && (material.flags & (MATERIAL_PHONG | MATERIAL_UNLIT)) == 0)
+            {
+                float3 unused;
+                vertex_color += EvaluateDynamicLights(output.world_position, output.normal, 0.0f, 1,
+                    (material.flags & MATERIAL_HALF_LAMBERT) != 0, false, 1.0f, unused);
+            }
+        }
     }
     else if (instance_data.ambient_cube_offset != 0xFFFFFFFFu)
     {
         vertex_color = VertexShaderAmbientLight(output.normal, instance_data.ambient_cube_offset);
+        MaterialData material = g_scene_materials[instance_data.material_index];
+        // VertexLitGeneric without a bump map lights the local lights per vertex (DoLighting).
+        if (material.bump_texture_id == 0 && (material.flags & (MATERIAL_PHONG | MATERIAL_UNLIT)) == 0)
+        {
+            float3 unused = 0.0f;
+            vertex_color += EvaluateModelLocalLights(instance_data.ambient_cube_offset, output.world_position,
+                output.normal, (material.flags & MATERIAL_HALF_LAMBERT) != 0, false, 0.0f, 1.0f, unused);
+        }
         output.lighting_kind = 2;
     }
 

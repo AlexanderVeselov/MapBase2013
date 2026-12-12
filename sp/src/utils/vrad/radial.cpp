@@ -647,6 +647,7 @@ void FinalLightFace( int iThread, int facenum )
 	float		    minlight;
 	int			    lightstyles;
 	LightingValue_t lb[NUM_BUMP_VECTS + 1], v[NUM_BUMP_VECTS + 1];
+	LightingValue_t envDirect[NUM_BUMP_VECTS + 1];
 	unsigned char   *pdata[NUM_BUMP_VECTS + 1];
 	int				bumpSample;
 	radial_t	    *rad = NULL;
@@ -679,6 +680,7 @@ void FinalLightFace( int iThread, int facenum )
 	int bumpSampleCount = needsBumpmap ? NUM_BUMP_VECTS + 1 : 1;
 
 	bool bDisp = ( f->dispinfo != -1 );
+	Vector faceNormal = dplanes[f->planenum].normal;
 
 //#define RANDOM_COLOR
 
@@ -806,6 +808,13 @@ void FinalLightFace( int iThread, int facenum )
 			int bumpSample;
 			for( bumpSample = 0; bumpSample < bumpSampleCount; bumpSample++ )
 			{
+				if ( g_bEnvIndirectOnlySidecarPass )
+				{
+					Vector const &sampleNormal = fl->luxelNormals ? fl->luxelNormals[j] : faceNormal;
+					SampleLightEnvironmentDirectAtPoint( facenum, iThread, fl->luxel[j], sampleNormal, k, envDirect );
+					lb[bumpSample].m_vecLighting -= envDirect[bumpSample].m_vecLighting;
+				}
+
 				// clip from the bottom first
 				// garymct: minlight is a per entity minimum light value?
 				for( i=0; i<3; i++ )

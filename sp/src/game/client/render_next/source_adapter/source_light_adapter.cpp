@@ -4,6 +4,7 @@
 #include "../render_scene.h"
 #include "bspfile.h"
 #include "filesystem.h"
+#include "materialsystem/imaterialsystemhardwareconfig.h"
 #include "mathlib/vector.h"
 #include "tier1/utlbuffer.h"
 
@@ -126,9 +127,20 @@ SceneLight ConvertWorldLight(dworldlight_t const& world_light)
 }
 }
 
+namespace
+{
+std::vector<dworldlight_t> g_world_lights;
+}
+
+std::vector<dworldlight_t> const& GetSourceWorldLights()
+{
+    return g_world_lights;
+}
+
 void SourceLightAdapter::LoadWorldLights(char const* level_name, RenderScene& io_scene) const
 {
     io_scene.lights.Clear();
+    g_world_lights.clear();
 
     CUtlBuffer bsp_buffer;
     if (!TryReadBspFile(level_name, bsp_buffer))
@@ -144,15 +156,19 @@ void SourceLightAdapter::LoadWorldLights(char const* level_name, RenderScene& io
         return;
     }
 
+    // Source reads the lump matching the HDR mode; the LDR lump has different intensities.
     std::vector<dworldlight_t> world_lights;
-    if (!ReadLump(file_data, file_size, header.lumps[LUMP_WORLDLIGHTS_HDR], world_lights) || world_lights.empty())
+    bool hdr = g_pMaterialSystemHardwareConfig->GetHDRType() != HDR_TYPE_NONE;
+    int lump = hdr ? LUMP_WORLDLIGHTS_HDR : LUMP_WORLDLIGHTS;
+    if (!ReadLump(file_data, file_size, header.lumps[lump], world_lights) || world_lights.empty())
     {
-        if (!ReadLump(file_data, file_size, header.lumps[LUMP_WORLDLIGHTS], world_lights))
+        if (!ReadLump(file_data, file_size, header.lumps[hdr ? LUMP_WORLDLIGHTS : LUMP_WORLDLIGHTS_HDR], world_lights))
         {
             return;
         }
     }
 
+    g_world_lights = world_lights;
     for (dworldlight_t const& world_light : world_lights)
     {
         if (world_light.type != emit_skylight)

@@ -125,7 +125,7 @@ bool RenderShadowmapsTask::BuildDirectionalShadowMatrix(
     }
     center /= 8.0f;
 
-    constexpr float kLightDistance = 10000.0f;
+    constexpr float kLightDistance = 32000.0f;
     Vector eye = center - light_dir * kLightDistance;
 
     VMatrix world_to_light = BuildLookAtMatrix(eye, center, up);
@@ -244,7 +244,8 @@ void RenderShadowmapsTask::Execute(RenderTaskContext& context)
         for (uint32_t instance_index = 0; instance_index < context.scene.instances.Size(); ++instance_index)
         {
             RenderInstance const& instance = context.scene.instances[instance_index];
-            if (instance.index_count == 0 || instance.is_visible == RenderInstance::kHidden)
+            if (instance.index_count == 0 || instance.is_visible == RenderInstance::kHidden
+                || instance.is_visible == RenderInstance::kColorOnly)
             {
                 continue;
             }

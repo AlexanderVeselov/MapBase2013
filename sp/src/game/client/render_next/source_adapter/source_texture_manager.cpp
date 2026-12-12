@@ -309,7 +309,7 @@ void SourceTextureManager::EnsureFallbackTexture(gpu::DevicePtr const& device, g
 }
 
 uint32_t SourceTextureManager::LoadTexture(gpu::DevicePtr const& device, gpu::CommandBuffer& cmd_buffer,
-    std::unordered_map<gpu::Image*, gpu::ImageLayout>& image_layouts, char const* texture_name, bool cubemap)
+    std::unordered_map<gpu::Image*, gpu::ImageLayout>& image_layouts, char const* texture_name, Usage usage)
 {
     EnsureFallbackTexture(device, cmd_buffer, image_layouts);
 
@@ -318,7 +318,9 @@ uint32_t SourceTextureManager::LoadTexture(gpu::DevicePtr const& device, gpu::Co
         return 0;
     }
 
-    std::string texture_key = cubemap ? std::string("cube:") + texture_name : texture_name;
+    bool cubemap = usage == Usage::kCubemap;
+    bool srgb = usage == Usage::kSrgb;
+    std::string texture_key = std::string(cubemap ? "cube:" : srgb ? "srgb:" : "") + texture_name;
     auto existing = texture_ids_by_name_.find(texture_key);
     if (existing != texture_ids_by_name_.end())
     {
@@ -347,7 +349,7 @@ uint32_t SourceTextureManager::LoadTexture(gpu::DevicePtr const& device, gpu::Co
     try
     {
         texture = CreateTextureImage(device, cmd_buffer, image_layouts, texture_data.width, texture_data.height,
-            gpu::ImageFormat::kRGBA8_UNorm, texture_data.mip_pixels);
+            srgb ? gpu::ImageFormat::kRGBA8_SRGB : gpu::ImageFormat::kRGBA8_UNorm, texture_data.mip_pixels);
     }
     catch (std::exception const& error)
     {
