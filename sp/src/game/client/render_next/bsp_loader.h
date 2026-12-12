@@ -10,6 +10,7 @@
 #include "gpu_image.hpp"
 
 #include <unordered_map>
+#include <bitset>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -25,6 +26,7 @@ struct Vertex
     float lightmap_uv[2];
     float bone_weights[4] = {};
     uint32_t bone_indices[4] = {};
+    float blend_weight = 0.0f;
 };
 
 struct MeshSourceRange
@@ -35,18 +37,21 @@ struct MeshSourceRange
     uint32_t material_index = 0;
 };
 
+struct FaceLightmap
+{
+    uint32_t styles = UINT32_MAX;
+    uint32_t samples_per_style = 1;
+    float direction_stride = 0.0f;
+    float style_stride = 0.0f;
+};
+
 struct LightmapAtlas
 {
-    enum class Format
-    {
-        kRGBA8,
-        kRGBA32Float
-    };
-
+    static constexpr uint32_t kStyleCount = 255;
     int width = 1;
     int height = 1;
-    Format format = Format::kRGBA8;
-    std::vector<uint8_t> pixels;
+    std::vector<uint16_t> pixels;
+    std::bitset<kStyleCount> styles;
 };
 
 struct StaticPropInstance
@@ -64,6 +69,7 @@ struct BrushModelSourceRange
     uint32_t first_index = 0;
     uint32_t index_count = 0;
     uint32_t material_index = 0;
+    uint32_t lightmap_index = 0;
 };
 
 void LoadBsp(char const* filename, RenderScene& io_scene, gpu::DevicePtr const& device, gpu::CommandBuffer& cmd_buffer,

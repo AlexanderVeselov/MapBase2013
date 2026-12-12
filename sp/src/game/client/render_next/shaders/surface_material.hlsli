@@ -1,0 +1,57 @@
+static const uint MATERIAL_UNLIT = 1u;
+static const uint MATERIAL_SELFILLUM = 2u;
+static const uint MATERIAL_SSBUMP = 8u;
+static const uint MATERIAL_NO_DIFFUSE_BUMP = 16u;
+static const uint MATERIAL_NO_FOG = 32u;
+static const uint MATERIAL_ENVMAP_BASE_ALPHA = 64u;
+static const uint MATERIAL_ENVMAP_NORMAL_ALPHA = 128u;
+static const uint MATERIAL_ENVMAP_PARALLAX = 256u;
+static const uint MATERIAL_PHONG = 512u;
+static const uint MATERIAL_PHONG_BASE_ALPHA = 1024u;
+static const uint MATERIAL_INVERT_PHONG_MASK = 2048u;
+
+struct MaterialData
+{
+    uint albedo_texture_id;
+    uint alpha_test;
+    uint blend;
+    float alpha_test_reference;
+    uint flags;
+    float opacity;
+    float3 tint;
+    uint albedo2_texture_id;
+    uint detail_texture_id;
+    uint bump_texture_id;
+    uint bump2_texture_id;
+    uint blend_mask_id;
+    uint selfillum_mask_id;
+    uint detail_mode;
+    float detail_factor;
+    float3 detail_tint;
+    float3 selfillum_tint;
+    float4 base_transform[2];
+    float4 base2_transform[2];
+    float4 detail_transform[2];
+    float4 bump_transform[2];
+    float4 bump2_transform[2];
+    float4 blend_mask_transform[2];
+    uint envmap_id;
+    uint envmap_mask_id;
+    float3 envmap_tint;
+    float envmap_contrast;
+    float envmap_saturation;
+    float fresnel_reflection;
+    float4 envmap_mask_transform[2];
+    float4 envmap_bounds[3];
+    float3 envmap_origin;
+    float phong_exponent;
+    float phong_boost;
+    float3 phong_tint;
+    float3 phong_fresnel;
+    uint phong_exponent_id;
+};
+
+float2 TransformMaterialUV(float2 uv, float4 rows[2])
+{
+    return float2(dot(rows[0].xy, uv) + rows[0].w, dot(rows[1].xy, uv) + rows[1].w);
+}

@@ -21,3 +21,6 @@ void SyncRenderSceneToGpu(gpu::DevicePtr const& device, gpu::CommandBuffer& cmd_
     std::unordered_map<gpu::Image*, gpu::ImageLayout>& image_layouts, RenderScene& scene,
     SourceTextureManager& texture_manager, SourceMaterialManager& material_manager);
 
+void ConfigureShadowmaps(gpu::DevicePtr const& device, gpu::CommandBuffer& cmd_buffer,
+    std::unordered_map<gpu::Image*, gpu::ImageLayout>& image_layouts, RenderScene& scene, bool enabled);
+

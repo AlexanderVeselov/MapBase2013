@@ -17,25 +17,98 @@
 #include "dx9_interop.h"
 #include "mathlib/vmatrix.h"
 #include "convar.h"
+#include "cdll_client_int.h"
+#include "dlight.h"
+#include "iefx.h"
+#include "materialsystem/imaterialsystem.h"
+#include "ivrenderview.h"
+#include "view_shared.h"
+#include "ienginevgui.h"
+#include "vgui_controls/Button.h"
+#include "vgui_controls/CheckButton.h"
+#include "vgui_controls/Frame.h"
 
 #include <array>
 #include <cmath>
+#include <exception>
 #include <string>
+
+static ConVar r_shadowmaps("r_shadowmaps", "0", FCVAR_ARCHIVE,
+    "Enable experimental RenderNext shadow maps for dynamic models.", true, 0.0f, true, 1.0f);
+
+namespace
+{
+class RenderNextVideoOptions final : public vgui::Frame
+{
+public:
+    RenderNextVideoOptions() : Frame(nullptr, "RenderNextVideoOptions")
+    {
+        SetParent(enginevgui->GetPanel(PANEL_GAMEUIDLL));
+        SetTitle("RenderNext Graphics", true);
+        SetSize(370, 140);
+        SetSizeable(false);
+        SetDeleteSelfOnClose(true);
+
+        shadowmaps_ = new vgui::CheckButton(this, "ShadowMaps", "Dynamic shadow maps");
+        shadowmaps_->SetBounds(20, 42, 320, 24);
+        shadowmaps_->SetSelected(r_shadowmaps.GetBool());
+
+        auto* apply = new vgui::Button(this, "Apply", "Apply", this, "Apply");
+        apply->SetBounds(180, 90, 78, 26);
+        auto* close = new vgui::Button(this, "Close", "Close", this, "Close");
+        close->SetBounds(270, 90, 78, 26);
+    }
+
+    void OnCommand(char const* command) override
+    {
+        if (!Q_stricmp(command, "Apply"))
+        {
+            r_shadowmaps.SetValue(shadowmaps_->IsSelected());
+            return;
+        }
+        Frame::OnCommand(command);
+    }
+
+private:
+    vgui::CheckButton* shadowmaps_;
+};
+}
+
+CON_COMMAND_F(rendernext_video_options, "Open the RenderNext graphics settings.", FCVAR_CLIENTDLL | FCVAR_CLIENTCMD_CAN_EXECUTE)
+{
+    static vgui::DHANDLE<RenderNextVideoOptions> dialog;
+    if (!dialog.Get())
+        dialog = new RenderNextVideoOptions();
+    dialog->MoveToCenterOfScreen();
+    dialog->DoModal();
+}
 
 class RenderImpl : public RenderNext
 {
 public:
+    ~RenderImpl() { ReleaseDX9Interop(); }
     void Init() override;
+    void Shutdown() override;
     void LoadLevel(char const* level_name) override;
-    void RenderView(ViewSetup const& view_setup) override;
+    bool RenderView(CViewSetup const& view_setup, float fog_max_density, bool flashlight_on) override;
+    bool DrawsEntity(IClientRenderable const* renderable) const override
+    {
+        return engine_adapter_.renderable_entity_adapter_.DrawsEntity(renderable);
+    }
     void ReloadPipelines() override;
 
 private:
+    void Initialize();
+    void ClearSharedTargets();
     void SnapshotCurrentTransformsAsPrevious();
     void BuildScene(char const* level_name);
     void SyncSceneToGpu();
     void UploadSkyboxTextures();
-    void PrepareFrame(ViewSetup const& view_setup);
+    void RefreshShadowmaps();
+    void UpdateDrawBindings();
+    void UpdateLightStyles();
+    void UpdateDynamicLights();
+    void PrepareFrame(CViewSetup const& view_setup, float fog_max_density);
     void DrawScene();
     void FinalizeFrame();
     void UpdateRenderableEntities();
@@ -55,12 +128,19 @@ private:
     SourceTextureManager texture_manager_;
     SourceMaterialManager material_manager_;
     uint32_t bound_texture_count_ = 0;
+    std::array<float, LightmapAtlas::kStyleCount> light_style_values_ = {};
+    gpu::BufferPtr light_style_staging_buffer_;
+    gpu::BufferPtr dynamic_light_staging_buffer_;
+    uint32_t dynamic_light_count_ = 0;
     uint32_t viewport_width_ = 0;
     uint32_t viewport_height_ = 0;
-    uint32_t jitter_frame_index_ = 0;
-    Vector2D previous_camera_jitter_ = Vector2D(0.0f, 0.0f);
-    Vector2D current_camera_jitter_ = Vector2D(0.0f, 0.0f);
+    bool initialized_ = false;
+    bool ready_ = false;
+    bool release_callback_registered_ = false;
+    bool shadowmaps_enabled_ = false;
     std::array<Vector, 8> current_camera_frustum_corners_ = {};
+    Vector camera_origin_;
+    Vector camera_forward_;
     VMatrix previous_view_projection_matrix_ = {};
     VMatrix current_view_projection_matrix_ = {};
     bool has_previous_view_projection_ = false;
@@ -68,39 +148,7 @@ private:
 
 namespace
 {
-float ComputeHalton(uint32_t index, uint32_t base)
-{
-    float value = 0.0f;
-    float inverse_base = 1.0f / static_cast<float>(base);
-    float inverse_base_power = inverse_base;
-    while (index > 0)
-    {
-        value += static_cast<float>(index % base) * inverse_base_power;
-        index /= base;
-        inverse_base_power *= inverse_base;
-    }
-
-    return value;
-}
-
-Vector2D ComputeCameraJitter(uint32_t frame_index, uint32_t viewport_width, uint32_t viewport_height)
-{
-    uint32_t sample_index = frame_index % 8u + 1u;
-    float jitter_x = (ComputeHalton(sample_index, 2) - 0.5f) * (2.0f / static_cast<float>(Max(viewport_width, 1u)));
-    float jitter_y = (ComputeHalton(sample_index, 3) - 0.5f) * (-2.0f / static_cast<float>(Max(viewport_height, 1u)));
-    return Vector2D(jitter_x, jitter_y);
-}
-
-void ApplyProjectionJitter(VMatrix const& view_projection_matrix, Vector2D const& jitter, VMatrix* jittered_view_projection_matrix)
-{
-    VMatrix jitter_matrix;
-    jitter_matrix.Identity();
-    jitter_matrix[0][3] = jitter.x;
-    jitter_matrix[1][3] = jitter.y;
-    MatrixMultiply(jitter_matrix, view_projection_matrix, *jittered_view_projection_matrix);
-}
-
-std::array<Vector, 8> ComputeCameraFrustumCorners(ViewSetup const& view_setup)
+std::array<Vector, 8> ComputeCameraFrustumCorners(CViewSetup const& view_setup)
 {
     std::array<Vector, 8> corners = {};
 
@@ -112,8 +160,7 @@ std::array<Vector, 8> ComputeCameraFrustumCorners(ViewSetup const& view_setup)
     float tan_half_fov_y = tan_half_fov_x / aspect_ratio;
 
     float near_distance = view_setup.zNear;
-    float depth_range = Max(view_setup.zFar - view_setup.zNear, 0.0f);
-    float far_distance = 1024.0f;//near_distance + depth_range * 0.02f;
+    float far_distance = 1024.0f;
     far_distance = Max(far_distance, near_distance + 1.0f);
 
     float near_half_width = tan_half_fov_x * near_distance;
@@ -138,36 +185,41 @@ std::array<Vector, 8> ComputeCameraFrustumCorners(ViewSetup const& view_setup)
 
 }
 
-void ComputeViewMatrix(VMatrix* pViewMatrix, const Vector& origin, const QAngle& angles)
+void RenderImpl::Init()
 {
-    static VMatrix baseRotation;
-    static bool bDidInit;
-
-    if (!bDidInit)
+    if (!initialized_)
     {
-        MatrixBuildRotationAboutAxis(baseRotation, Vector(1, 0, 0), -90);
-        MatrixRotate(baseRotation, Vector(0, 0, 1), 90);
-        bDidInit = true;
+        initialized_ = true;
+        try
+        {
+            Initialize();
+            ready_ = true;
+        }
+        catch (std::exception const& error)
+        {
+            Warning("RenderNext initialization failed: %s\n", error.what());
+        }
     }
 
-    *pViewMatrix = baseRotation;
-    MatrixRotate(*pViewMatrix, Vector(1, 0, 0), -angles[2]);
-    MatrixRotate(*pViewMatrix, Vector(0, 1, 0), -angles[0]);
-    MatrixRotate(*pViewMatrix, Vector(0, 0, 1), -angles[1]);
-
-    MatrixTranslate(*pViewMatrix, -origin);
+    if (ready_ && !release_callback_registered_)
+    {
+        materials->AddReleaseFunc(ReleaseDX9Interop);
+        release_callback_registered_ = true;
+    }
 }
 
-// Taken from gl_rmain.cpp: 543
-void ComputeViewMatrices(ViewSetup const& view_setup, VMatrix* pWorldToView, VMatrix* pViewToProjection, VMatrix* pWorldToProjection)
+void RenderImpl::Shutdown()
 {
-    ComputeViewMatrix(pWorldToView, view_setup.origin, view_setup.angles);
-    MatrixBuildPerspectiveX(*pViewToProjection, view_setup.fov, view_setup.m_flAspectRatio,
-        view_setup.zNear, view_setup.zFar);
-    MatrixMultiply(*pViewToProjection, *pWorldToView, *pWorldToProjection);
+    if (release_callback_registered_)
+    {
+        materials->RemoveReleaseFunc(ReleaseDX9Interop);
+        release_callback_registered_ = false;
+    }
+    ClearSharedTargets();
+    ReleaseDX9Interop();
 }
 
-void RenderImpl::Init()
+void RenderImpl::Initialize()
 {
     InitializeRenderBackend(__FILE__, backend_, backend_resources_);
     EnsureRenderCommandBuffer(backend_);
@@ -184,12 +236,15 @@ void RenderImpl::Init()
     scene_.instances.Sync(backend_.device, *backend_.cmd_buffer);
     scene_.vertex_colors.Sync(backend_.device, *backend_.cmd_buffer);
     scene_.materials.Sync(backend_.device, *backend_.cmd_buffer);
+    scene_.face_lightmaps.Sync(backend_.device, *backend_.cmd_buffer);
+    UpdateLightStyles();
+    UpdateDynamicLights();
     sky_render_task_.Initialize(backend_.device, backend_resources_, scene_, texture_manager_);
     render_shadowmaps_task_.Initialize(backend_.device, scene_, texture_manager_);
     draw_opaque_scene_task_.Initialize(backend_.device, backend_resources_.camera_buffer, scene_, DrawSceneTask::PassType::kOpaque);
     draw_translucent_scene_task_.Initialize(backend_.device, backend_resources_.camera_buffer, scene_, DrawSceneTask::PassType::kTranslucent);
     taa_task_.Initialize(backend_.device);
-    copy_depth_task_.Initialize(backend_.device, backend_resources_);
+    copy_depth_task_.Initialize(backend_.device);
     UploadSkyboxTextures();
     SubmitRenderCommandsAndWait(backend_);
     draw_opaque_scene_task_.UpdateSceneBindings(backend_resources_.camera_buffer, scene_, texture_manager_);
@@ -208,17 +263,71 @@ void RenderImpl::Init()
 
 void RenderImpl::LoadLevel(char const* level_name)
 {
+    if (!ready_)
+        return;
+
     BuildScene(level_name);
     EnsureRenderCommandBuffer(backend_);
     SyncSceneToGpu();
 }
 
-void RenderImpl::RenderView(ViewSetup const& view_setup)
+bool RenderImpl::RenderView(CViewSetup const& view_setup, float fog_max_density, bool flashlight_on)
 {
-    UpdateRenderableEntities();
-    PrepareFrame(view_setup);
-    DrawScene();
-    FinalizeFrame();
+    if (!ready_)
+        return false;
+
+    if (flashlight_on)
+    {
+        // The native projected flashlight needs the legacy world and model material passes.
+        if (has_previous_view_projection_)
+        {
+            taa_task_.ResetHistory(backend_);
+            has_previous_view_projection_ = false;
+        }
+        return false;
+    }
+
+    try
+    {
+        if (!PrepareDX9Frame(*backend_.device, backend_resources_.color_texture, backend_resources_.shared_depth_texture))
+            return false;
+
+        if (ResizeRenderTargets(backend_, backend_resources_, backend_resources_.color_texture->GetWidth(),
+            backend_resources_.color_texture->GetHeight()))
+        {
+            has_previous_view_projection_ = false;
+            taa_task_.ResetHistory(backend_);
+        }
+
+        bool first_frame = !has_previous_view_projection_;
+        RefreshShadowmaps();
+        UpdateLightStyles();
+        UpdateDynamicLights();
+        UpdateRenderableEntities();
+        PrepareFrame(view_setup, fog_max_density);
+        DrawScene();
+        FinalizeFrame();
+        ClearSharedTargets();
+        if (first_frame)
+            DevMsg("RenderNext: composited the first frame into Source.\n");
+        return true;
+    }
+    catch (std::exception const& error)
+    {
+        Warning("RenderNext frame failed, restoring Source rendering: %s\n", error.what());
+        ready_ = false;
+        backend_.cmd_buffer.reset();
+        ClearSharedTargets();
+        return false;
+    }
+}
+
+void RenderImpl::ClearSharedTargets()
+{
+    backend_.image_layouts.erase(backend_resources_.color_texture.get());
+    backend_.image_layouts.erase(backend_resources_.shared_depth_texture.get());
+    backend_resources_.color_texture.reset();
+    backend_resources_.shared_depth_texture.reset();
 }
 
 void RenderImpl::ReloadPipelines()
@@ -270,6 +379,10 @@ void RenderImpl::SnapshotCurrentTransformsAsPrevious()
 void RenderImpl::BuildScene(char const* level_name)
 {
     EnsureRenderCommandBuffer(backend_);
+    backend_resources_.scene_color_texture.reset();
+    backend_resources_.velocity_texture.reset();
+    backend_resources_.depth_texture.reset();
+    taa_task_.ResetHistory(backend_);
     backend_.image_layouts.clear();
     texture_manager_.Reset();
     material_manager_.Reset();
@@ -278,10 +391,6 @@ void RenderImpl::BuildScene(char const* level_name)
     engine_adapter_.BuildWorldScene(level_name, scene_, backend_.device, *backend_.cmd_buffer, backend_.image_layouts,
         texture_manager_, material_manager_);
     has_previous_view_projection_ = false;
-    jitter_frame_index_ = 0;
-    previous_camera_jitter_ = Vector2D(0.0f, 0.0f);
-    current_camera_jitter_ = Vector2D(0.0f, 0.0f);
-    taa_task_.ResetHistory();
 }
 
 void RenderImpl::SyncSceneToGpu()
@@ -289,11 +398,13 @@ void RenderImpl::SyncSceneToGpu()
     EnsureRenderCommandBuffer(backend_);
     SyncRenderSceneToGpu(backend_.device, *backend_.cmd_buffer, backend_.image_layouts,
         scene_, texture_manager_, material_manager_);
+    UpdateLightStyles();
+    UpdateDynamicLights();
+    shadowmaps_enabled_ = r_shadowmaps.GetBool();
+    ConfigureShadowmaps(backend_.device, *backend_.cmd_buffer, backend_.image_layouts, scene_, shadowmaps_enabled_);
     SnapshotCurrentTransformsAsPrevious();
     UploadSkyboxTextures();
-    draw_opaque_scene_task_.UpdateSceneBindings(backend_resources_.camera_buffer, scene_, texture_manager_);
-    draw_translucent_scene_task_.UpdateSceneBindings(backend_resources_.camera_buffer, scene_, texture_manager_);
-    render_shadowmaps_task_.UpdateSceneBindings(scene_, texture_manager_);
+    UpdateDrawBindings();
     sky_render_task_.UpdateBindings(backend_resources_, scene_, texture_manager_);
     bound_texture_count_ = texture_manager_.GetTextureCount();
     SubmitRenderCommandsAndWait(backend_);
@@ -306,13 +417,111 @@ void RenderImpl::UploadSkyboxTextures()
     UploadSkyboxTexturesToGpu(backend_.device, *backend_.cmd_buffer, backend_.image_layouts, skybox_texture_names, texture_manager_, scene_);
 }
 
-void RenderImpl::PrepareFrame(ViewSetup const& view_setup)
+void RenderImpl::RefreshShadowmaps()
+{
+    bool enabled = r_shadowmaps.GetBool();
+    if (enabled == shadowmaps_enabled_)
+        return;
+
+    EnsureRenderCommandBuffer(backend_);
+    ConfigureShadowmaps(backend_.device, *backend_.cmd_buffer, backend_.image_layouts, scene_, enabled);
+    shadowmaps_enabled_ = enabled;
+    UpdateDrawBindings();
+    taa_task_.ResetHistory(backend_);
+    DevMsg("RenderNext shadow maps %s (%u active).\n", enabled ? "enabled" : "disabled",
+        static_cast<unsigned>(scene_.shadowmap_textures.size()));
+}
+
+void RenderImpl::UpdateDrawBindings()
+{
+    draw_opaque_scene_task_.UpdateSceneBindings(backend_resources_.camera_buffer, scene_, texture_manager_);
+    draw_translucent_scene_task_.UpdateSceneBindings(backend_resources_.camera_buffer, scene_, texture_manager_);
+    if (shadowmaps_enabled_)
+        render_shadowmaps_task_.UpdateSceneBindings(scene_, texture_manager_);
+}
+
+void RenderImpl::UpdateLightStyles()
+{
+    std::array<float, LightmapAtlas::kStyleCount> values = {};
+    for (uint32_t i = 0; i < values.size(); ++i)
+    {
+        if (scene_.lightmap_atlas.styles.test(i))
+            values[i] = engine->LightStyleValue(i);
+    }
+
+    if (scene_.light_styles && values == light_style_values_)
+        return;
+
+    if (!scene_.light_styles)
+    {
+        scene_.light_styles = backend_.device->CreateBuffer(sizeof(values), sizeof(float), gpu::BufferFlags::kShaderResource);
+    }
+    EnsureRenderCommandBuffer(backend_);
+    UploadBufferData(backend_.device, *backend_.cmd_buffer, light_style_staging_buffer_, scene_.light_styles,
+        values.data(), sizeof(values));
+    light_style_values_ = values;
+}
+
+void RenderImpl::UpdateDynamicLights()
+{
+    std::array<RuntimeLight, MAX_DLIGHTS> lights;
+    if (!scene_.runtime_lights)
+        scene_.runtime_lights = backend_.device->CreateBuffer(sizeof(lights), sizeof(RuntimeLight), gpu::BufferFlags::kShaderResource);
+
+    dynamic_light_count_ = 0;
+    if (!effects)
+        return;
+
+    dlight_t* active[MAX_DLIGHTS];
+    int count = effects->CL_GetActiveDLights(active);
+    for (int i = 0; i < count; ++i)
+    {
+        dlight_t const& source = *active[i];
+        if (source.radius <= 0.0f || (source.flags & DLIGHT_DISPLACEMENT_MASK))
+            continue;
+
+        float intensity = source.style >= 0 && source.style < LightmapAtlas::kStyleCount
+            ? engine->LightStyleValue(source.style) : 1.0f;
+        if (intensity <= 0.0f)
+            continue;
+
+        RuntimeLight& light = lights[dynamic_light_count_++];
+        source.origin.CopyToArray(light.position);
+        light.radius = source.radius;
+        light.color[0] = intensity * TexLightToLinear(source.color.r, source.color.exponent);
+        light.color[1] = intensity * TexLightToLinear(source.color.g, source.color.exponent);
+        light.color[2] = intensity * TexLightToLinear(source.color.b, source.color.exponent);
+        light.flags = source.flags;
+        source.m_Direction.CopyToArray(light.direction);
+        light.outer_cos = source.m_OuterAngle > 0.0f ? cosf(DEG2RAD(source.m_OuterAngle)) : -1.0f;
+        light.inner_cos = source.m_InnerAngle > 0.0f ? cosf(DEG2RAD(source.m_InnerAngle)) : 1.0f;
+    }
+
+    if (dynamic_light_count_ > 0)
+    {
+        EnsureRenderCommandBuffer(backend_);
+        UploadBufferData(backend_.device, *backend_.cmd_buffer, dynamic_light_staging_buffer_, scene_.runtime_lights,
+            lights.data(), dynamic_light_count_ * sizeof(RuntimeLight));
+    }
+}
+
+void RenderImpl::PrepareFrame(CViewSetup const& view_setup, float fog_max_density)
 {
     struct CameraFrameData
     {
         VMatrix current_view_projection;
         VMatrix previous_view_projection;
-        float jitter_uv[4];
+        uint32_t shadow_light_count;
+        uint32_t fog_mode;
+        float fog_start;
+        float fog_end;
+        float fog_color[3];
+        float fog_z;
+        Vector camera_origin;
+        float fog_max_density;
+        uint32_t dynamic_light_count;
+        uint32_t directional_light_count;
+        uint32_t padding[2];
     };
 
     viewport_width_ = backend_resources_.color_texture->GetWidth();
@@ -322,31 +531,36 @@ void RenderImpl::PrepareFrame(ViewSetup const& view_setup)
         static_cast<float>(viewport_height_), 0.0f, 1.0f});
     backend_.cmd_buffer->SetScissor(gpu::Rect{0, 0, static_cast<int32_t>(viewport_width_), static_cast<int32_t>(viewport_height_)});
 
-    VMatrix view_matrix, projection_matrix, view_projection_matrix;
-    ComputeViewMatrices(view_setup, &view_matrix, &projection_matrix, &view_projection_matrix);
+    // Source continues drawing into this depth buffer using its own camera.
+    // Keep DX12 on the same projection and sample grid for the shared view.
+    VMatrix view_matrix, projection_matrix, view_projection_matrix, world_to_pixels;
+    render->GetMatricesForView(view_setup, &view_matrix, &projection_matrix, &view_projection_matrix, &world_to_pixels);
     current_camera_frustum_corners_ = ComputeCameraFrustumCorners(view_setup);
-    Vector2D jitter = ComputeCameraJitter(jitter_frame_index_, viewport_width_, viewport_height_);
-    current_camera_jitter_ = jitter;
-    VMatrix jittered_view_projection_matrix;
-    ApplyProjectionJitter(view_projection_matrix, jitter, &jittered_view_projection_matrix);
+    camera_origin_ = view_setup.origin;
+    AngleVectors(view_setup.angles, &camera_forward_);
+
     VMatrix inverse_view_projection_matrix;
-    MatrixInverseGeneral(jittered_view_projection_matrix, inverse_view_projection_matrix);
-    MatrixTranspose(jittered_view_projection_matrix, jittered_view_projection_matrix);
+    MatrixInverseGeneral(view_projection_matrix, inverse_view_projection_matrix);
     MatrixTranspose(inverse_view_projection_matrix, inverse_view_projection_matrix);
-    current_view_projection_matrix_ = jittered_view_projection_matrix;
+    MatrixTranspose(view_projection_matrix, current_view_projection_matrix_);
 
     CameraFrameData camera_frame_data = {};
     camera_frame_data.current_view_projection = current_view_projection_matrix_;
     camera_frame_data.previous_view_projection = has_previous_view_projection_
         ? previous_view_projection_matrix_
         : current_view_projection_matrix_;
-    Vector2D previous_jitter = has_previous_view_projection_
-        ? previous_camera_jitter_
-        : current_camera_jitter_;
-    camera_frame_data.jitter_uv[0] = current_camera_jitter_.x;
-    camera_frame_data.jitter_uv[1] = current_camera_jitter_.y;
-    camera_frame_data.jitter_uv[2] = previous_jitter.x;
-    camera_frame_data.jitter_uv[3] = previous_jitter.y;
+    camera_frame_data.shadow_light_count = scene_.shadowmap_textures.empty() ? 0 : scene_.lights.Size();
+    CMatRenderContextPtr render_context(materials);
+    camera_frame_data.fog_mode = render_context->GetFogMode();
+    render_context->GetFogDistances(&camera_frame_data.fog_start, &camera_frame_data.fog_end, &camera_frame_data.fog_z);
+    unsigned char fog_color[3] = {};
+    render_context->GetFogColor(fog_color);
+    for (int i = 0; i < 3; ++i)
+        camera_frame_data.fog_color[i] = fog_color[i] / 255.0f;
+    camera_frame_data.camera_origin = camera_origin_;
+    camera_frame_data.fog_max_density = fog_max_density;
+    camera_frame_data.dynamic_light_count = dynamic_light_count_;
+    camera_frame_data.directional_light_count = scene_.lights.Size();
 
     UploadBufferData(backend_.device, *backend_.cmd_buffer, backend_resources_.camera_staging_buffer,
         backend_resources_.camera_buffer, &camera_frame_data, sizeof(camera_frame_data));
@@ -358,19 +572,21 @@ void RenderImpl::PrepareFrame(ViewSetup const& view_setup)
 
 void RenderImpl::DrawScene()
 {
-    RenderTaskContext task_context{backend_, backend_resources_, scene_, current_camera_frustum_corners_, viewport_width_, viewport_height_};
+    RenderTaskContext task_context{backend_, backend_resources_, scene_, current_camera_frustum_corners_,
+        viewport_width_, viewport_height_, shadowmaps_enabled_, camera_origin_, camera_forward_};
     render_graph_.Execute(task_context);
 }
 
 void RenderImpl::FinalizeFrame()
 {
     SnapshotCurrentTransformsAsPrevious();
+    // GpuApi maps kUndefined to DX12 COMMON. Return both imports to it before the DX9 reads.
+    TransitionRenderImage(backend_, backend_resources_.color_texture, gpu::ImageLayout::kUndefined);
+    TransitionRenderImage(backend_, backend_resources_.shared_depth_texture, gpu::ImageLayout::kUndefined);
     SubmitRenderCommandsAndWait(backend_);
     previous_view_projection_matrix_ = current_view_projection_matrix_;
-    previous_camera_jitter_ = current_camera_jitter_;
     has_previous_view_projection_ = true;
-    ++jitter_frame_index_;
-    DX9_RenderFrame();
+    CompositeDX9Frame();
 }
 
 void RenderImpl::UpdateRenderableEntities()
@@ -381,6 +597,15 @@ void RenderImpl::UpdateRenderableEntities()
     }
 
     EnsureRenderCommandBuffer(backend_);
+    auto draw_buffer_sizes = [&]()
+    {
+        return std::array{
+            scene_.transforms.GpuBuffer()->GetSize(), scene_.instances.GpuBuffer()->GetSize(),
+            scene_.bones.GpuBuffer()->GetSize(), scene_.ambient_cubes.GpuBuffer()->GetSize(),
+            scene_.vertex_colors.GpuBuffer()->GetSize(), scene_.materials.GpuBuffer()->GetSize()
+        };
+    };
+    auto previous_buffer_sizes = draw_buffer_sizes();
     uint32_t texture_count_before_update = texture_manager_.GetTextureCount();
     engine_adapter_.UpdateRenderableEntities(scene_, backend_.device, *backend_.cmd_buffer,
         backend_.image_layouts, texture_manager_, material_manager_);
@@ -394,11 +619,15 @@ void RenderImpl::UpdateRenderableEntities()
     scene_.vertices.Sync(backend_.device, *backend_.cmd_buffer);
     scene_.indices.Sync(backend_.device, *backend_.cmd_buffer);
     uint32_t texture_count_after_update = texture_manager_.GetTextureCount();
-    if (texture_count_after_update != texture_count_before_update || texture_count_after_update != bound_texture_count_)
+    bool buffers_grew = previous_buffer_sizes != draw_buffer_sizes();
+    if (!scene_.prev_transforms || scene_.prev_transforms->GetSize() < scene_.transforms.GpuBuffer()->GetSize())
     {
-        draw_opaque_scene_task_.UpdateSceneBindings(backend_resources_.camera_buffer, scene_, texture_manager_);
-        draw_translucent_scene_task_.UpdateSceneBindings(backend_resources_.camera_buffer, scene_, texture_manager_);
-        render_shadowmaps_task_.UpdateSceneBindings(scene_, texture_manager_);
+        SnapshotCurrentTransformsAsPrevious();
+        buffers_grew = true;
+    }
+    if (buffers_grew || texture_count_after_update != texture_count_before_update || texture_count_after_update != bound_texture_count_)
+    {
+        UpdateDrawBindings();
         sky_render_task_.UpdateBindings(backend_resources_, scene_, texture_manager_);
         bound_texture_count_ = texture_count_after_update;
     }
@@ -421,8 +650,10 @@ class RenderNull : public RenderNext
 {
 public:
     void Init() override {}
+    void Shutdown() override {}
     void LoadLevel(char const* level_name) override {}
-    void RenderView(ViewSetup const& view_setup) override {}
+    bool RenderView(CViewSetup const& view_setup, float fog_max_density, bool flashlight_on) override { return false; }
+    bool DrawsEntity(IClientRenderable const* renderable) const override { return false; }
     void ReloadPipelines() override {}
 };
 

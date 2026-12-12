@@ -1,18 +1,13 @@
-static const uint RENDER_NEW_MAX_TEXTURES = 512;
+static const uint RENDER_NEW_MAX_TEXTURES = 2048;
 
-struct MaterialData
-{
-    uint albedo_texture_id;
-    uint alpha_test;
-    uint translucent;
-    float alpha_test_reference;
-};
+#include "surface_material.hlsli"
 
 struct PSInput
 {
     float4 position : SV_POSITION;
     float2 texcoord : TEXCOORD0;
     uint material_index : TEXCOORD1;
+    float blend_weight : TEXCOORD2;
 };
 
 Texture2D g_textures[RENDER_NEW_MAX_TEXTURES] : register(t0, space1);
@@ -27,6 +22,13 @@ void main(PSInput input)
         return;
     }
 
-    float alpha = g_textures[NonUniformResourceIndex(material.albedo_texture_id)].Sample(g_sampler, input.texcoord).a;
+    float2 uv = TransformMaterialUV(input.texcoord, material.base_transform);
+    float alpha = g_textures[NonUniformResourceIndex(material.albedo_texture_id)].Sample(g_sampler, uv).a;
+    if (material.albedo2_texture_id != 0)
+    {
+        float2 uv2 = TransformMaterialUV(input.texcoord, material.base2_transform);
+        float second_alpha = g_textures[NonUniformResourceIndex(material.albedo2_texture_id)].Sample(g_sampler, uv2).a;
+        alpha = lerp(alpha, second_alpha, input.blend_weight);
+    }
     clip(alpha - material.alpha_test_reference);
 }

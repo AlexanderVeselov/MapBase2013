@@ -14,11 +14,53 @@ struct RenderScene;
 
 struct Material
 {
+    enum Blend : uint32_t { kOpaque, kTranslucent, kAdditive };
+    enum Flags : uint32_t
+    {
+        kUnlit = 1, kSelfIllum = 2, kWater = 4, kSsBump = 8, kNoDiffuseBump = 16, kNoFog = 32,
+        kEnvBaseAlpha = 64, kEnvNormalAlpha = 128, kEnvParallax = 256, kPhong = 512,
+        kPhongBaseAlpha = 1024, kInvertPhongMask = 2048
+    };
+
     uint32_t albedo_texture_id = 0;
     uint32_t alpha_test = 0;
-    uint32_t translucent = 0;
+    uint32_t blend = kOpaque;
     float alpha_test_reference = 0.5f;
+    uint32_t flags = 0;
+    float opacity = 1.0f;
+    float tint[3] = {1.0f, 1.0f, 1.0f};
+    uint32_t albedo2_texture_id = 0;
+    uint32_t detail_texture_id = 0;
+    uint32_t bump_texture_id = 0;
+    uint32_t bump2_texture_id = 0;
+    uint32_t blend_mask_id = 0;
+    uint32_t selfillum_mask_id = 0;
+    uint32_t detail_mode = 0;
+    float detail_factor = 1.0f;
+    float detail_tint[3] = {1.0f, 1.0f, 1.0f};
+    float selfillum_tint[3] = {1.0f, 1.0f, 1.0f};
+    float base_transform[2][4] = {{1, 0, 0, 0}, {0, 1, 0, 0}};
+    float base2_transform[2][4] = {{1, 0, 0, 0}, {0, 1, 0, 0}};
+    float detail_transform[2][4] = {{1, 0, 0, 0}, {0, 1, 0, 0}};
+    float bump_transform[2][4] = {{1, 0, 0, 0}, {0, 1, 0, 0}};
+    float bump2_transform[2][4] = {{1, 0, 0, 0}, {0, 1, 0, 0}};
+    float blend_mask_transform[2][4] = {{1, 0, 0, 0}, {0, 1, 0, 0}};
+    uint32_t envmap_id = 0;
+    uint32_t envmap_mask_id = 0;
+    float envmap_tint[3] = {1.0f, 1.0f, 1.0f};
+    float envmap_contrast = 0.0f;
+    float envmap_saturation = 1.0f;
+    float fresnel_reflection = 1.0f;
+    float envmap_mask_transform[2][4] = {{1, 0, 0, 0}, {0, 1, 0, 0}};
+    float envmap_bounds[3][4] = {};
+    float envmap_origin[3] = {};
+    float phong_exponent = 5.0f;
+    float phong_boost = 1.0f;
+    float phong_tint[3] = {1.0f, 1.0f, 1.0f};
+    float phong_fresnel[3] = {0.0f, 0.5f, 1.0f};
+    uint32_t phong_exponent_id = 0;
 };
+static_assert(sizeof(Material) == 444, "Material must match HLSL MaterialData");
 
 class SourceMaterialManager
 {

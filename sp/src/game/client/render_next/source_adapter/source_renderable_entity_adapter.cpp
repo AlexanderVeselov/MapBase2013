@@ -37,6 +37,7 @@ void SourceRenderableEntityAdapter::UpdateRenderableEntities(RenderScene& scene,
     std::unordered_map<gpu::Image*, gpu::ImageLayout>& image_layouts, SourceTextureManager& texture_manager,
     SourceMaterialManager& material_manager)
 {
+    drawn_entities_.clear();
     scene.transforms.Clear();
     scene.transforms.Append(build_cache.static_transforms);
     scene.bones.Clear();
@@ -47,7 +48,7 @@ void SourceRenderableEntityAdapter::UpdateRenderableEntities(RenderScene& scene,
     scene.instances.Clear();
     scene.instances.Append(build_cache.static_instances);
 
-    if (build_cache.brush_model_ranges.empty() || !cl_entitylist || !modelinfo)
+    if (!cl_entitylist || !modelinfo)
     {
         return;
     }
@@ -74,7 +75,9 @@ void SourceRenderableEntityAdapter::UpdateRenderableEntities(RenderScene& scene,
         }
 
         IClientRenderable* renderable = entity->GetClientRenderable();
-        if (!renderable || !renderable->ShouldDraw())
+        if (!renderable || !renderable->ShouldDraw() || renderable->UsesPowerOfTwoFrameBufferTexture()
+            || renderable->UsesFullFrameBufferTexture() || renderable->IgnoresZBuffer()
+            || renderable->GetRenderClipPlane() || renderable->GetFxBlend() != 255)
         {
             continue;
         }
@@ -134,8 +137,10 @@ void SourceRenderableEntityAdapter::UpdateRenderableEntities(RenderScene& scene,
                 }
             }
 
-            if (!model_manager.LoadModel(model_name, renderable->GetSkin(), model_to_world, false, scene, bone_offset, bone_count, device, cmd_buffer,
-                    image_layouts, texture_manager, material_manager))
+            float modulation[3];
+            renderable->GetColorModulation(modulation);
+            if (!model_manager.LoadModel(model_name, renderable->GetSkin(), renderable->GetBody(), model_to_world, false,
+                    scene, bone_offset, bone_count, device, cmd_buffer, image_layouts, texture_manager, material_manager, modulation))
             {
                 continue;
             }
@@ -182,7 +187,7 @@ void SourceRenderableEntityAdapter::UpdateRenderableEntities(RenderScene& scene,
                 }
 
                 AddRenderInstance(scene.instances, brush_range->first_vertex, brush_range->first_index,
-                    brush_range->index_count, brush_range->material_index, transform_index);
+                    brush_range->index_count, brush_range->material_index, transform_index, brush_range->lightmap_index);
                 ++instance_count;
             }
 
@@ -191,5 +196,11 @@ void SourceRenderableEntityAdapter::UpdateRenderableEntities(RenderScene& scene,
                 continue;
             }
         }
+        else
+        {
+            continue;
+        }
+
+        drawn_entities_.insert(renderable);
     }
 }

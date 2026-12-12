@@ -13,10 +13,11 @@
 class SourceTextureManager
 {
 public:
+    static constexpr uint32_t kTextureLimit = 2048;
     void Reset();
 
     uint32_t LoadTexture(gpu::DevicePtr const& device, gpu::CommandBuffer& cmd_buffer,
-        std::unordered_map<gpu::Image*, gpu::ImageLayout>& image_layouts, char const* texture_name);
+        std::unordered_map<gpu::Image*, gpu::ImageLayout>& image_layouts, char const* texture_name, bool cubemap = false);
 
     uint32_t GetTextureCount() const;
     gpu::ImagePtr const& GetTexture(uint32_t texture_id) const;
@@ -29,4 +30,5 @@ private:
 private:
     std::unordered_map<std::string, uint32_t> texture_ids_by_name_;
     std::vector<gpu::ImagePtr> textures_;
+    bool reported_texture_limit_ = false;
 };

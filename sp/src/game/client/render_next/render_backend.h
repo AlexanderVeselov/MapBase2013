@@ -41,6 +41,7 @@ struct RenderBackendResources
 
 void InitializeRenderBackend(char const* source_file_path, RenderBackendContext& context,
     RenderBackendResources& resources);
+bool ResizeRenderTargets(RenderBackendContext& context, RenderBackendResources& resources, uint32_t width, uint32_t height);
 void EnsureRenderCommandBuffer(RenderBackendContext& context);
 void TransitionRenderImage(RenderBackendContext& context, gpu::ImagePtr const& image, gpu::ImageLayout desired_layout);
 void SubmitRenderCommandsAndWait(RenderBackendContext& context);

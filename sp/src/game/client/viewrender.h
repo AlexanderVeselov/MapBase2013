@@ -240,11 +240,11 @@ protected:
 	void			DrawWorld( float waterZAdjust );
 
 	// Draws all opaque/translucent renderables in leaves that were rendered
-	void			DrawOpaqueRenderables( ERenderDepthMode DepthMode );
-	void			DrawTranslucentRenderables( bool bInSkybox, bool bShadowDepth );
+	void			DrawOpaqueRenderables( ERenderDepthMode DepthMode, bool bRenderNextComposited = false );
+	void			DrawTranslucentRenderables( bool bInSkybox, bool bShadowDepth, bool bRenderNextComposited = false );
 
 	// Renders all translucent entities in the render list
-	void			DrawTranslucentRenderablesNoWorld( bool bInSkybox );
+	void			DrawTranslucentRenderablesNoWorld( bool bInSkybox, bool bRenderNextComposited );
 
 	// Draws translucent renderables that ignore the Z buffer
 	void			DrawNoZBufferTranslucentRenderables( void );
@@ -563,7 +563,7 @@ private:
 #endif
 
 #if 1
-	RenderNext* m_RenderNext;
+	RenderNext* m_RenderNext = NULL;
 #endif
 
 };

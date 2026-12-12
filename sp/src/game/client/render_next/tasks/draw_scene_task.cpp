@@ -1,9 +1,11 @@
 #include "cbase.h"
 #include "draw_scene_task.h"
 
+#include <algorithm>
+
 namespace
 {
-constexpr uint32_t kMaxMaterialTextures = 512;
+constexpr uint32_t kMaxMaterialTextures = SourceTextureManager::kTextureLimit;
 constexpr uint32_t kMaxShadowmaps = RenderScene::kMaxShadowmaps;
 }
 
@@ -16,7 +18,7 @@ void DrawSceneTask::Initialize(gpu::DevicePtr const& device, gpu::BufferPtr cons
 
     gpu::GraphicsPipelineDesc pipeline_desc;
     pipeline_desc.vs_filename = "render_scene.vs";
-    pipeline_desc.ps_filename = "render_scene.ps";
+    pipeline_desc.ps_filename = pass_type_ == PassType::kOpaque ? "render_scene.ps" : "render_translucent.ps";
     pipeline_desc.cull_mode = pass_type_ == PassType::kOpaque ? gpu::CullMode::kBack : gpu::CullMode::kNone;
     pipeline_desc.color_attachment_formats = {gpu::ImageFormat::kBGRA8_UNorm, gpu::ImageFormat::kRG16_Float};
     pipeline_desc.depth_enabled = true;
@@ -33,6 +35,12 @@ void DrawSceneTask::Initialize(gpu::DevicePtr const& device, gpu::BufferPtr cons
         pipeline_desc.color_blend_attachments[1].color_write_mask = gpu::kColorWriteNone;
     }
     pipeline_ = device->CreateGraphicsPipeline(pipeline_desc);
+    if (pass_type_ == PassType::kTranslucent)
+    {
+        pipeline_desc.color_blend_attachments[0].dst_color_blend_factor = gpu::BlendFactor::kOne;
+        pipeline_desc.color_blend_attachments[0].color_write_mask = gpu::kColorWriteR | gpu::kColorWriteG | gpu::kColorWriteB;
+        additive_pipeline_ = device->CreateGraphicsPipeline(pipeline_desc);
+    }
 
     gpu::SamplerDesc sampler_desc;
     sampler_desc.min_filter = gpu::SamplerFilter::kLinear;
@@ -91,6 +99,9 @@ void DrawSceneTask::UpdateSceneBindings(gpu::BufferPtr const& camera_buffer, Ren
     descriptor_set_->BindBuffer(*scene.lights.GpuBuffer(), 7);
     descriptor_set_->BindBuffer(*scene.materials.GpuBuffer(), 8);
     descriptor_set_->BindBuffer(*scene.shadow_matrices.GpuBuffer(), 9);
+    descriptor_set_->BindBuffer(*scene.face_lightmaps.GpuBuffer(), 10);
+    descriptor_set_->BindBuffer(*scene.light_styles, 11);
+    descriptor_set_->BindBuffer(*scene.runtime_lights, 12);
     descriptor_set_->BindImageArray(image_descriptors, 0, 1);
     descriptor_set_->BindSampler(*texture_sampler_, 0, 2);
     descriptor_set_->BindSampler(*lightmap_sampler_, 1, 2);
@@ -129,10 +140,22 @@ void DrawSceneTask::Execute(RenderTaskContext& context)
         return;
     }
 
-    context.backend.cmd_buffer->BindPipeline(pipeline_);
-    context.backend.cmd_buffer->BindDescriptorSet(descriptor_set_);
-    context.backend.cmd_buffer->SetVertexBuffer(vertex_buffer, sizeof(Vertex));
-    context.backend.cmd_buffer->SetIndexBuffer(index_buffer);
+    auto& commands = *context.backend.cmd_buffer;
+    commands.BindPipeline(pipeline_);
+    commands.BindDescriptorSet(descriptor_set_);
+    commands.SetVertexBuffer(vertex_buffer, sizeof(Vertex));
+    commands.SetIndexBuffer(index_buffer);
+
+    auto draw_instance = [&](uint32_t index)
+    {
+        RenderInstance const& instance = context.scene.instances[index];
+        commands.SetRootConstants(&index, sizeof(index));
+        commands.DrawIndexed(instance.index_count, 1, instance.index_offset,
+            static_cast<int32_t>(instance.vertex_offset), index);
+    };
+
+    struct TransparentDraw { uint32_t index; float depth; };
+    std::vector<TransparentDraw> transparent_draws;
     for (uint32_t instance_index = 0; instance_index < context.scene.instances.Size(); ++instance_index)
     {
         RenderInstance const& instance = context.scene.instances[instance_index];
@@ -141,19 +164,46 @@ void DrawSceneTask::Execute(RenderTaskContext& context)
             continue;
         }
 
-        bool translucent = false;
-        if (instance.material_index < context.scene.materials.Size())
+        Material const& material = context.scene.materials[instance.material_index];
+        if (pass_type_ == PassType::kOpaque)
         {
-            translucent = context.scene.materials[instance.material_index].translucent != 0;
+            if (material.blend == Material::kOpaque)
+                draw_instance(instance_index);
+            continue;
         }
 
-        if ((pass_type_ == PassType::kTranslucent) != translucent)
+        if (material.blend == Material::kOpaque)
         {
             continue;
         }
 
-        context.backend.cmd_buffer->SetRootConstants(&instance_index, sizeof(instance_index));
-        context.backend.cmd_buffer->DrawIndexed(instance.index_count, 1, instance.index_offset,
-            static_cast<int32_t>(instance.vertex_offset), instance_index);
+        auto const& transform = context.scene.transforms[instance.transform_index].m;
+        Vector center(transform[3][0], transform[3][1], transform[3][2]);
+        if (instance.bone_count == 0)
+        {
+            // Use the center of the first triangle for brush faces whose origin can be far from the face.
+            Vector local(0, 0, 0);
+            for (uint32_t i = 0; i < 3; ++i)
+                local += context.scene.vertices[instance.vertex_offset + context.scene.indices[instance.index_offset + i]].pos;
+            local /= 3.0f;
+            for (int axis = 0; axis < 3; ++axis)
+                center[axis] += local.x * transform[0][axis] + local.y * transform[1][axis] + local.z * transform[2][axis];
+        }
+        transparent_draws.push_back({instance_index, DotProduct(center - context.camera_origin, context.camera_forward)});
+    }
+
+    std::stable_sort(transparent_draws.begin(), transparent_draws.end(),
+        [](TransparentDraw const& a, TransparentDraw const& b) { return a.depth > b.depth; });
+    bool additive = false;
+    for (auto const& draw : transparent_draws)
+    {
+        bool wants_additive = context.scene.materials[context.scene.instances[draw.index].material_index].blend == Material::kAdditive;
+        if (wants_additive != additive)
+        {
+            commands.BindPipeline(wants_additive ? additive_pipeline_ : pipeline_);
+            commands.BindDescriptorSet(descriptor_set_);
+            additive = wants_additive;
+        }
+        draw_instance(draw.index);
     }
 }

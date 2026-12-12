@@ -24,7 +24,7 @@ struct InstanceData
     uint bone_count;
     uint is_visible;
     uint padding;
-    uint padding1;
+    uint lightmap_index;
 };
 
 StructuredBuffer<InstanceData> g_scene_instances : register(t2);
@@ -38,6 +38,7 @@ struct VSInput
     float2 lightmap_texcoord : TEXCOORD1;
     float4 bone_weights : BLENDWEIGHT;
     uint4 bone_indices : BLENDINDICES;
+    float blend_weight : TEXCOORD2;
 };
 
 struct VSOutput
@@ -45,6 +46,7 @@ struct VSOutput
     float4 position : SV_POSITION;
     float2 texcoord : TEXCOORD0;
     uint material_index : TEXCOORD1;
+    float blend_weight : TEXCOORD2;
 };
 
 VSOutput main(VSInput input)
@@ -83,5 +85,6 @@ VSOutput main(VSInput input)
     output.position = mul(float4(world_position, 1.0f), g_shadow_view_projection);
     output.texcoord = input.texcoord;
     output.material_index = instance_data.material_index;
+    output.blend_weight = input.blend_weight;
     return output;
 }

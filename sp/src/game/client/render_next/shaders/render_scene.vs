@@ -2,7 +2,16 @@ cbuffer CameraCB : register(b0)
 {
     float4x4 g_view_projection;
     float4x4 g_prev_view_projection;
-    float4 g_camera_jitter;
+    uint g_shadow_light_count;
+    uint g_fog_mode;
+    float g_fog_start;
+    float g_fog_end;
+    float3 g_fog_color;
+    float g_fog_z;
+    float3 g_camera_origin;
+    float g_fog_max_density;
+    uint g_dynamic_light_count;
+    uint g_directional_light_count;
 };
 
 cbuffer g_RootConstants : register(b1)
@@ -26,7 +35,7 @@ struct InstanceData
     uint bone_count;
     uint is_visible;
     uint padding;
-    uint padding1;
+    uint lightmap_index;
 };
 
 StructuredBuffer<InstanceData> g_scene_instances : register(t2);
@@ -44,6 +53,7 @@ struct VSInput
     float2 lightmap_texcoord : TEXCOORD1;
     float4 bone_weights : BLENDWEIGHT;
     uint4 bone_indices : BLENDINDICES;
+    float blend_weight : TEXCOORD2;
 };
 
 struct VSOutput
@@ -57,6 +67,11 @@ struct VSOutput
     float4 curr_clip_position : TEXCOORD4;
     float4 prev_clip_position : TEXCOORD5;
     float3 world_position : TEXCOORD6;
+    nointerpolation uint lighting_kind : TEXCOORD7;
+    nointerpolation uint lightmap_index : TEXCOORD8;
+    float blend_weight : TEXCOORD9;
+    nointerpolation uint ambient_cube_offset : TEXCOORD10;
+    nointerpolation float3 modulation : TEXCOORD11;
 };
 
 float3 VertexShaderAmbientLight(const float3 worldNormal, uint ambient_cube_offset)
@@ -82,8 +97,8 @@ VSOutput main(VSInput input, uint vertex_id : SV_VertexID)
 
     float3 world_position_xyz;
     float3 world_normal;
-    bool has_skinned_motion = instance_data.bone_count > 0 && instance_data.bone_offset != 0xFFFFFFFFu;
-    if (instance_data.bone_count > 0 && instance_data.bone_offset != 0xFFFFFFFFu)
+    bool is_skinned = instance_data.bone_count > 0 && instance_data.bone_offset != 0xFFFFFFFFu;
+    if (is_skinned)
     {
         world_position_xyz = float3(0.0f, 0.0f, 0.0f);
         world_normal = float3(0.0f, 0.0f, 0.0f);
@@ -123,28 +138,33 @@ VSOutput main(VSInput input, uint vertex_id : SV_VertexID)
     output.texcoord = input.texcoord;
     output.lightmap_texcoord = input.lightmap_texcoord;
     output.material_index = instance_data.material_index;
+    output.lightmap_index = instance_data.lightmap_index;
+    output.blend_weight = input.blend_weight;
+    output.ambient_cube_offset = instance_data.ambient_cube_offset;
+    output.modulation = instance_data.color.rgb;
 
-    if (has_skinned_motion)
-    {
-        output.prev_clip_position = output.curr_clip_position;
-    }
-    else
+    // Skinning keeps the current pose, but it still needs reprojection when the camera moves.
+    float4 prev_world_position = world_position;
+    if (!is_skinned)
     {
         float4x4 prev_model = g_scene_prev_transforms[instance_data.transform_index];
-        float4 prev_world_position = mul(float4(input.position, 1.0f), prev_model);
-        output.prev_clip_position = mul(prev_world_position, g_prev_view_projection);
+        prev_world_position = mul(float4(input.position, 1.0f), prev_model);
     }
+    output.prev_clip_position = mul(prev_world_position, g_prev_view_projection);
 
     float3 vertex_color = float3(1.0f, 1.0f, 1.0f);
+    output.lighting_kind = 0;
     if (instance_data.vertex_color_offset != 0xFFFFFFFFu)
     {
         vertex_color = g_scene_vertex_colors[instance_data.vertex_color_offset + vertex_id].rgb;
+        output.lighting_kind = 1;
     }
     else if (instance_data.ambient_cube_offset != 0xFFFFFFFFu)
     {
         vertex_color = VertexShaderAmbientLight(output.normal, instance_data.ambient_cube_offset);
+        output.lighting_kind = 2;
     }
 
-    output.color = vertex_color * instance_data.color.rgb;
+    output.color = vertex_color;
     return output;
 }

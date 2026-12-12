@@ -1,6 +1,11 @@
 #include "cbase.h"
 #include "render_backend.h"
 
+#pragma push_macro("Verify")
+#undef Verify
+#include "d3d12_command_buffer.hpp"
+#include "d3d12_image.hpp"
+#pragma pop_macro("Verify")
 #include "dx9_interop.h"
 
 #include <cstring>
@@ -18,12 +23,26 @@ std::string GetShaderDirectory(char const* source_file_path)
 
     return file_path.substr(0, last_separator) + "\\shaders";
 }
+
+D3D12_RESOURCE_STATES DepthState(gpu::ImageLayout layout)
+{
+    switch (layout)
+    {
+    case gpu::ImageLayout::kRenderTarget:
+        return D3D12_RESOURCE_STATE_DEPTH_WRITE;
+    case gpu::ImageLayout::kShaderRead:
+        // The depth buffer is bound as an SRV in the shadow, TAA and depth export passes.
+        return D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    default:
+        Assert(layout == gpu::ImageLayout::kUndefined);
+        return D3D12_RESOURCE_STATE_COMMON;
+    }
+}
 }
 
 void InitializeRenderBackend(char const* source_file_path, RenderBackendContext& context,
     RenderBackendResources& resources)
 {
-    DX9_InitD3D9Interop();
     context.api.reset(gpu::Api::Create(gpu::ApiType::kD3D12));
 
     context.shader_dir = GetShaderDirectory(source_file_path);
@@ -32,18 +51,29 @@ void InitializeRenderBackend(char const* source_file_path, RenderBackendContext&
     context.device = CreateD3D12DeviceForD3D9Adapter(*context.api);
     context.graphics_queue = &context.device->GetQueue(gpu::QueueType::kGraphics);
 
-    InitSharedTextures(*context.device, resources.color_texture, resources.shared_depth_texture);
-    resources.scene_color_texture = context.device->CreateImage(resources.color_texture->GetWidth(), resources.color_texture->GetHeight(),
-        gpu::ImageFormat::kBGRA8_UNorm, gpu::ImageFlags::kShaderResource | gpu::ImageFlags::kRenderTarget | gpu::ImageFlags::kStorage);
-    resources.velocity_texture = context.device->CreateImage(resources.color_texture->GetWidth(), resources.color_texture->GetHeight(),
-        gpu::ImageFormat::kRG16_Float, gpu::ImageFlags::kShaderResource | gpu::ImageFlags::kRenderTarget);
-    resources.depth_texture = context.device->CreateImage(resources.color_texture->GetWidth(), resources.color_texture->GetHeight(),
-        gpu::ImageFormat::kR32_Typeless, gpu::ImageFlags::kShaderResource | gpu::ImageFlags::kDepthStencil);
-
-    resources.camera_buffer = context.device->CreateBuffer(sizeof(VMatrix) * 2, sizeof(VMatrix) * 2,
+    constexpr size_t camera_size = sizeof(VMatrix) * 2 + 64;
+    resources.camera_buffer = context.device->CreateBuffer(camera_size, camera_size,
         gpu::BufferFlags::kConstant);
     resources.inverse_view_proj_buffer = context.device->CreateBuffer(sizeof(VMatrix), sizeof(VMatrix),
         gpu::BufferFlags::kConstant);
+}
+
+bool ResizeRenderTargets(RenderBackendContext& context, RenderBackendResources& resources, uint32_t width, uint32_t height)
+{
+    if (resources.scene_color_texture && resources.scene_color_texture->GetWidth() == width
+        && resources.scene_color_texture->GetHeight() == height)
+        return false;
+
+    context.image_layouts.erase(resources.scene_color_texture.get());
+    context.image_layouts.erase(resources.velocity_texture.get());
+    context.image_layouts.erase(resources.depth_texture.get());
+    resources.scene_color_texture = context.device->CreateImage(width, height, gpu::ImageFormat::kBGRA8_UNorm,
+        gpu::ImageFlags::kShaderResource | gpu::ImageFlags::kRenderTarget | gpu::ImageFlags::kStorage);
+    resources.velocity_texture = context.device->CreateImage(width, height, gpu::ImageFormat::kRG16_Float,
+        gpu::ImageFlags::kShaderResource | gpu::ImageFlags::kRenderTarget);
+    resources.depth_texture = context.device->CreateImage(width, height, gpu::ImageFormat::kR32_Typeless,
+        gpu::ImageFlags::kShaderResource | gpu::ImageFlags::kDepthStencil);
+    return true;
 }
 
 void EnsureRenderCommandBuffer(RenderBackendContext& context)
@@ -63,7 +93,23 @@ void TransitionRenderImage(RenderBackendContext& context, gpu::ImagePtr const& i
     }
 
     EnsureRenderCommandBuffer(context);
-    context.cmd_buffer->TransitionBarrier(image, current_layout, desired_layout);
+    if (gpu::HasFlag(image->GetFlags(), gpu::ImageFlags::kDepthStencil))
+    {
+        // GpuApi maps shader-read depth images to DEPTH_READ, which is for a read-only DSV.
+        auto& command_buffer = static_cast<gpu::D3D12CommandBuffer&>(*context.cmd_buffer);
+        auto& depth = static_cast<gpu::D3D12Image&>(*image);
+        D3D12_RESOURCE_BARRIER barrier = {};
+        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        barrier.Transition.pResource = depth.GetResource();
+        barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        barrier.Transition.StateBefore = DepthState(current_layout);
+        barrier.Transition.StateAfter = DepthState(desired_layout);
+        command_buffer.GetCommandList()->ResourceBarrier(1, &barrier);
+    }
+    else
+    {
+        context.cmd_buffer->TransitionBarrier(image, current_layout, desired_layout);
+    }
     current_layout = desired_layout;
 }
 

@@ -4,8 +4,10 @@
 #include "source_adapter/source_scene_utils.h"
 #include "bspfile.h"
 #include "gamebspfile.h"
+#include "mathlib/compressed_vector.h"
 #include "filesystem.h"
 #include "tier1/utlbuffer.h"
+#include "materialsystem/imaterialsystemhardwareconfig.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -15,6 +17,8 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+
+extern IMaterialSystemHardwareConfig* g_pMaterialSystemHardwareConfig;
 
 template<typename T>
 bool ReadLump(uint8_t const* file_data, size_t file_size, lump_t const& l, std::vector<T>& out)
@@ -55,6 +59,7 @@ struct PackedLightmapRect
     int width = 0;
     int height = 0;
     bool valid = false;
+    uint32_t lightmap_index = 0;
 };
 
 PackedLightmapRect PackLightmapRect(int width, int height, int max_row_width, int& cursor_x, int& cursor_y,
@@ -86,28 +91,11 @@ PackedLightmapRect PackLightmapRect(int width, int height, int max_row_width, in
     return rect;
 }
 
-float DecodeLightmapComponent(const ColorRGBExp32& lightmap_color, int component_index)
+uint16_t EncodeLightmapComponent(int channel, int exponent)
 {
-    int component = component_index == 0 ? lightmap_color.r : (component_index == 1 ? lightmap_color.g : lightmap_color.b);
-    return TexLightToLinear(component, lightmap_color.exponent);
-}
-
-void WriteAtlasPixel(std::vector<uint8_t>& atlas_pixels, int atlas_width, int x, int y, uint8_t r, uint8_t g, uint8_t b)
-{
-    size_t pixel_index = static_cast<size_t>(y * atlas_width + x) * 4;
-    atlas_pixels[pixel_index + 0] = r;
-    atlas_pixels[pixel_index + 1] = g;
-    atlas_pixels[pixel_index + 2] = b;
-    atlas_pixels[pixel_index + 3] = 255;
-}
-
-void WriteAtlasPixel(std::vector<float>& atlas_pixels, int atlas_width, int x, int y, float r, float g, float b)
-{
-    size_t pixel_index = static_cast<size_t>(y * atlas_width + x) * 4;
-    atlas_pixels[pixel_index + 0] = r;
-    atlas_pixels[pixel_index + 1] = g;
-    atlas_pixels[pixel_index + 2] = b;
-    atlas_pixels[pixel_index + 3] = 1.0f;
+    float16 encoded;
+    encoded.SetFloat((std::min)(TexLightToLinear(channel, exponent), 65504.0f));
+    return encoded.GetBits();
 }
 
 char const* GetTexdataString(std::vector<int32_t> const& string_table, std::vector<char> const& string_data,
@@ -213,7 +201,6 @@ struct BspLoadData
     std::vector<CDispVert> dispverts;
     std::vector<CDispTri> disptris;
     std::vector<ColorRGBExp32> lighting;
-    std::vector<ColorRGBExp32> lighting_hdr;
     std::vector<int32_t> texdata_string_table;
     std::vector<char> texdata_string_data;
 };
@@ -318,156 +305,119 @@ bool LoadBspDisplacementLumps(uint8_t const* file_data, size_t file_size, dheade
 bool LoadBspLightingLumps(uint8_t const* file_data, size_t file_size, dheader_t const& header, BspLoadData& out_data)
 {
     if (!ReadLump(file_data, file_size, header.lumps[LUMP_LIGHTING], out_data.lighting)) return false;
-    if (!ReadLump(file_data, file_size, header.lumps[LUMP_LIGHTING_HDR], out_data.lighting_hdr)) return false;
+    bool const prefer_hdr = g_pMaterialSystemHardwareConfig && g_pMaterialSystemHardwareConfig->GetHDREnabled();
+    if (prefer_hdr || out_data.lighting.empty())
+    {
+        std::vector<ColorRGBExp32> hdr_lighting;
+        std::vector<dface_t> hdr_faces;
+        if (!ReadLump(file_data, file_size, header.lumps[LUMP_LIGHTING_HDR], hdr_lighting)) return false;
+        if (!ReadLump(file_data, file_size, header.lumps[LUMP_FACES_HDR], hdr_faces)) return false;
+        if (!hdr_lighting.empty() && hdr_faces.size() == out_data.faces.size())
+        {
+            out_data.faces.swap(hdr_faces);
+            out_data.lighting.swap(hdr_lighting);
+        }
+    }
     return true;
 }
 
-void InitializeFallbackLightmapAtlas(LightmapAtlas& out_lightmap_atlas)
+std::vector<PackedLightmapRect> BuildLightmapAtlas(BspLoadData const& bsp, LightmapAtlas& atlas,
+    MirroredBuffer<FaceLightmap>& lightmaps)
 {
-    out_lightmap_atlas.width = 1;
-    out_lightmap_atlas.height = 1;
-    out_lightmap_atlas.format = LightmapAtlas::Format::kRGBA8;
-    out_lightmap_atlas.pixels = {255, 255, 255, 255};
-}
+    constexpr int kMaxAtlasDimension = 16384;
+    constexpr int kAtlasWidth = 4096;
+    std::vector<PackedLightmapRect> rects(bsp.faces.size());
+    lightmaps.Append(FaceLightmap{});
+    int cursor_x = 1, cursor_y = 0, row_height = 1;
 
-std::vector<PackedLightmapRect> BuildLightmapAtlas(BspLoadData const& bsp, LightmapAtlas& out_lightmap_atlas)
-{
-    std::vector<ColorRGBExp32> const& active_lighting = bsp.lighting_hdr.empty() ? bsp.lighting : bsp.lighting_hdr;
-    bool const use_hdr_lightmaps = !bsp.lighting_hdr.empty();
-
-    std::vector<PackedLightmapRect> face_lightmap_rects(bsp.faces.size());
-    constexpr int kAtlasMaxRowWidth = 2048;
-    int atlas_cursor_x = 1;
-    int atlas_cursor_y = 0;
-    int atlas_row_height = 0;
-    int atlas_width = 1;
-    int atlas_height = 1;
-
-    for (size_t face_index = 0; face_index < bsp.faces.size(); ++face_index)
+    for (size_t i = 0; i < bsp.faces.size(); ++i)
     {
-        dface_t const& face = bsp.faces[face_index];
-        if (face.lightofs < 0 || face.styles[0] == 255)
-        {
+        dface_t const& face = bsp.faces[i];
+        if (face.lightofs < 0 || face.lightofs % sizeof(ColorRGBExp32) != 0
+            || face.texinfo < 0 || static_cast<size_t>(face.texinfo) >= bsp.texinfo.size()
+            || face.styles[0] == 255)
             continue;
+
+        int luxels_x = face.m_LightmapTextureSizeInLuxels[0];
+        int luxels_y = face.m_LightmapTextureSizeInLuxels[1];
+        if (luxels_x < 0 || luxels_y < 0 || luxels_x >= kMaxAtlasDimension - 2 || luxels_y >= kMaxAtlasDimension - 2)
+            continue;
+
+        unsigned style_count = 0;
+        FaceLightmap lightmap;
+        for (; style_count < MAXLIGHTMAPS && face.styles[style_count] != 255; ++style_count)
+        {
+            unsigned const shift = style_count * 8;
+            lightmap.styles = (lightmap.styles & ~(255u << shift)) | (uint32_t(face.styles[style_count]) << shift);
         }
 
-        int lightmap_width = face.m_LightmapTextureSizeInLuxels[0] + 1;
-        int lightmap_height = face.m_LightmapTextureSizeInLuxels[1] + 1;
-        if (lightmap_width <= 0 || lightmap_height <= 0)
-        {
+        lightmap.samples_per_style = (bsp.texinfo[face.texinfo].flags & SURF_BUMPLIGHT) ? 4 : 1;
+        size_t const sample_offset = static_cast<size_t>(face.lightofs) / sizeof(ColorRGBExp32);
+        size_t const sample_count = size_t(luxels_x + 1) * (luxels_y + 1) * style_count * lightmap.samples_per_style;
+        if (sample_offset > bsp.lighting.size() || sample_count > bsp.lighting.size() - sample_offset)
             continue;
+
+        PackedLightmapRect& rect = rects[i];
+        rect = PackLightmapRect((luxels_x + 3) * lightmap.samples_per_style, (luxels_y + 3) * style_count,
+            kAtlasWidth, cursor_x, cursor_y, row_height, atlas.width, atlas.height);
+        if (atlas.width > kMaxAtlasDimension || atlas.height > kMaxAtlasDimension)
+        {
+            atlas = {};
+            lightmaps.Clear();
+            lightmaps.Append(FaceLightmap{});
+            Warning("RenderNext lightmap atlas exceeded the maximum texture dimensions.\n");
+            return std::vector<PackedLightmapRect>(bsp.faces.size());
         }
 
-        face_lightmap_rects[face_index] = PackLightmapRect(lightmap_width + 2, lightmap_height + 2, kAtlasMaxRowWidth,
-            atlas_cursor_x, atlas_cursor_y, atlas_row_height, atlas_width, atlas_height);
+        rect.lightmap_index = lightmaps.Append(lightmap).offset;
+        for (unsigned style_slot = 0; style_slot < style_count; ++style_slot)
+            atlas.styles.set(face.styles[style_slot]);
     }
 
-    std::vector<uint8_t> atlas_pixels_ldr;
-    std::vector<float> atlas_pixels_hdr;
-    if (use_hdr_lightmaps)
-    {
-        atlas_pixels_hdr.resize(static_cast<size_t>(atlas_width * atlas_height) * 4, 1.0f);
-    }
-    else
-    {
-        atlas_pixels_ldr.resize(static_cast<size_t>(atlas_width * atlas_height) * 4, 255);
-    }
+    if (lightmaps.Size() == 1)
+        return rects;
 
-    for (size_t face_index = 0; face_index < bsp.faces.size(); ++face_index)
+    atlas.pixels.resize(size_t(atlas.width) * atlas.height * 4, EncodeLightmapComponent(255, 0));
+    for (size_t i = 0; i < rects.size(); ++i)
     {
-        PackedLightmapRect const& packed_rect = face_lightmap_rects[face_index];
-        if (!packed_rect.valid)
-        {
+        PackedLightmapRect const& rect = rects[i];
+        if (!rect.valid)
             continue;
-        }
 
-        dface_t const& face = bsp.faces[face_index];
-        int lightmap_width = face.m_LightmapTextureSizeInLuxels[0] + 1;
-        int lightmap_height = face.m_LightmapTextureSizeInLuxels[1] + 1;
-        size_t sample_offset = static_cast<size_t>(face.lightofs) / sizeof(ColorRGBExp32);
-        size_t sample_count = static_cast<size_t>(lightmap_width * lightmap_height);
-        if (sample_offset + sample_count > active_lighting.size())
-        {
-            continue;
-        }
+        dface_t const& face = bsp.faces[i];
+        FaceLightmap& lightmap = lightmaps.Data()[rect.lightmap_index];
+        int const width = face.m_LightmapTextureSizeInLuxels[0] + 1;
+        int const height = face.m_LightmapTextureSizeInLuxels[1] + 1;
+        int const directions = lightmap.samples_per_style;
+        int const style_count = rect.height / (height + 2);
+        lightmap.direction_stride = float(width + 2) / atlas.width;
+        lightmap.style_stride = float(height + 2) / atlas.height;
 
-        for (int y = 0; y < lightmap_height; ++y)
+        ColorRGBExp32 const* samples = bsp.lighting.data() + face.lightofs / sizeof(ColorRGBExp32);
+        // VRAD packs each style as one flat map followed by the three directional maps.
+        for (int style = 0; style < style_count; ++style)
         {
-            for (int x = 0; x < lightmap_width; ++x)
+            for (int direction = 0; direction < directions; ++direction)
             {
-                ColorRGBExp32 const& lightmap_color = active_lighting[sample_offset + static_cast<size_t>(y * lightmap_width + x)];
-                float r = DecodeLightmapComponent(lightmap_color, 0);
-                float g = DecodeLightmapComponent(lightmap_color, 1);
-                float b = DecodeLightmapComponent(lightmap_color, 2);
-                if (use_hdr_lightmaps)
+                int const base_x = rect.x + (width + 2) * direction;
+                int const base_y = rect.y + (height + 2) * style;
+                for (int y = -1; y <= height; ++y)
                 {
-                    WriteAtlasPixel(atlas_pixels_hdr, atlas_width, packed_rect.x + 1 + x, packed_rect.y + 1 + y, r, g, b);
+                    for (int x = -1; x <= width; ++x)
+                    {
+                        ColorRGBExp32 const& sample = samples[std::clamp(y, 0, height - 1) * width + std::clamp(x, 0, width - 1)];
+                        uint16_t* pixel = atlas.pixels.data() + (size_t(base_y + y + 1) * atlas.width + base_x + x + 1) * 4;
+                        pixel[0] = EncodeLightmapComponent(sample.r, sample.exponent);
+                        pixel[1] = EncodeLightmapComponent(sample.g, sample.exponent);
+                        pixel[2] = EncodeLightmapComponent(sample.b, sample.exponent);
+                    }
                 }
-                else
-                {
-                    WriteAtlasPixel(atlas_pixels_ldr, atlas_width, packed_rect.x + 1 + x, packed_rect.y + 1 + y,
-                        static_cast<uint8_t>((std::clamp)(r, 0.0f, 1.0f) * 255.0f + 0.5f),
-                        static_cast<uint8_t>((std::clamp)(g, 0.0f, 1.0f) * 255.0f + 0.5f),
-                        static_cast<uint8_t>((std::clamp)(b, 0.0f, 1.0f) * 255.0f + 0.5f));
-                }
-            }
-        }
-
-        for (int x = 0; x < lightmap_width; ++x)
-        {
-            size_t top_index = static_cast<size_t>((packed_rect.y + 1) * atlas_width + (packed_rect.x + 1 + x)) * 4;
-            size_t bottom_index = static_cast<size_t>((packed_rect.y + lightmap_height) * atlas_width + (packed_rect.x + 1 + x)) * 4;
-            if (use_hdr_lightmaps)
-            {
-                WriteAtlasPixel(atlas_pixels_hdr, atlas_width, packed_rect.x + 1 + x, packed_rect.y,
-                    atlas_pixels_hdr[top_index + 0], atlas_pixels_hdr[top_index + 1], atlas_pixels_hdr[top_index + 2]);
-                WriteAtlasPixel(atlas_pixels_hdr, atlas_width, packed_rect.x + 1 + x, packed_rect.y + lightmap_height + 1,
-                    atlas_pixels_hdr[bottom_index + 0], atlas_pixels_hdr[bottom_index + 1], atlas_pixels_hdr[bottom_index + 2]);
-            }
-            else
-            {
-                WriteAtlasPixel(atlas_pixels_ldr, atlas_width, packed_rect.x + 1 + x, packed_rect.y,
-                    atlas_pixels_ldr[top_index + 0], atlas_pixels_ldr[top_index + 1], atlas_pixels_ldr[top_index + 2]);
-                WriteAtlasPixel(atlas_pixels_ldr, atlas_width, packed_rect.x + 1 + x, packed_rect.y + lightmap_height + 1,
-                    atlas_pixels_ldr[bottom_index + 0], atlas_pixels_ldr[bottom_index + 1], atlas_pixels_ldr[bottom_index + 2]);
-            }
-        }
-
-        for (int y = 0; y < lightmap_height + 2; ++y)
-        {
-            size_t left_index = static_cast<size_t>((packed_rect.y + y) * atlas_width + (packed_rect.x + 1)) * 4;
-            size_t right_index = static_cast<size_t>((packed_rect.y + y) * atlas_width + (packed_rect.x + lightmap_width)) * 4;
-            if (use_hdr_lightmaps)
-            {
-                WriteAtlasPixel(atlas_pixels_hdr, atlas_width, packed_rect.x, packed_rect.y + y,
-                    atlas_pixels_hdr[left_index + 0], atlas_pixels_hdr[left_index + 1], atlas_pixels_hdr[left_index + 2]);
-                WriteAtlasPixel(atlas_pixels_hdr, atlas_width, packed_rect.x + lightmap_width + 1, packed_rect.y + y,
-                    atlas_pixels_hdr[right_index + 0], atlas_pixels_hdr[right_index + 1], atlas_pixels_hdr[right_index + 2]);
-            }
-            else
-            {
-                WriteAtlasPixel(atlas_pixels_ldr, atlas_width, packed_rect.x, packed_rect.y + y,
-                    atlas_pixels_ldr[left_index + 0], atlas_pixels_ldr[left_index + 1], atlas_pixels_ldr[left_index + 2]);
-                WriteAtlasPixel(atlas_pixels_ldr, atlas_width, packed_rect.x + lightmap_width + 1, packed_rect.y + y,
-                    atlas_pixels_ldr[right_index + 0], atlas_pixels_ldr[right_index + 1], atlas_pixels_ldr[right_index + 2]);
+                samples += width * height;
             }
         }
     }
 
-    out_lightmap_atlas.width = atlas_width;
-    out_lightmap_atlas.height = atlas_height;
-    out_lightmap_atlas.format = use_hdr_lightmaps ? LightmapAtlas::Format::kRGBA32Float : LightmapAtlas::Format::kRGBA8;
-    if (use_hdr_lightmaps)
-    {
-        out_lightmap_atlas.pixels.resize(atlas_pixels_hdr.size() * sizeof(float));
-        std::memcpy(out_lightmap_atlas.pixels.data(), atlas_pixels_hdr.data(), out_lightmap_atlas.pixels.size());
-    }
-    else
-    {
-        out_lightmap_atlas.pixels = std::move(atlas_pixels_ldr);
-    }
-
-    return face_lightmap_rects;
+    return rects;
 }
 
 struct BspGeometryBuilder
@@ -562,6 +512,7 @@ struct BspGeometryBuilder
             Vector normal;
             float uv[2];
             float lightmap_uv[2];
+            float blend_weight;
         };
         struct DispTriangle
         {
@@ -606,6 +557,7 @@ struct BspGeometryBuilder
                 Vector base_position = BilerpVector(disp_points[0], disp_points[1], disp_points[2], disp_points[3], s, t);
                 CDispVert const& disp_vertex = bsp.dispverts[disp_vertex_index];
                 disp_vertex_data[current_index].position = base_position + disp_vertex.m_vVector * disp_vertex.m_flDist;
+                disp_vertex_data[current_index].blend_weight = std::clamp(disp_vertex.m_flAlpha / 255.0f, 0.0f, 1.0f);
 
                 BilerpUV(disp_uv_corners[0], disp_uv_corners[1], disp_uv_corners[2], disp_uv_corners[3], s, t,
                     disp_vertex_data[current_index].uv);
@@ -694,6 +646,9 @@ struct BspGeometryBuilder
                 {vertex1.lightmap_uv[0], vertex1.lightmap_uv[1]}});
             out_vertices.push_back({vertex2.position, vertex2.normal, {vertex2.uv[0], vertex2.uv[1]},
                 {vertex2.lightmap_uv[0], vertex2.lightmap_uv[1]}});
+            out_vertices[out_vertices.size() - 3].blend_weight = vertex0.blend_weight;
+            out_vertices[out_vertices.size() - 2].blend_weight = vertex1.blend_weight;
+            out_vertices.back().blend_weight = vertex2.blend_weight;
             out_indices.push_back(local_base_index + 0);
             out_indices.push_back(local_base_index + 1);
             out_indices.push_back(local_base_index + 2);
@@ -782,7 +737,7 @@ struct BspGeometryBuilder
         }
     }
 
-    void BuildFaceGeometry(int fi, uint32_t face_first_vertex, uint32_t* out_material_index)
+    void BuildFaceGeometry(int fi, uint32_t face_first_vertex, uint32_t* out_material_index, bool is_world)
     {
         dface_t const& face = bsp.faces[fi];
 
@@ -817,6 +772,12 @@ struct BspGeometryBuilder
 
         std::string material_name = material_name_ptr;
         uint32_t texture_index = GetTextureIndex(material_name, face_texdata);
+        Material const& material = scene.materials[texture_index];
+        if ((tex.flags & SURF_WARP) || (material.flags & Material::kWater)
+            || (is_world && ((tex.flags & SURF_TRANS) || material.blend != Material::kOpaque)))
+        {
+            return;
+        }
         if (out_material_index)
         {
             *out_material_index = texture_index;
@@ -832,7 +793,7 @@ struct BspGeometryBuilder
     }
 
     template<typename TOnRangeBuilt>
-    void BuildModelGeometry(dmodel_t const& model, TOnRangeBuilt&& on_range_built)
+    void BuildModelGeometry(dmodel_t const& model, bool is_world, TOnRangeBuilt&& on_range_built)
     {
         if (model.firstface < 0 || model.numfaces < 0 || model.firstface + model.numfaces > static_cast<int>(bsp.faces.size()))
         {
@@ -844,30 +805,31 @@ struct BspGeometryBuilder
             uint32_t first_vertex = static_cast<uint32_t>(out_vertices.size());
             uint32_t first_index = static_cast<uint32_t>(out_indices.size());
             uint32_t material_index = 0;
-            BuildFaceGeometry(model.firstface + face_offset, first_vertex, &material_index);
+            BuildFaceGeometry(model.firstface + face_offset, first_vertex, &material_index, is_world);
             uint32_t index_count = static_cast<uint32_t>(out_indices.size()) - first_index;
             if (index_count == 0)
             {
                 continue;
             }
 
-            on_range_built(first_vertex, first_index, index_count, material_index);
+            on_range_built(first_vertex, first_index, index_count, material_index,
+                face_lightmap_rects[model.firstface + face_offset].lightmap_index);
         }
     }
 
     void BuildWorldGeometry()
     {
-        BuildModelGeometry(bsp.models[0], [&](uint32_t first_vertex, uint32_t first_index, uint32_t index_count, uint32_t material_index)
+        BuildModelGeometry(bsp.models[0], true, [&](uint32_t first_vertex, uint32_t first_index, uint32_t index_count, uint32_t material_index, uint32_t lightmap_index)
         {
-            AddRenderInstance(scene.instances, first_vertex, first_index, index_count, material_index, 0);
+            AddRenderInstance(scene.instances, first_vertex, first_index, index_count, material_index, 0, lightmap_index);
         });
     }
 
     void BuildBrushModelGeometry(int submodel_index, std::vector<BrushModelSourceRange>& out_brush_model_ranges)
     {
-        BuildModelGeometry(bsp.models[submodel_index], [&](uint32_t first_vertex, uint32_t first_index, uint32_t index_count, uint32_t material_index)
+        BuildModelGeometry(bsp.models[submodel_index], false, [&](uint32_t first_vertex, uint32_t first_index, uint32_t index_count, uint32_t material_index, uint32_t lightmap_index)
         {
-            out_brush_model_ranges.push_back({submodel_index, first_vertex, first_index, index_count, material_index});
+            out_brush_model_ranges.push_back({submodel_index, first_vertex, first_index, index_count, material_index, lightmap_index});
         });
     }
 };
@@ -879,7 +841,7 @@ void LoadBsp(char const* filename, RenderScene& io_scene, gpu::DevicePtr const& 
 {
     CUtlBuffer bsp_file_data(0, 0, CUtlBuffer::READ_ONLY);
     out_brush_model_ranges.clear();
-    InitializeFallbackLightmapAtlas(out_lightmap_atlas);
+    out_lightmap_atlas = {};
 
     if (!ReadBspFileBytes(filename, bsp_file_data))
         return;
@@ -899,7 +861,7 @@ void LoadBsp(char const* filename, RenderScene& io_scene, gpu::DevicePtr const& 
     if (!LoadBspDisplacementLumps(bsp_bytes, bsp_size, hdr, bsp)) return;
     if (!LoadBspLightingLumps(bsp_bytes, bsp_size, hdr, bsp)) return;
 
-    std::vector<PackedLightmapRect> face_lightmap_rects = BuildLightmapAtlas(bsp, out_lightmap_atlas);
+    std::vector<PackedLightmapRect> face_lightmap_rects = BuildLightmapAtlas(bsp, out_lightmap_atlas, io_scene.face_lightmaps);
     if (bsp.models.empty())
     {
         return;
@@ -938,7 +900,7 @@ void LoadBsp(char const* filename, RenderScene& io_scene, gpu::DevicePtr const& 
     {
         matrix3x4_t model_to_world;
         AngleMatrix(static_prop.angles, static_prop.origin, model_to_world);
-        model_manager.LoadModel(static_prop.model_name.c_str(), static_prop.skin, model_to_world, true, io_scene,
+        model_manager.LoadModel(static_prop.model_name.c_str(), static_prop.skin, 0, model_to_world, true, io_scene,
             RenderInstance::kInvalidBoneOffset, 0, device, cmd_buffer,
             image_layouts, texture_manager, material_manager);
     }

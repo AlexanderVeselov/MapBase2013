@@ -16,8 +16,10 @@ void TaaTask::Initialize(gpu::DevicePtr const& device)
     descriptor_set_ = pipeline_->CreateDescriptorSet();
 }
 
-void TaaTask::ResetHistory()
+void TaaTask::ResetHistory(RenderBackendContext& backend)
 {
+    backend.image_layouts.erase(history_texture_.get());
+    history_texture_.reset();
     has_valid_history_ = false;
 }
 
@@ -32,6 +34,7 @@ void TaaTask::EnsureHistoryTexture(RenderTaskContext& context)
         return;
     }
 
+    context.backend.image_layouts.erase(history_texture_.get());
     history_texture_ = device_->CreateImage(width, height, gpu::ImageFormat::kBGRA8_UNorm,
         gpu::ImageFlags::kShaderResource | gpu::ImageFlags::kStorage);
     has_valid_history_ = false;

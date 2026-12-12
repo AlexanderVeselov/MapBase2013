@@ -26,5 +26,5 @@ private:
     gpu::DescriptorSetPtr descriptor_set_;
     gpu::SamplerPtr texture_sampler_;
     gpu::BufferPtr shadow_camera_buffer_;
-    gpu::BufferPtr shadow_camera_staging_buffer_;
+    std::array<gpu::BufferPtr, RenderScene::kMaxShadowmaps> shadow_camera_staging_buffers_;
 };

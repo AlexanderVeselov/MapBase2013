@@ -25,6 +25,7 @@ public:
 private:
     PassType pass_type_ = PassType::kOpaque;
     gpu::GraphicsPipelinePtr pipeline_;
+    gpu::GraphicsPipelinePtr additive_pipeline_;
     gpu::DescriptorSetPtr descriptor_set_;
     gpu::SamplerPtr texture_sampler_;
     gpu::SamplerPtr lightmap_sampler_;

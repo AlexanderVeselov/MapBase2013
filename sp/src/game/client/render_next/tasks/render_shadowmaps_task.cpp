@@ -10,7 +10,7 @@
 
 namespace
 {
-constexpr uint32_t kMaxMaterialTextures = 512;
+constexpr uint32_t kMaxMaterialTextures = SourceTextureManager::kTextureLimit;
 constexpr float kCasterDepthPadding = 512.0f;
 constexpr float kXYRadiusPadding = 32.0f;
 
@@ -183,6 +183,11 @@ bool RenderShadowmapsTask::BuildDirectionalShadowMatrix(
 
 void RenderShadowmapsTask::Execute(RenderTaskContext& context)
 {
+    if (!context.shadowmaps_enabled)
+    {
+        return;
+    }
+
     gpu::BufferPtr const& vertex_buffer = context.scene.vertices.GpuBuffer();
     gpu::BufferPtr const& index_buffer = context.scene.indices.GpuBuffer();
     if (!vertex_buffer || !index_buffer || context.scene.instances.Size() == 0 || context.scene.shadowmap_textures.empty())
@@ -199,7 +204,7 @@ void RenderShadowmapsTask::Execute(RenderTaskContext& context)
     for (uint32_t light_index = 0; light_index < context.scene.lights.Size(); ++light_index)
     {
         SceneLight const& light = context.scene.lights[light_index];
-        if (light.type != SceneLight::kDirectional || light.shadowmap_index == SceneLight::kInvalidShadowmapIndex)
+        if (light.shadowmap_index == SceneLight::kInvalidShadowmapIndex)
         {
             continue;
         }
@@ -223,7 +228,7 @@ void RenderShadowmapsTask::Execute(RenderTaskContext& context)
             updated_shadow_matrices = true;
         }
 
-        UploadBufferData(context.backend.device, *context.backend.cmd_buffer, shadow_camera_staging_buffer_,
+        UploadBufferData(context.backend.device, *context.backend.cmd_buffer, shadow_camera_staging_buffers_[light.shadowmap_index],
             shadow_camera_buffer_, gpu_shadow_matrix.Base(), sizeof(VMatrix));
 
         gpu::ImagePtr const& shadowmap = context.scene.shadowmap_textures[light.shadowmap_index];
@@ -243,9 +248,8 @@ void RenderShadowmapsTask::Execute(RenderTaskContext& context)
             {
                 continue;
             }
-
             if (instance.material_index < context.scene.materials.Size()
-                && context.scene.materials[instance.material_index].translucent != 0)
+                && context.scene.materials[instance.material_index].blend != Material::kOpaque)
             {
                 continue;
             }

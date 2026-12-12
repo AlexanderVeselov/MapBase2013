@@ -82,12 +82,10 @@ void SyncRenderSceneToGpu(gpu::DevicePtr const& device, gpu::CommandBuffer& cmd_
 
     if (!scene.lightmap_atlas.pixels.empty() && scene.lightmap_atlas.width > 0 && scene.lightmap_atlas.height > 0)
     {
-        gpu::ImageFormat lightmap_format = scene.lightmap_atlas.format == LightmapAtlas::Format::kRGBA32Float
-            ? gpu::ImageFormat::kRGBA32_Float
-            : gpu::ImageFormat::kRGBA8_UNorm;
         scene.lightmap_texture = CreateTextureImage(device, cmd_buffer, image_layouts,
             static_cast<uint32_t>(scene.lightmap_atlas.width), static_cast<uint32_t>(scene.lightmap_atlas.height),
-            lightmap_format, scene.lightmap_atlas.pixels.data(), scene.lightmap_atlas.pixels.size());
+            gpu::ImageFormat::kRGBA16_Float, scene.lightmap_atlas.pixels.data(),
+            scene.lightmap_atlas.pixels.size() * sizeof(uint16_t));
     }
     else
     {
@@ -99,13 +97,27 @@ void SyncRenderSceneToGpu(gpu::DevicePtr const& device, gpu::CommandBuffer& cmd_
         scene.materials.Append(Material{});
     }
 
+    scene.transforms.Sync(device, cmd_buffer);
+    scene.bones.Sync(device, cmd_buffer);
+    scene.instances.Sync(device, cmd_buffer);
+    scene.ambient_cubes.Sync(device, cmd_buffer);
+    scene.materials.Sync(device, cmd_buffer);
+    scene.face_lightmaps.Sync(device, cmd_buffer);
+    scene.vertex_colors.Sync(device, cmd_buffer);
+    scene.vertices.Sync(device, cmd_buffer);
+    scene.indices.Sync(device, cmd_buffer);
+}
+
+void ConfigureShadowmaps(gpu::DevicePtr const& device, gpu::CommandBuffer& cmd_buffer,
+    std::unordered_map<gpu::Image*, gpu::ImageLayout>& image_layouts, RenderScene& scene, bool enabled)
+{
     uint32_t assigned_shadowmap_count = 0;
     SceneLight* lights = scene.lights.Data();
     for (uint32_t light_index = 0; light_index < scene.lights.Size(); ++light_index)
     {
         SceneLight& light = lights[light_index];
         light.shadowmap_index = SceneLight::kInvalidShadowmapIndex;
-        if (light.type != SceneLight::kDirectional || assigned_shadowmap_count >= RenderScene::kMaxShadowmaps)
+        if (!enabled || assigned_shadowmap_count >= RenderScene::kMaxShadowmaps)
         {
             continue;
         }
@@ -113,6 +125,10 @@ void SyncRenderSceneToGpu(gpu::DevicePtr const& device, gpu::CommandBuffer& cmd_
         light.shadowmap_index = assigned_shadowmap_count++;
     }
 
+    for (size_t i = assigned_shadowmap_count; i < scene.shadowmap_textures.size(); ++i)
+    {
+        image_layouts.erase(scene.shadowmap_textures[i].get());
+    }
     scene.shadowmap_textures.resize(assigned_shadowmap_count);
     for (uint32_t shadowmap_index = 0; shadowmap_index < assigned_shadowmap_count; ++shadowmap_index)
     {
@@ -129,15 +145,7 @@ void SyncRenderSceneToGpu(gpu::DevicePtr const& device, gpu::CommandBuffer& cmd_
         scene.shadow_matrices.Append(MakeIdentityShadowMatrix());
     }
 
-    scene.transforms.Sync(device, cmd_buffer);
-    scene.bones.Sync(device, cmd_buffer);
-    scene.instances.Sync(device, cmd_buffer);
-    scene.ambient_cubes.Sync(device, cmd_buffer);
     scene.lights.MarkDirtyRange(0, scene.lights.Size());
     scene.lights.Sync(device, cmd_buffer);
     scene.shadow_matrices.Sync(device, cmd_buffer);
-    scene.materials.Sync(device, cmd_buffer);
-    scene.vertex_colors.Sync(device, cmd_buffer);
-    scene.vertices.Sync(device, cmd_buffer);
-    scene.indices.Sync(device, cmd_buffer);
 }

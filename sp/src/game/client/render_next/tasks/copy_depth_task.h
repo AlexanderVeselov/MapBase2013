@@ -8,7 +8,7 @@
 class CopyDepthTask final : public RenderTask
 {
 public:
-    void Initialize(gpu::DevicePtr const& device, RenderBackendResources const& backend_resources);
+    void Initialize(gpu::DevicePtr const& device);
     char const* GetName() const override;
     void Execute(RenderTaskContext& context) override;
 

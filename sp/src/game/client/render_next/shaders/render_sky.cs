@@ -9,7 +9,7 @@ cbuffer g_RootConstants : register(b1)
     uint2 g_sky_texture_ids_4_5;
 };
 
-static const uint RENDER_NEXT_MAX_TEXTURES = 512;
+static const uint RENDER_NEXT_MAX_TEXTURES = 2048;
 
 Texture2D g_textures[RENDER_NEXT_MAX_TEXTURES] : register(t0, space1);
 SamplerState g_sky_sampler : register(s0, space2);
@@ -118,5 +118,5 @@ void main(uint3 dispatch_thread_id : SV_DispatchThreadID)
     uint face_index = SelectFace(direction);
     float2 face_uv = saturate(ComputeFaceUv(direction, face_index));
     uint texture_index = GetSkyTextureIndex(face_index);
-    g_output_tex[dispatch_thread_id.xy] = g_textures[NonUniformResourceIndex(texture_index)].SampleLevel(g_sky_sampler, face_uv, 0.0f) * 0.75f;
+    g_output_tex[dispatch_thread_id.xy] = g_textures[NonUniformResourceIndex(texture_index)].SampleLevel(g_sky_sampler, face_uv, 0.0f);
 }

@@ -4102,9 +4102,8 @@ void CRendering3dView::DrawWorld( float waterZAdjust )
 		return;
 	}
 
-	//unsigned long engineFlags = BuildEngineDrawWorldListFlags( m_DrawFlags );
-	//
-	//render->DrawWorldLists( m_pWorldRenderList, engineFlags, waterZAdjust );
+	unsigned long engineFlags = BuildEngineDrawWorldListFlags( m_DrawFlags );
+	render->DrawWorldLists( m_pWorldRenderList, engineFlags, waterZAdjust );
 }
 
 
@@ -4435,25 +4434,18 @@ static void SetupBonesOnBaseAnimating( C_BaseAnimating *&pBaseAnimating )
 }
 
 
-static void DrawOpaqueRenderables_DrawBrushModels( CClientRenderablesList::CEntry *pEntitiesBegin, CClientRenderablesList::CEntry *pEntitiesEnd, ERenderDepthMode DepthMode )
+static void DrawOpaqueRenderables_DrawBrushModels( CClientRenderablesList::CEntry *pEntitiesBegin, CClientRenderablesList::CEntry *pEntitiesEnd, ERenderDepthMode DepthMode, bool bRenderNextComposited )
 {
-#ifdef SOURCE_SDK_RENDER_NEXT
-	return;
-#endif
-
 	for( CClientRenderablesList::CEntry *itEntity = pEntitiesBegin; itEntity < pEntitiesEnd; ++ itEntity )
 	{
 		Assert( !itEntity->m_TwoPass );
-		DrawOpaqueRenderable( itEntity->m_pRenderable, false, DepthMode );
+		if ( !bRenderNextComposited || !GetRenderNextInstance()->DrawsEntity( itEntity->m_pRenderable ) )
+			DrawOpaqueRenderable( itEntity->m_pRenderable, false, DepthMode );
 	}
 }
 
-static void DrawOpaqueRenderables_DrawStaticProps( CClientRenderablesList::CEntry *pEntitiesBegin, CClientRenderablesList::CEntry *pEntitiesEnd, ERenderDepthMode DepthMode )
+static void DrawOpaqueRenderables_DrawStaticProps( CClientRenderablesList::CEntry *pEntitiesBegin, CClientRenderablesList::CEntry *pEntitiesEnd, ERenderDepthMode DepthMode, bool bRenderNextComposited = false )
 {
-#ifdef SOURCE_SDK_RENDER_NEXT
-	return;
-#endif
-
 	if ( pEntitiesEnd == pEntitiesBegin )
 		return;
 
@@ -4492,37 +4484,20 @@ static void DrawOpaqueRenderables_DrawStaticProps( CClientRenderablesList::CEntr
 		staticpropmgr->DrawStaticProps( pStatics, numScheduled, DepthMode, vcollide_wireframe.GetBool() );
 }
 
-#ifdef SOURCE_SDK_RENDER_NEXT
-static bool ShouldSkipOpaqueRenderableForRenderNext( IClientRenderable *pRenderable )
-{
-	if ( CurrentViewID() != VIEW_MAIN || !pRenderable || !modelinfo )
-		return false;
-
-	model_t const* model = pRenderable->GetModel();
-	if ( !model )
-		return false;
-
-	modtype_t model_type = static_cast<modtype_t>( modelinfo->GetModelType( model ) );
-	return model_type == mod_studio;
-}
-#endif
-
-static void DrawOpaqueRenderables_Range( CClientRenderablesList::CEntry *pEntitiesBegin, CClientRenderablesList::CEntry *pEntitiesEnd, ERenderDepthMode DepthMode )
+static void DrawOpaqueRenderables_Range( CClientRenderablesList::CEntry *pEntitiesBegin, CClientRenderablesList::CEntry *pEntitiesEnd, ERenderDepthMode DepthMode, bool bRenderNextComposited = false )
 {
 	for( CClientRenderablesList::CEntry *itEntity = pEntitiesBegin; itEntity < pEntitiesEnd; ++ itEntity )
 	{
 		if ( itEntity->m_pRenderable )
 		{
-#ifdef SOURCE_SDK_RENDER_NEXT
-			if ( ShouldSkipOpaqueRenderableForRenderNext( itEntity->m_pRenderable ) )
+			if ( bRenderNextComposited && GetRenderNextInstance()->DrawsEntity( itEntity->m_pRenderable ) )
 				continue;
-#endif
 			DrawOpaqueRenderable( itEntity->m_pRenderable, ( itEntity->m_TwoPass != 0 ), DepthMode );
 		}
 	}
 }
 
-void CRendering3dView::DrawOpaqueRenderables( ERenderDepthMode DepthMode )
+void CRendering3dView::DrawOpaqueRenderables( ERenderDepthMode DepthMode, bool bRenderNextComposited )
 {
 	VPROF_BUDGET("CViewRender::DrawOpaqueRenderables", "DrawOpaqueRenderables" );
 
@@ -4550,7 +4525,7 @@ void CRendering3dView::DrawOpaqueRenderables( ERenderDepthMode DepthMode )
 		CClientRenderablesList::CEntry *pEntitiesBegin, *pEntitiesEnd;
 		pEntitiesBegin = m_pRenderablesList->m_RenderGroups[RENDER_GROUP_OPAQUE_BRUSH];
 		pEntitiesEnd = pEntitiesBegin + m_pRenderablesList->m_RenderGroupCounts[RENDER_GROUP_OPAQUE_BRUSH];
-		DrawOpaqueRenderables_DrawBrushModels( pEntitiesBegin, pEntitiesEnd, DepthMode );
+		DrawOpaqueRenderables_DrawBrushModels( pEntitiesBegin, pEntitiesEnd, DepthMode, bRenderNextComposited );
 	}
 
 
@@ -4576,7 +4551,7 @@ void CRendering3dView::DrawOpaqueRenderables( ERenderDepthMode DepthMode )
 					CClientRenderablesList::CEntry
 						* const pEntitiesBegin = m_pRenderablesList->m_RenderGroups[ RENDER_GROUP_OPAQUE_STATIC_HUGE + 2 * bucket ],
 						* const pEntitiesEnd = pEntitiesBegin + m_pRenderablesList->m_RenderGroupCounts[ RENDER_GROUP_OPAQUE_STATIC_HUGE + 2 * bucket ];
-					DrawOpaqueRenderables_DrawStaticProps( pEntitiesBegin, pEntitiesEnd, bShadowDepth );
+					DrawOpaqueRenderables_DrawStaticProps( pEntitiesBegin, pEntitiesEnd, bShadowDepth, bRenderNextComposited );
 				}
 			}
 
@@ -4586,7 +4561,7 @@ void CRendering3dView::DrawOpaqueRenderables( ERenderDepthMode DepthMode )
 				CClientRenderablesList::CEntry
 					* const pEntitiesBegin = m_pRenderablesList->m_RenderGroups[ RENDER_GROUP_OPAQUE_ENTITY_HUGE + 2 * bucket ],
 					* const pEntitiesEnd = pEntitiesBegin + m_pRenderablesList->m_RenderGroupCounts[ RENDER_GROUP_OPAQUE_ENTITY_HUGE + 2 * bucket ];
-				DrawOpaqueRenderables_Range( pEntitiesBegin, pEntitiesEnd, bShadowDepth );
+				DrawOpaqueRenderables_Range( pEntitiesBegin, pEntitiesEnd, bShadowDepth, bRenderNextComposited );
 			}
 
 			//
@@ -4694,11 +4669,11 @@ void CRendering3dView::DrawOpaqueRenderables( ERenderDepthMode DepthMode )
 		{
 			if ( iBucket > 0 && iBucket <= RENDER_GROUP_CFG_NUM_OPAQUE_ENT_BUCKETS )
 			{
-				DrawOpaqueRenderables_Range( pEnts[iBucket - 1][0], pEnts[iBucket - 1][1], bShadowDepth );
+				DrawOpaqueRenderables_Range( pEnts[iBucket - 1][0], pEnts[iBucket - 1][1], bShadowDepth, bRenderNextComposited );
 			}
 			if ( iBucket < 0 && iBucket >= -RENDER_GROUP_CFG_NUM_OPAQUE_ENT_BUCKETS )
 			{
-				DrawOpaqueRenderables_DrawStaticProps( pProps[- 1 - iBucket][0], pProps[- 1 - iBucket][1], bShadowDepth );
+				DrawOpaqueRenderables_DrawStaticProps( pProps[- 1 - iBucket][0], pProps[- 1 - iBucket][1], bShadowDepth, bRenderNextComposited );
 			}
 		}
 		else
@@ -4712,13 +4687,13 @@ void CRendering3dView::DrawOpaqueRenderables( ERenderDepthMode DepthMode )
 			// when needed.
 			//if ( bDrawopaquestaticpropslast )
 			{
-				DrawOpaqueRenderables_Range( pEnts[bucket][0], pEnts[bucket][1], DepthMode );
-				DrawOpaqueRenderables_DrawStaticProps( pProps[bucket][0], pProps[bucket][1], DepthMode );
+				DrawOpaqueRenderables_Range( pEnts[bucket][0], pEnts[bucket][1], DepthMode, bRenderNextComposited );
+				DrawOpaqueRenderables_DrawStaticProps( pProps[bucket][0], pProps[bucket][1], DepthMode, bRenderNextComposited );
 			}
 			/*else
 			{
-				DrawOpaqueRenderables_DrawStaticProps( pProps[bucket][0], pProps[bucket][1], DepthMode );
-				DrawOpaqueRenderables_Range( pEnts[bucket][0], pEnts[bucket][1], DepthMode );
+				DrawOpaqueRenderables_DrawStaticProps( pProps[bucket][0], pProps[bucket][1], DepthMode, bRenderNextComposited );
+				DrawOpaqueRenderables_Range( pEnts[bucket][0], pEnts[bucket][1], DepthMode, bRenderNextComposited );
 			}*/
 		}
 
@@ -4728,7 +4703,7 @@ void CRendering3dView::DrawOpaqueRenderables( ERenderDepthMode DepthMode )
 	//
 	// Draw NPCs now
 	//
-	DrawOpaqueRenderables_Range( arrRenderEntsNpcsFirst.Base(), arrRenderEntsNpcsFirst.Base() + numNpcs, DepthMode );
+	DrawOpaqueRenderables_Range( arrRenderEntsNpcsFirst.Base(), arrRenderEntsNpcsFirst.Base() + numNpcs, DepthMode, bRenderNextComposited );
 
 	//
 	// Ropes and particles
@@ -4792,8 +4767,11 @@ void CRendering3dView::DrawTranslucentWorldAndDetailPropsInLeaves( int iCurLeafI
 //-----------------------------------------------------------------------------
 // Renders all translucent entities in the render list
 //-----------------------------------------------------------------------------
-static inline void DrawTranslucentRenderable( IClientRenderable *pEnt, bool twoPass, bool bShadowDepth, bool bIgnoreDepth )
+static inline void DrawTranslucentRenderable( IClientRenderable *pEnt, bool twoPass, bool bShadowDepth, bool bIgnoreDepth, bool bRenderNextComposited = false )
 {
+	if ( bRenderNextComposited && GetRenderNextInstance()->DrawsEntity( pEnt ) )
+		return;
+
 	// Determine blending amount and tell engine
 	float blend = (float)( pEnt->GetFxBlend() / 255.0f );
 
@@ -4850,7 +4828,7 @@ static inline void DrawTranslucentRenderable( IClientRenderable *pEnt, bool twoP
 //-----------------------------------------------------------------------------
 // Renders all translucent entities in the render list
 //-----------------------------------------------------------------------------
-void CRendering3dView::DrawTranslucentRenderablesNoWorld( bool bInSkybox )
+void CRendering3dView::DrawTranslucentRenderablesNoWorld( bool bInSkybox, bool bRenderNextComposited )
 {
 	VPROF( "CViewRender::DrawTranslucentRenderablesNoWorld" );
 
@@ -4878,7 +4856,7 @@ void CRendering3dView::DrawTranslucentRenderablesNoWorld( bool bInSkybox )
 			UpdateScreenEffectTexture();
 		}
 
-		DrawTranslucentRenderable( pRenderable, pEntities[iCurTranslucentEntity].m_TwoPass != 0, bShadowDepth, false );
+		DrawTranslucentRenderable( pRenderable, pEntities[iCurTranslucentEntity].m_TwoPass != 0, bShadowDepth, false, bRenderNextComposited );
 		--iCurTranslucentEntity;
 	}
 
@@ -4928,7 +4906,7 @@ void CRendering3dView::DrawNoZBufferTranslucentRenderables( void )
 //-----------------------------------------------------------------------------
 // Renders all translucent world, entities, and detail objects in a particular set of leaves
 //-----------------------------------------------------------------------------
-void CRendering3dView::DrawTranslucentRenderables( bool bInSkybox, bool bShadowDepth )
+void CRendering3dView::DrawTranslucentRenderables( bool bInSkybox, bool bShadowDepth, bool bRenderNextComposited )
 {
 	const ClientWorldListInfo_t& info = *m_pWorldListInfo;
 
@@ -5012,7 +4990,7 @@ void CRendering3dView::DrawTranslucentRenderables( bool bInSkybox, bool bShadowD
 
 	if ( !r_drawtranslucentworld.GetBool() )
 	{
-		DrawTranslucentRenderablesNoWorld( bInSkybox );
+		DrawTranslucentRenderablesNoWorld( bInSkybox, bRenderNextComposited );
 		return;
 	}
 
@@ -5098,7 +5076,7 @@ void CRendering3dView::DrawTranslucentRenderables( bool bInSkybox, bool bShadowD
 					}
 
 					// Then draw the translucent renderable
-					DrawTranslucentRenderable( pRenderable, (pEntities[iCurTranslucentEntity].m_TwoPass != 0), bShadowDepth, false );
+					DrawTranslucentRenderable( pRenderable, (pEntities[iCurTranslucentEntity].m_TwoPass != 0), bShadowDepth, false, bRenderNextComposited );
 				}
 
 				// Draw all remaining props in this leaf
@@ -5149,7 +5127,7 @@ void CRendering3dView::DrawTranslucentRenderables( bool bInSkybox, bool bShadowD
 						pRenderContext.SafeRelease();
 					}
 
-					DrawTranslucentRenderable( pRenderable, (pEntities[iCurTranslucentEntity].m_TwoPass != 0), bShadowDepth, false );
+					DrawTranslucentRenderable( pRenderable, (pEntities[iCurTranslucentEntity].m_TwoPass != 0), bShadowDepth, false, bRenderNextComposited );
 				}
 			}
 
@@ -5945,7 +5923,7 @@ void CBaseWorldView::PushView( float waterHeight )
 		}
 		else
 		{
-			//pRenderContext->ClearBuffers( m_ClearFlags & VIEW_CLEAR_COLOR, m_ClearFlags & VIEW_CLEAR_DEPTH, m_ClearFlags & VIEW_CLEAR_STENCIL );
+			pRenderContext->ClearBuffers( m_ClearFlags & VIEW_CLEAR_COLOR, m_ClearFlags & VIEW_CLEAR_DEPTH, m_ClearFlags & VIEW_CLEAR_STENCIL );
 		}
 	}
 
@@ -6108,21 +6086,27 @@ void CBaseWorldView::DrawExecute( float waterHeight, view_id_t viewID, float wat
 
 	if ( m_DrawFlags & DF_DRAW_ENTITITES )
 	{
-		DrawWorld( waterZAdjust );
-
+		bool bRenderNextComposited = false;
+#ifdef SOURCE_SDK_RENDER_NEXT
 		if ( viewID == VIEW_MAIN && m_pMainView->GetRenderNext() )
 		{
-			ViewSetup view_setup = {};
-			view_setup.fov = fov;
-			view_setup.origin = origin;
-			view_setup.angles = angles;
-			view_setup.zNear = zNear;
-			view_setup.zFar = zFar;
-			view_setup.m_flAspectRatio = m_flAspectRatio;
-			m_pMainView->GetRenderNext()->RenderView( view_setup );
+			// Raw DX9 calls must see the active hardware view in Source's submission order.
+			CMatRenderContextPtr pHardwareContext( materials );
+			if ( !pHardwareContext->GetCallQueue() && g_pMaterialSystemHardwareConfig->GetHDRType() != HDR_TYPE_FLOAT )
+			{
+				pHardwareContext->Flush();
+				C_BasePlayer *pPlayer = C_BasePlayer::GetLocalPlayer();
+				float fogMaxDensity = GetFogMaxDensity( pPlayer ? pPlayer->GetFogParams() : NULL );
+				bool bFlashlightOn = pPlayer && pPlayer->IsEffectActive( EF_DIMLIGHT );
+				bRenderNextComposited = m_pMainView->GetRenderNext()->RenderView( *this, fogMaxDensity, bFlashlightOn );
+			}
 		}
-
-		DrawOpaqueRenderables( DepthMode );
+#endif
+		if ( !bRenderNextComposited )
+			DrawWorld( waterZAdjust );
+		else if ( (m_DrawFlags & DF_RENDER_WATER) && r_drawopaqueworld.GetBool() )
+			render->DrawWorldLists( m_pWorldRenderList, DRAWWORLDLISTS_DRAW_WATERSURFACE, waterZAdjust );
+		DrawOpaqueRenderables( DepthMode, bRenderNextComposited );
 
 #ifdef TF_CLIENT_DLL
 		bool bVisionOverride = ( localplayer_visionflags.GetInt() & ( 0x01 ) ); // Pyro-vision Goggles
@@ -6132,7 +6116,7 @@ void CBaseWorldView::DrawExecute( float waterHeight, view_id_t viewID, float wat
 			DrawDepthOfField();
 		}
 #endif
-		DrawTranslucentRenderables( false, false );
+		DrawTranslucentRenderables( false, false, bRenderNextComposited );
 		DrawNoZBufferTranslucentRenderables();
 	}
 	else

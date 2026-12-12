@@ -3,318 +3,342 @@
 #include "d3d12_api.hpp"
 #include "d3d12_device.hpp"
 #include "d3d12_image.hpp"
-#include "gpu_device.hpp"
 
 #include <d3d9.h>
 #include <d3d11.h>
 #include <d3dcompiler.h>
-
-#include <cassert>
-#include <cstdint>
-#include <cstring>
-
 #include <wrl/client.h>
 
-#define CheckResult(hr) if (FAILED(hr)) { assert(false); }
-
-static constexpr uintptr_t kDeviceRVA = 0x001848FC;
-IDirect3DDevice9* g_d3d9_device = nullptr;
-IDirect3DSwapChain9* g_d3d9_swapchain = nullptr;
-IDirect3DTexture9* g_d3d9_shared_color = nullptr;
-IDirect3DTexture9* g_d3d9_shared_depth = nullptr;
-Microsoft::WRL::ComPtr<ID3D11Device> g_interop_device;
+#include <array>
+#include <cstdio>
+#include <cstring>
+#include <stdexcept>
+#include <utility>
 
 namespace
 {
-IDirect3DVertexShader9* g_vsDepthWrite = nullptr;
-IDirect3DPixelShader9* g_psDepthWrite = nullptr;
-IDirect3DVertexDeclaration9* g_declDepthWrite = nullptr;
+using Microsoft::WRL::ComPtr;
 
-struct QuadV
+struct SharedImage
 {
-    float x, y, z, w;  // clip space
+    ComPtr<IDirect3DTexture9> texture;
+    gpu::ImagePtr image;
+};
+
+struct SharedFrame
+{
+    SharedImage color;
+    SharedImage depth;
+    ComPtr<IDirect3DQuery9> finished;
+    bool pending = false;
+};
+
+struct InteropState
+{
+    IDirect3DDevice9Ex* device = nullptr; // The material system owns the device.
+    ComPtr<ID3D11Device> allocator;
+    ComPtr<IDirect3DVertexShader9> vertex_shader;
+    ComPtr<IDirect3DPixelShader9> pixel_shader;
+    ComPtr<IDirect3DVertexDeclaration9> declaration;
+    ComPtr<IDirect3DStateBlock9> saved_state;
+    std::array<SharedFrame, 2> frames;
+    size_t next_frame = 0;
+    UINT width = 0;
+    UINT height = 0;
+};
+
+InteropState interop;
+
+void Check(HRESULT result, char const* operation)
+{
+    if (FAILED(result))
+    {
+        char message[160];
+        std::snprintf(message, sizeof(message), "%s failed (0x%08lX)", operation, static_cast<unsigned long>(result));
+        throw std::runtime_error(message);
+    }
+}
+
+ComPtr<IDirect3DDevice9Ex> GetSourceDevice()
+{
+    // The Windows material-system API in this SDK does not expose its device.
+    // This slot is specific to the 32-bit SDK Base 2013 Singleplayer shader API.
+    constexpr DWORD kShaderApiTimestamp = 0x5429D743;
+    constexpr DWORD kShaderApiImageSize = 0x001A9000;
+    constexpr DWORD kDeviceRva = 0x001848FC;
+
+    auto const* module = reinterpret_cast<BYTE const*>(GetModuleHandleA("shaderapidx9.dll"));
+    if (!module)
+        return {};
+
+    auto const* dos = reinterpret_cast<IMAGE_DOS_HEADER const*>(module);
+    auto const* pe = reinterpret_cast<IMAGE_NT_HEADERS32 const*>(module + dos->e_lfanew);
+    if (pe->Signature != IMAGE_NT_SIGNATURE || pe->FileHeader.TimeDateStamp != kShaderApiTimestamp
+        || pe->OptionalHeader.SizeOfImage != kShaderApiImageSize)
+        return {};
+
+    auto* device = *reinterpret_cast<IDirect3DDevice9* const*>(module + kDeviceRva);
+    ComPtr<IDirect3DDevice9Ex> device_ex;
+    if (device)
+        device->QueryInterface(IID_PPV_ARGS(&device_ex));
+    return device_ex;
+}
+
+LUID GetAdapterLuid(IDirect3DDevice9Ex& device)
+{
+    D3DDEVICE_CREATION_PARAMETERS parameters = {};
+    Check(device.GetCreationParameters(&parameters), "GetCreationParameters");
+    ComPtr<IDirect3D9> d3d;
+    Check(device.GetDirect3D(&d3d), "GetDirect3D");
+    ComPtr<IDirect3D9Ex> d3d_ex;
+    Check(d3d.As(&d3d_ex), "QueryInterface(IDirect3D9Ex)");
+    LUID luid = {};
+    Check(d3d_ex->GetAdapterLUID(parameters.AdapterOrdinal, &luid), "GetAdapterLUID");
+    return luid;
+}
+
+SharedImage CreateSharedImage(gpu::D3D12Device& device, UINT width, UINT height)
+{
+    D3D11_TEXTURE2D_DESC desc = {};
+    desc.Width = width;
+    desc.Height = height;
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    // DX9 opens both images as color render-target textures, including packed depth.
+    desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+    desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
+
+    ComPtr<ID3D11Texture2D> texture;
+    Check(interop.allocator->CreateTexture2D(&desc, nullptr, &texture), "CreateTexture2D for interop");
+    ComPtr<IDXGIResource> dxgi_resource;
+    Check(texture.As(&dxgi_resource), "QueryInterface(IDXGIResource)");
+    HANDLE handle = nullptr;
+    Check(dxgi_resource->GetSharedHandle(&handle), "GetSharedHandle");
+
+    SharedImage shared;
+    Check(interop.device->CreateTexture(width, height, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8,
+        D3DPOOL_DEFAULT, &shared.texture, &handle), "DX9 open shared texture");
+
+    ComPtr<ID3D12Resource> resource;
+    Check(device.GetD3D12Device()->OpenSharedHandle(handle, IID_PPV_ARGS(&resource)), "DX12 open shared texture");
+    if (!(resource->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))
+        throw std::runtime_error("Shared texture cannot be used as a DX12 UAV");
+
+    shared.image = std::make_shared<gpu::D3D12Image>(device, resource.Get(), width, height,
+        gpu::ImageFormat::kBGRA8_UNorm, 1, 1, gpu::ImageFlags::kStorage | gpu::ImageFlags::kShaderResource);
+    return shared;
+}
+
+struct CompositeVertex
+{
+    float x, y;
     float u, v;
 };
 
-UINT ToD3D11BindFlags(gpu::ImageFlags flags)
+void InitializeCompositor()
 {
-    UINT bind_flags = 0;
-    if (gpu::HasFlag(flags, gpu::ImageFlags::kRenderTarget))
-    {
-        bind_flags |= D3D11_BIND_RENDER_TARGET;
-    }
-    if (gpu::HasFlag(flags, gpu::ImageFlags::kDepthStencil))
-    {
-        bind_flags |= D3D11_BIND_DEPTH_STENCIL;
-    }
-    if (gpu::HasFlag(flags, gpu::ImageFlags::kShaderResource))
-    {
-        bind_flags |= D3D11_BIND_SHADER_RESOURCE;
-    }
-    if (gpu::HasFlag(flags, gpu::ImageFlags::kStorage))
-    {
-        bind_flags |= D3D11_BIND_UNORDERED_ACCESS;
-    }
-    return bind_flags;
-}
-
-void EnsureInteropDevice(unsigned int adapter_index)
-{
-    if (g_interop_device)
-    {
-        return;
-    }
-
-    Microsoft::WRL::ComPtr<IDXGIFactory1> dxgi_factory;
-    CheckResult(CreateDXGIFactory1(IID_PPV_ARGS(&dxgi_factory)));
-
-    Microsoft::WRL::ComPtr<IDXGIAdapter1> dxgi_adapter;
-    CheckResult(dxgi_factory->EnumAdapters1(adapter_index, &dxgi_adapter));
-
-    D3D_FEATURE_LEVEL feature_level = D3D_FEATURE_LEVEL_11_0;
-    CheckResult(D3D11CreateDevice(dxgi_adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, &feature_level, 1,
-        D3D11_SDK_VERSION, &g_interop_device, nullptr, nullptr));
-}
-
-gpu::ImagePtr CreateSharedImage(gpu::Device& device, uint32_t width, uint32_t height, gpu::ImageFormat format,
-    gpu::ImageFlags flags, IDirect3DTexture9** d3d9_texture)
-{
-    auto* d3d12_device = static_cast<gpu::D3D12Device*>(&device);
-
-    D3D11_TEXTURE2D_DESC texture_desc = {};
-    texture_desc.Width = width;
-    texture_desc.Height = height;
-    texture_desc.MipLevels = 1;
-    texture_desc.ArraySize = 1;
-    texture_desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-    texture_desc.SampleDesc.Count = 1;
-    texture_desc.Usage = D3D11_USAGE_DEFAULT;
-    texture_desc.BindFlags = ToD3D11BindFlags(flags);
-    texture_desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
-
-    Microsoft::WRL::ComPtr<ID3D11Texture2D> interop_texture;
-    CheckResult(g_interop_device->CreateTexture2D(&texture_desc, nullptr, &interop_texture));
-
-    Microsoft::WRL::ComPtr<IDXGIResource> dxgi_resource;
-    CheckResult(interop_texture.As(&dxgi_resource));
-
-    HANDLE shared_handle = nullptr;
-    CheckResult(dxgi_resource->GetSharedHandle(&shared_handle));
-
-    CheckResult(g_d3d9_device->CreateTexture(width, height, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8,
-        D3DPOOL_DEFAULT, d3d9_texture, &shared_handle));
-
-    Microsoft::WRL::ComPtr<ID3D12Resource> d3d12_resource;
-    CheckResult(d3d12_device->GetD3D12Device()->OpenSharedHandle(shared_handle, IID_PPV_ARGS(&d3d12_resource)));
-
-    return std::make_shared<gpu::D3D12Image>(*d3d12_device, d3d12_resource.Get(), width, height, format, 1, 1,
-        flags);
-}
-
-void InitDepthWriteShaders()
-{
-    if (g_vsDepthWrite && g_psDepthWrite && g_declDepthWrite)
-        return;
-
-    // Fullscreen triangle/quad in clip space
-    const char* vsSrc = R"(
-        struct VSIn  { float4 pos : POSITION; float2 uv : TEXCOORD0; };
-        struct VSOut { float4 pos : POSITION; float2 uv : TEXCOORD0; };
-        VSOut main(VSIn i) { VSOut o; o.pos = i.pos; o.uv = i.uv; return o; }
-    )";
-
-    // Write to depth only
-    const char* psSrc = R"(
-        sampler2D s0 : register(s0);
-
-        struct PSIn { float2 uv : TEXCOORD0; };
-
-        struct PSOut
+    char const* vertex_source = R"(
+        float4 pixelOffset : register(c0);
+        struct Output { float4 position : POSITION; float2 uv : TEXCOORD0; };
+        Output main(float2 position : POSITION, float2 uv : TEXCOORD0)
         {
-            float4 color : COLOR0;
-            float  depth : DEPTH;
-        };
-
-        // https://aras-p.info/blog/2009/07/30/encoding-floats-to-rgba-the-final
-        float DecodeFloatRGBA(float4 rgba)
-        {
-            return rgba.x + rgba.y / 255.0f + rgba.z / 65025.0f + rgba.w / 16581375.0f;
-        }
-
-        PSOut main(PSIn i)
-        {
-            PSOut o;
-            float4 encoded_depth = tex2D(s0, i.uv);
-            o.color = 0.0f;//DecodeFloatRGBA(encoded_depth);
-            o.depth = DecodeFloatRGBA(encoded_depth);
-            return o;
+            Output output;
+            output.position = float4(position + pixelOffset.xy, 0, 1);
+            output.uv = uv;
+            return output;
         }
     )";
 
-    Microsoft::WRL::ComPtr<ID3DBlob> vsBlob, psBlob, err;
+    char const* pixel_source = R"(
+        sampler2D sceneColor : register(s0);
+        sampler2D packedDepth : register(s1);
+        struct Output { float4 color : COLOR0; float depth : DEPTH; };
+        Output main(float2 uv : TEXCOORD0)
+        {
+            Output output;
+            output.color = tex2D(sceneColor, uv);
+            float4 packed = tex2D(packedDepth, uv);
+            output.depth = saturate(dot(packed, float4(1, 1.0 / 255, 1.0 / 65025, 1.0 / 16581375)));
+            return output;
+        }
+    )";
 
-    HRESULT hr = D3DCompile(vsSrc, strlen(vsSrc), nullptr, nullptr, nullptr,
-        "main", "vs_3_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &vsBlob, &err);
-    CheckResult(hr);
+    ComPtr<ID3DBlob> vertex_code, pixel_code;
+    Check(D3DCompile(vertex_source, std::strlen(vertex_source), nullptr, nullptr, nullptr, "main", "vs_3_0",
+        D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &vertex_code, nullptr), "Compile DX9 composite vertex shader");
+    Check(D3DCompile(pixel_source, std::strlen(pixel_source), nullptr, nullptr, nullptr, "main", "ps_3_0",
+        D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &pixel_code, nullptr), "Compile DX9 composite pixel shader");
+    Check(interop.device->CreateVertexShader(static_cast<DWORD const*>(vertex_code->GetBufferPointer()),
+        &interop.vertex_shader), "Create DX9 composite vertex shader");
+    Check(interop.device->CreatePixelShader(static_cast<DWORD const*>(pixel_code->GetBufferPointer()),
+        &interop.pixel_shader), "Create DX9 composite pixel shader");
 
-    hr = D3DCompile(psSrc, strlen(psSrc), nullptr, nullptr, nullptr,
-        "main", "ps_3_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &psBlob, &err);
-    CheckResult(hr);
-
-    CheckResult(g_d3d9_device->CreateVertexShader((DWORD*)vsBlob->GetBufferPointer(), &g_vsDepthWrite));
-    CheckResult(g_d3d9_device->CreatePixelShader((DWORD*)psBlob->GetBufferPointer(), &g_psDepthWrite));
-
-    // Vertex decl: float4 POSITION + float2 TEXCOORD0
-    D3DVERTEXELEMENT9 decl[] =
-    {
-        {0, 0,  D3DDECLTYPE_FLOAT4, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_POSITION, 0},
-        {0, 16, D3DDECLTYPE_FLOAT2, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_TEXCOORD, 0},
+    D3DVERTEXELEMENT9 elements[] = {
+        {0, 0, D3DDECLTYPE_FLOAT2, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_POSITION, 0},
+        {0, 8, D3DDECLTYPE_FLOAT2, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_TEXCOORD, 0},
         D3DDECL_END()
     };
-    CheckResult(g_d3d9_device->CreateVertexDeclaration(decl, &g_declDepthWrite));
+    Check(interop.device->CreateVertexDeclaration(elements, &interop.declaration), "Create DX9 composite declaration");
+    Check(interop.device->CreateStateBlock(D3DSBT_ALL, &interop.saved_state), "Create DX9 state block");
 }
 
-void WriteDepthFromSharedTexture(IDirect3DTexture9* depthTex)
+void WaitForDX9(SharedFrame& frame)
 {
-    assert(depthTex && g_vsDepthWrite && g_psDepthWrite && g_declDepthWrite);
-
-    // Current depth/stencil surface
-    IDirect3DSurface9* depthSurf = nullptr;
-    CheckResult(g_d3d9_device->GetDepthStencilSurface(&depthSurf));
-    if (!depthSurf) return;
-
-    IDirect3DSurface9* rt0 = nullptr;
-    CheckResult(g_d3d9_device->GetRenderTarget(0, &rt0));
-    if (!rt0)
-    {
-        depthSurf->Release();
+    if (!frame.pending)
         return;
-    }
 
-    IDirect3DStateBlock9* stateBlock = nullptr;
-    CheckResult(g_d3d9_device->CreateStateBlock(D3DSBT_ALL, &stateBlock));
-
-    // Capture current render state
-    CheckResult(stateBlock->Capture());
-
-    // Setup render state
-    CheckResult(g_d3d9_device->SetVertexDeclaration(g_declDepthWrite));
-    CheckResult(g_d3d9_device->SetVertexShader(g_vsDepthWrite));
-    CheckResult(g_d3d9_device->SetPixelShader(g_psDepthWrite));
-
-    CheckResult(g_d3d9_device->SetTexture(0, depthTex));
-
-    CheckResult(g_d3d9_device->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_POINT));
-    CheckResult(g_d3d9_device->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_POINT));
-    CheckResult(g_d3d9_device->SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_NONE));
-    CheckResult(g_d3d9_device->SetSamplerState(0, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP));
-    CheckResult(g_d3d9_device->SetSamplerState(0, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP));
-    CheckResult(g_d3d9_device->SetSamplerState(0, D3DSAMP_SRGBTEXTURE, FALSE));
-
-    CheckResult(g_d3d9_device->SetRenderState(D3DRS_ZENABLE, TRUE));
-    CheckResult(g_d3d9_device->SetRenderState(D3DRS_ZWRITEENABLE, TRUE));
-    CheckResult(g_d3d9_device->SetRenderState(D3DRS_ZFUNC, D3DCMP_ALWAYS));
-
-    CheckResult(g_d3d9_device->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE));
-    CheckResult(g_d3d9_device->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE));
-
-    // Disable color writes
-    CheckResult(g_d3d9_device->SetRenderState(D3DRS_COLORWRITEENABLE, 0));
-
-    // Set depth/stencil
-    CheckResult(g_d3d9_device->SetDepthStencilSurface(depthSurf));
-
-    D3DSURFACE_DESC depth_desc = {};
-    CheckResult(depthSurf->GetDesc(&depth_desc));
-
-    D3DVIEWPORT9 viewport = {};
-    viewport.X = 0;
-    viewport.Y = 0;
-    viewport.Width = depth_desc.Width;
-    viewport.Height = depth_desc.Height;
-    viewport.MinZ = 0.0f;
-    viewport.MaxZ = 1.0f;
-    CheckResult(g_d3d9_device->SetViewport(&viewport));
-
-    RECT scissor_rect = {0, 0, static_cast<LONG>(depth_desc.Width), static_cast<LONG>(depth_desc.Height)};
-    CheckResult(g_d3d9_device->SetScissorRect(&scissor_rect));
-
-    // Fullscreen quad
-    QuadV v[6] =
+    // The DX9 query is after its reads of both shared textures. Only wait when reusing their slot.
+    ULONGLONG start = GetTickCount64();
+    HRESULT result;
+    while ((result = frame.finished->GetData(nullptr, 0, D3DGETDATA_FLUSH)) == S_FALSE)
     {
-        {-1.f, -1.f, 0.f, 1.f, 0.f, 1.f},
-        { 1.f, -1.f, 0.f, 1.f, 1.f, 1.f},
-        { 1.f,  1.f, 0.f, 1.f, 1.f, 0.f},
-
-        {-1.f, -1.f, 0.f, 1.f, 0.f, 1.f},
-        { 1.f,  1.f, 0.f, 1.f, 1.f, 0.f},
-        {-1.f,  1.f, 0.f, 1.f, 0.f, 0.f},
-    };
-
-    CheckResult(g_d3d9_device->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 2, v, sizeof(QuadV)));
-
-    // --- Restore all state exactly as it was ---
-    CheckResult(stateBlock->Apply());
-    stateBlock->Release();
-
-    rt0->Release();
-    depthSurf->Release();
+        if (GetTickCount64() - start >= 1000)
+            throw std::runtime_error("Timed out waiting for the DX9 composite");
+        Sleep(1);
+    }
+    Check(result, "Wait for DX9 composite");
+    frame.pending = false;
 }
-}
-
-void DX9_InitD3D9Interop()
-{
-    HMODULE hShaderApi = GetModuleHandleA("shaderapidx9.dll");
-    auto ppDev = reinterpret_cast<IDirect3DDevice9**>(reinterpret_cast<std::uint8_t*>(hShaderApi) + kDeviceRVA);
-    g_d3d9_device = *ppDev;
-    CheckResult(g_d3d9_device->GetSwapChain(0, &g_d3d9_swapchain));
-
-    InitDepthWriteShaders();
-}
-
-unsigned int GetD3D9AdapterIndex()
-{
-    D3DDEVICE_CREATION_PARAMETERS d3d9_creation_params = {};
-    CheckResult(g_d3d9_device->GetCreationParameters(&d3d9_creation_params));
-    return d3d9_creation_params.AdapterOrdinal;
 }
 
 gpu::DevicePtr CreateD3D12DeviceForD3D9Adapter(gpu::Api& api)
 {
-    return static_cast<gpu::D3D12Api&>(api).CreateDevice(GetD3D9AdapterIndex());
+    auto source_device = GetSourceDevice();
+    if (!source_device)
+        throw std::runtime_error("Source DX9Ex device unavailable for this shaderapidx9.dll");
+
+    auto& d3d12_api = static_cast<gpu::D3D12Api&>(api);
+    ComPtr<IDXGIAdapter1> adapter;
+    Check(d3d12_api.GetDXGIFactory()->EnumAdapterByLuid(GetAdapterLuid(*source_device.Get()), IID_PPV_ARGS(&adapter)),
+        "Find Source adapter by LUID");
+    auto device = std::make_unique<gpu::D3D12Device>(d3d12_api, adapter.Get());
+    D3D12_FEATURE_DATA_FORMAT_SUPPORT format = {DXGI_FORMAT_B8G8R8A8_UNORM};
+    Check(device->GetD3D12Device()->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &format, sizeof(format)),
+        "Check BGRA8 UAV support");
+    if (!(format.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE))
+        throw std::runtime_error("The Source adapter does not support BGRA8 UAV writes");
+    return device;
 }
 
-void InitSharedTextures(gpu::Device& device, gpu::ImagePtr& color_tex, gpu::ImagePtr& depth_tex)
+bool PrepareDX9Frame(gpu::Device& device, gpu::ImagePtr& color, gpu::ImagePtr& depth)
 {
-    EnsureInteropDevice(GetD3D9AdapterIndex());
+    auto source_device = GetSourceDevice();
+    if (!source_device)
+        return false;
 
-    Microsoft::WRL::ComPtr<IDirect3DSurface9> backbuffer;
-    CheckResult(g_d3d9_swapchain->GetBackBuffer(0, D3DBACKBUFFER_TYPE_MONO, &backbuffer));
+    ComPtr<IDirect3DSurface9> target, depth_stencil;
+    if (FAILED(source_device->GetRenderTarget(0, &target)) || FAILED(source_device->GetDepthStencilSurface(&depth_stencil)))
+        return false;
 
-    D3DSURFACE_DESC backbuffer_desc = {};
-    CheckResult(backbuffer->GetDesc(&backbuffer_desc));
+    D3DSURFACE_DESC target_desc = {};
+    D3DVIEWPORT9 viewport = {};
+    Check(target->GetDesc(&target_desc), "Get Source render-target description");
+    Check(source_device->GetViewport(&viewport), "Get Source viewport");
+    if ((target_desc.Format != D3DFMT_A8R8G8B8 && target_desc.Format != D3DFMT_X8R8G8B8)
+        || viewport.Width == 0 || viewport.Height == 0 || viewport.MinZ != 0.0f || viewport.MaxZ != 1.0f)
+        return false;
 
-    color_tex = CreateSharedImage(device, backbuffer_desc.Width, backbuffer_desc.Height, gpu::ImageFormat::kBGRA8_UNorm,
-        gpu::ImageFlags::kRenderTarget | gpu::ImageFlags::kShaderResource | gpu::ImageFlags::kStorage, &g_d3d9_shared_color);
+    auto& d3d12_device = static_cast<gpu::D3D12Device&>(device);
+    if (source_device.Get() != interop.device)
+    {
+        ReleaseDX9Interop();
+        LUID luid = GetAdapterLuid(*source_device.Get());
+        LUID d3d12_luid = d3d12_device.GetD3D12Device()->GetAdapterLuid();
+        if (luid.HighPart != d3d12_luid.HighPart || luid.LowPart != d3d12_luid.LowPart)
+            throw std::runtime_error("Source switched graphics adapters");
 
-    depth_tex = CreateSharedImage(device, backbuffer_desc.Width, backbuffer_desc.Height, gpu::ImageFormat::kBGRA8_UNorm,
-        gpu::ImageFlags::kStorage | gpu::ImageFlags::kShaderResource, &g_d3d9_shared_depth);
+        ComPtr<IDXGIFactory4> factory;
+        Check(CreateDXGIFactory1(IID_PPV_ARGS(&factory)), "Create interop DXGI factory");
+        ComPtr<IDXGIAdapter1> adapter;
+        Check(factory->EnumAdapterByLuid(luid, IID_PPV_ARGS(&adapter)), "Find DX11 interop adapter");
+        D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_11_0;
+        Check(D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, &level, 1, D3D11_SDK_VERSION,
+            &interop.allocator, nullptr, nullptr), "Create DX11 texture allocator");
+        interop.device = source_device.Get();
+        InitializeCompositor();
+    }
+
+    if (viewport.Width != interop.width || viewport.Height != interop.height)
+    {
+        for (auto& frame : interop.frames)
+            WaitForDX9(frame);
+
+        std::array<SharedFrame, 2> frames;
+        for (auto& frame : frames)
+        {
+            frame.color = CreateSharedImage(d3d12_device, viewport.Width, viewport.Height);
+            frame.depth = CreateSharedImage(d3d12_device, viewport.Width, viewport.Height);
+            Check(source_device->CreateQuery(D3DQUERYTYPE_EVENT, &frame.finished), "Create DX9 completion query");
+        }
+        interop.frames = std::move(frames);
+        interop.width = viewport.Width;
+        interop.height = viewport.Height;
+    }
+
+    auto& frame = interop.frames[interop.next_frame];
+    WaitForDX9(frame);
+    color = frame.color.image;
+    depth = frame.depth.image;
+    return true;
 }
 
-void DX9_RenderFrame()
+void CompositeDX9Frame()
 {
-    IDirect3DSurface9* pBackBuffer = nullptr;
-    CheckResult(g_d3d9_swapchain->GetBackBuffer(0, D3DBACKBUFFER_TYPE_MONO, &pBackBuffer));
+    auto& device = *interop.device;
+    auto& frame = interop.frames[interop.next_frame];
+    Check(interop.saved_state->Capture(), "Capture Source render state");
 
-    IDirect3DSurface9* d3d9_shared_color_surface = nullptr;
-    CheckResult(g_d3d9_shared_color->GetSurfaceLevel(0, &d3d9_shared_color_surface));
+    try
+    {
+        Check(device.SetVertexDeclaration(interop.declaration.Get()), "Set composite declaration");
+        Check(device.SetVertexShader(interop.vertex_shader.Get()), "Set composite vertex shader");
+        Check(device.SetPixelShader(interop.pixel_shader.Get()), "Set composite pixel shader");
+        Check(device.SetTexture(0, frame.color.texture.Get()), "Bind composite color");
+        Check(device.SetTexture(1, frame.depth.texture.Get()), "Bind composite depth");
 
-    //IDirect3DSurface9* d3d9_shared_depth_surface = nullptr;
-    //CheckResult(g_d3d9_shared_depth->GetSurfaceLevel(0, &d3d9_shared_depth_surface));
+        for (DWORD sampler = 0; sampler < 2; ++sampler)
+        {
+            Check(device.SetSamplerState(sampler, D3DSAMP_MINFILTER, D3DTEXF_POINT), "Set min filter");
+            Check(device.SetSamplerState(sampler, D3DSAMP_MAGFILTER, D3DTEXF_POINT), "Set mag filter");
+            Check(device.SetSamplerState(sampler, D3DSAMP_MIPFILTER, D3DTEXF_NONE), "Disable mip filter");
+            Check(device.SetSamplerState(sampler, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP), "Clamp U");
+            Check(device.SetSamplerState(sampler, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP), "Clamp V");
+            Check(device.SetSamplerState(sampler, D3DSAMP_SRGBTEXTURE, FALSE), "Disable sRGB sampler conversion");
+        }
 
-    //IDirect3DSurface9* d3d9_depth = nullptr;
-    //CheckResult(g_d3d9_device->GetDepthStencilSurface(&d3d9_depth));
-    CheckResult(g_d3d9_device->StretchRect(d3d9_shared_color_surface, nullptr, pBackBuffer, nullptr, D3DTEXF_NONE));
-    WriteDepthFromSharedTexture(g_d3d9_shared_depth);
+        struct RenderState { D3DRENDERSTATETYPE type; DWORD value; };
+        RenderState const states[] = {
+            {D3DRS_ZENABLE, D3DZB_TRUE}, {D3DRS_ZWRITEENABLE, TRUE}, {D3DRS_ZFUNC, D3DCMP_ALWAYS},
+            {D3DRS_ALPHABLENDENABLE, FALSE}, {D3DRS_ALPHATESTENABLE, FALSE}, {D3DRS_STENCILENABLE, FALSE},
+            {D3DRS_CULLMODE, D3DCULL_NONE}, {D3DRS_FILLMODE, D3DFILL_SOLID}, {D3DRS_CLIPPLANEENABLE, 0},
+            {D3DRS_SCISSORTESTENABLE, FALSE}, {D3DRS_FOGENABLE, FALSE}, {D3DRS_DITHERENABLE, FALSE},
+            {D3DRS_SRGBWRITEENABLE, FALSE}, {D3DRS_COLORWRITEENABLE, 0xf}, {D3DRS_MULTISAMPLEMASK, 0xffffffff}
+        };
+        for (auto const& state : states)
+            Check(device.SetRenderState(state.type, state.value), "Set DX9 composite render state");
+
+        // DX9 evaluates at integer pixel centers. Offset the triangle by half a pixel.
+        float const pixel_offset[] = {-1.0f / interop.width, 1.0f / interop.height, 0, 0};
+        Check(device.SetVertexShaderConstantF(0, pixel_offset, 1), "Set DX9 pixel-center offset");
+        CompositeVertex const triangle[] = {{-1, 1, 0, 0}, {3, 1, 2, 0}, {-1, -3, 0, 2}};
+        Check(device.DrawPrimitiveUP(D3DPT_TRIANGLELIST, 1, triangle, sizeof(CompositeVertex)), "Composite Source color and depth");
+    }
+    catch (...)
+    {
+        interop.saved_state->Apply();
+        throw;
+    }
+
+    Check(interop.saved_state->Apply(), "Restore Source render state");
+    Check(frame.finished->Issue(D3DISSUE_END), "Signal DX9 composite completion");
+    frame.pending = true;
+    interop.next_frame = (interop.next_frame + 1) % interop.frames.size();
 }
 
+void ReleaseDX9Interop()
+{
+    interop = InteropState{};
+}

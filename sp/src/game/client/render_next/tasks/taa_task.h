@@ -10,7 +10,7 @@ class TaaTask final : public RenderTask
 {
 public:
     void Initialize(gpu::DevicePtr const& device);
-    void ResetHistory();
+    void ResetHistory(RenderBackendContext& backend);
     char const* GetName() const override;
     void Execute(RenderTaskContext& context) override;
 

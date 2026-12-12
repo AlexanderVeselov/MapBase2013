@@ -14,6 +14,9 @@ struct RenderTaskContext
     std::array<Vector, 8> const& camera_frustum_corners;
     uint32_t viewport_width = 0;
     uint32_t viewport_height = 0;
+    bool shadowmaps_enabled = false;
+    Vector camera_origin;
+    Vector camera_forward;
 };
 
 class RenderTask

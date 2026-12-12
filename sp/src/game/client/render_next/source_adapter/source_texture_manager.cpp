@@ -7,6 +7,8 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
+#include <cstring>
 
 namespace
 {
@@ -99,7 +101,70 @@ gpu::ImagePtr CreateTextureImage(gpu::DevicePtr const& device, gpu::CommandBuffe
     return image;
 }
 
-bool LoadTextureRgba(char const* texture_name, LoadedTextureData& out_texture)
+void DecodeBc4Block(uint8_t const* block, uint8_t (&pixels)[16])
+{
+    uint8_t values[8] = {block[0], block[1]};
+    if (values[0] > values[1])
+    {
+        for (int i = 1; i <= 6; ++i)
+            values[i + 1] = static_cast<uint8_t>(((7 - i) * values[0] + i * values[1]) / 7);
+    }
+    else
+    {
+        for (int i = 1; i <= 4; ++i)
+            values[i + 1] = static_cast<uint8_t>(((5 - i) * values[0] + i * values[1]) / 5);
+        values[6] = 0;
+        values[7] = 255;
+    }
+
+    uint64_t selectors = 0;
+    for (unsigned i = 0; i < 6; ++i)
+        selectors |= uint64_t(block[i + 2]) << (8 * i);
+    for (unsigned i = 0; i < 16; ++i)
+        pixels[i] = values[(selectors >> (3 * i)) & 7];
+}
+
+bool ConvertTexturePixels(uint8_t const* input, ::ImageFormat format, uint8_t* output, int width, int height)
+{
+    if (format != IMAGE_FORMAT_ATI2N && format != IMAGE_FORMAT_ATI1N)
+        return ImageLoader::ConvertImageFormat(input, format, output, IMAGE_FORMAT_RGBA8888, width, height, 0, 0);
+
+    bool normal_map = format == IMAGE_FORMAT_ATI2N;
+    for (int by = 0; by < height; by += 4)
+    {
+        for (int bx = 0; bx < width; bx += 4)
+        {
+            uint8_t red[16], green[16] = {};
+            DecodeBc4Block(input, red);
+            if (normal_map)
+                DecodeBc4Block(input + 8, green);
+            input += normal_map ? 16 : 8;
+
+            for (int y = 0; y < 4 && by + y < height; ++y)
+            {
+                for (int x = 0; x < 4 && bx + x < width; ++x)
+                {
+                    int i = y * 4 + x;
+                    uint8_t* pixel = output + ((by + y) * width + bx + x) * 4;
+                    pixel[0] = red[i];
+                    pixel[1] = normal_map ? green[i] : red[i];
+                    pixel[2] = red[i];
+                    if (normal_map)
+                    {
+                        float nx = red[i] / 127.5f - 1.0f;
+                        float ny = green[i] / 127.5f - 1.0f;
+                        float nz = std::sqrt((std::max)(0.0f, 1.0f - nx * nx - ny * ny));
+                        pixel[2] = static_cast<uint8_t>(127.5f * (nz + 1.0f) + 0.5f);
+                    }
+                    pixel[3] = 255;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+bool LoadTextureRgba(char const* texture_name, LoadedTextureData& out_texture, bool cubemap)
 {
     if (!texture_name || texture_name[0] == '\0')
     {
@@ -129,13 +194,17 @@ bool LoadTextureRgba(char const* texture_name, LoadedTextureData& out_texture)
 
         int width = vtf_texture->Width();
         int height = vtf_texture->Height();
-        if (width <= 0 || height <= 0)
+        // Pack six cube faces into one mipmapped strip. The power-of-two pitch keeps
+        // every mip level aligned and uses one descriptor per reflection probe.
+        constexpr int kCubeFacePitch = 8;
+        if (width <= 0 || height <= 0 || (cubemap
+            && (!vtf_texture->IsCubeMap() || vtf_texture->FaceCount() < 6 || width != height || width > 2048)))
         {
             break;
         }
 
         constexpr ::ImageFormat kDstFormat = IMAGE_FORMAT_RGBA8888;
-        out_texture.width = static_cast<uint32_t>(width);
+        out_texture.width = static_cast<uint32_t>(width * (cubemap ? kCubeFacePitch : 1));
         out_texture.height = static_cast<uint32_t>(height);
         int mip_count = vtf_texture->MipCount();
         if (mip_count <= 0)
@@ -160,10 +229,32 @@ bool LoadTextureRgba(char const* texture_name, LoadedTextureData& out_texture)
 
             size_t image_size = static_cast<size_t>(ImageLoader::GetMemRequired(mip_width, mip_height, 1, kDstFormat, false));
             std::vector<uint8_t>& mip_pixels = out_texture.mip_pixels[mip_level];
-            mip_pixels.resize(image_size);
+            mip_pixels.resize(image_size * (cubemap ? kCubeFacePitch : 1));
 
-            if (!ImageLoader::ConvertImageFormat(vtf_texture->ImageData(0, 0, mip_level), vtf_texture->Format(),
-                    mip_pixels.data(), kDstFormat, mip_width, mip_height, 0, 0))
+            bool converted = true;
+            if (cubemap)
+            {
+                std::vector<uint8_t> face_pixels(image_size);
+                size_t const row_bytes = static_cast<size_t>(mip_width) * 4;
+                for (int face = 0; face < 6; ++face)
+                {
+                    if (!ConvertTexturePixels(vtf_texture->ImageData(0, face, mip_level), vtf_texture->Format(),
+                        face_pixels.data(), mip_width, mip_height))
+                    {
+                        converted = false;
+                        break;
+                    }
+                    for (int y = 0; y < mip_height; ++y)
+                        std::memcpy(mip_pixels.data() + (size_t(y) * kCubeFacePitch + face) * row_bytes,
+                            face_pixels.data() + size_t(y) * row_bytes, row_bytes);
+                }
+            }
+            else
+            {
+                converted = ConvertTexturePixels(vtf_texture->ImageData(0, 0, mip_level), vtf_texture->Format(),
+                    mip_pixels.data(), mip_width, mip_height);
+            }
+            if (!converted)
             {
                 out_texture.mip_pixels.clear();
                 break;
@@ -186,6 +277,7 @@ bool LoadTextureRgba(char const* texture_name, LoadedTextureData& out_texture)
 void SourceTextureManager::Reset()
 {
     texture_ids_by_name_.clear();
+    reported_texture_limit_ = false;
     textures_.clear();
 }
 
@@ -217,7 +309,7 @@ void SourceTextureManager::EnsureFallbackTexture(gpu::DevicePtr const& device, g
 }
 
 uint32_t SourceTextureManager::LoadTexture(gpu::DevicePtr const& device, gpu::CommandBuffer& cmd_buffer,
-    std::unordered_map<gpu::Image*, gpu::ImageLayout>& image_layouts, char const* texture_name)
+    std::unordered_map<gpu::Image*, gpu::ImageLayout>& image_layouts, char const* texture_name, bool cubemap)
 {
     EnsureFallbackTexture(device, cmd_buffer, image_layouts);
 
@@ -226,16 +318,28 @@ uint32_t SourceTextureManager::LoadTexture(gpu::DevicePtr const& device, gpu::Co
         return 0;
     }
 
-    auto existing = texture_ids_by_name_.find(texture_name);
+    std::string texture_key = cubemap ? std::string("cube:") + texture_name : texture_name;
+    auto existing = texture_ids_by_name_.find(texture_key);
     if (existing != texture_ids_by_name_.end())
     {
         return existing->second;
     }
 
-    LoadedTextureData texture_data;
-    if (!LoadTextureRgba(texture_name, texture_data))
+    if (textures_.size() >= kTextureLimit)
     {
-        texture_ids_by_name_.emplace(texture_name, 0u);
+        if (!reported_texture_limit_)
+        {
+            Warning("RenderNext reached its limit of %u textures on this map.\n", kTextureLimit);
+            reported_texture_limit_ = true;
+        }
+        texture_ids_by_name_.emplace(texture_key, 0u);
+        return 0;
+    }
+
+    LoadedTextureData texture_data;
+    if (!LoadTextureRgba(texture_name, texture_data, cubemap))
+    {
+        texture_ids_by_name_.emplace(texture_key, 0u);
         return 0;
     }
 
@@ -250,7 +354,7 @@ uint32_t SourceTextureManager::LoadTexture(gpu::DevicePtr const& device, gpu::Co
         Warning("render_next: failed to create texture '%s' (%ux%u, %zu bytes): %s\n",
             texture_name, texture_data.width, texture_data.height,
             texture_data.mip_pixels.empty() ? 0 : texture_data.mip_pixels[0].size(), error.what());
-        texture_ids_by_name_.emplace(texture_name, 0u);
+        texture_ids_by_name_.emplace(texture_key, 0u);
         return 0;
     }
     catch (...)
@@ -258,7 +362,7 @@ uint32_t SourceTextureManager::LoadTexture(gpu::DevicePtr const& device, gpu::Co
         Warning("render_next: failed to create texture '%s' (%ux%u, %zu bytes): unknown exception\n",
             texture_name, texture_data.width, texture_data.height,
             texture_data.mip_pixels.empty() ? 0 : texture_data.mip_pixels[0].size());
-        texture_ids_by_name_.emplace(texture_name, 0u);
+        texture_ids_by_name_.emplace(texture_key, 0u);
         return 0;
     }
 
@@ -267,13 +371,13 @@ uint32_t SourceTextureManager::LoadTexture(gpu::DevicePtr const& device, gpu::Co
         Warning("render_next: CreateTextureImage returned null for texture '%s' (%ux%u, %zu bytes)\n",
             texture_name, texture_data.width, texture_data.height,
             texture_data.mip_pixels.empty() ? 0 : texture_data.mip_pixels[0].size());
-        texture_ids_by_name_.emplace(texture_name, 0u);
+        texture_ids_by_name_.emplace(texture_key, 0u);
         return 0;
     }
 
     uint32_t texture_id = static_cast<uint32_t>(textures_.size());
     textures_.push_back(std::move(texture));
-    texture_ids_by_name_.emplace(texture_name, texture_id);
+    texture_ids_by_name_.emplace(std::move(texture_key), texture_id);
     return texture_id;
 }
 

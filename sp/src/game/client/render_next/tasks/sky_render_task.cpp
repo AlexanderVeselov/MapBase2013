@@ -3,7 +3,7 @@
 
 namespace
 {
-constexpr uint32_t kMaxMaterialTextures = 512;
+constexpr uint32_t kMaxMaterialTextures = SourceTextureManager::kTextureLimit;
 }
 
 void SkyRenderTask::Initialize(gpu::DevicePtr const& device, RenderBackendResources const& backend_resources,
@@ -33,7 +33,6 @@ void SkyRenderTask::UpdateBindings(RenderBackendResources const& backend_resourc
     descriptor_set_->BindBuffer(*backend_resources.inverse_view_proj_buffer, 0);
     descriptor_set_->BindImageArray(image_descriptors, 0, 1);
     descriptor_set_->BindSampler(*sky_sampler_, 0, 2);
-    descriptor_set_->BindImage(*backend_resources.scene_color_texture, 6);
 }
 
 char const* SkyRenderTask::GetName() const
@@ -44,6 +43,7 @@ char const* SkyRenderTask::GetName() const
 void SkyRenderTask::Execute(RenderTaskContext& context)
 {
     TransitionRenderImage(context.backend, context.backend_resources.scene_color_texture, gpu::ImageLayout::kShaderReadWrite);
+    descriptor_set_->BindImage(*context.backend_resources.scene_color_texture, 6);
     context.backend.cmd_buffer->BindPipeline(pipeline_);
     context.backend.cmd_buffer->BindDescriptorSet(descriptor_set_);
     context.backend.cmd_buffer->SetRootConstants(context.scene.skybox_texture_ids.data(),

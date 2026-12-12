@@ -74,7 +74,7 @@ struct RenderInstance
     uint32_t bone_count = 0;
     uint32_t is_visible = kVisible;
     uint32_t padding0 = 0;
-    uint32_t padding1 = 0;
+    uint32_t lightmap_index = 0;
 };
 
 static_assert(sizeof(RenderInstance) == 64, "RenderInstance must match HLSL InstanceData layout");
@@ -96,30 +96,26 @@ struct SceneBoneMatrix
 
 struct SceneLight
 {
-    static constexpr uint32_t kDirectional = 0;
-    static constexpr uint32_t kPoint = 1;
-    static constexpr uint32_t kSpot = 2;
-    static constexpr uint32_t kSurface = 3;
     static constexpr uint32_t kInvalidShadowmapIndex = UINT32_MAX;
 
-    uint32_t type = kDirectional;
-    float radius = 0.0f;
-    float stopdot = 0.0f;
-    float stopdot2 = 0.0f;
-    float radiance[3] = {};
-    float exponent = 0.0f;
-    float position[3] = {};
-    float constant_attn = 1.0f;
-    float direction[3] = {};
-    float linear_attn = 0.0f;
-    float quadratic_attn = 0.0f;
-    float cap_distance = 1.0e22f;
-    float fade_start_distance = 0.0f;
-    float fade_end_distance = -1.0f;
+    float direction[3] = {0.0f, 0.0f, -1.0f};
     uint32_t shadowmap_index = kInvalidShadowmapIndex;
+    float radiance[3] = {};
 };
 
-static_assert(sizeof(SceneLight) == 84, "SceneLight must match HLSL Light layout");
+static_assert(sizeof(SceneLight) == 28, "SceneLight must match HLSL Light layout");
+
+struct RuntimeLight
+{
+    float position[3];
+    float radius;
+    float color[3];
+    uint32_t flags;
+    float direction[3];
+    float outer_cos;
+    float inner_cos;
+};
+static_assert(sizeof(RuntimeLight) == 52, "RuntimeLight must match HLSL");
 
 struct ShadowMatrix
 {
@@ -180,6 +176,9 @@ struct RenderScene
     MirroredBuffer<RenderInstance> instances{gpu::BufferFlags::kShaderResource};
     MirroredBuffer<Material> materials{gpu::BufferFlags::kShaderResource};
     LightmapAtlas lightmap_atlas;
+    MirroredBuffer<FaceLightmap> face_lightmaps{gpu::BufferFlags::kShaderResource};
+    gpu::BufferPtr light_styles;
+    gpu::BufferPtr runtime_lights;
     gpu::ImagePtr fallback_lightmap_texture;
     gpu::ImagePtr fallback_shadowmap_texture;
     gpu::ImagePtr lightmap_texture;
@@ -199,6 +198,9 @@ struct RenderScene
         shadow_matrices.Reset();
         instances.Reset();
         materials.Reset();
+        face_lightmaps.Reset();
+        light_styles.reset();
+        runtime_lights.reset();
         lightmap_atlas = {};
         fallback_lightmap_texture.reset();
         fallback_shadowmap_texture.reset();

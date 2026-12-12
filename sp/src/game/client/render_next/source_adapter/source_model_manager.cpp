@@ -167,44 +167,6 @@ uint32_t AppendAmbientCube(matrix3x4_t const& model_to_world, MirroredBuffer<Amb
     return ambient_cube_offset;
 }
 
-bool AppendInstanceRanges(std::vector<RenderInstance> const& cached_instances, matrix3x4_t const& model_to_world,
-    bool use_per_vertex_lighting, uint32_t bone_offset, uint32_t bone_count, RenderScene& io_scene)
-{
-    if (cached_instances.empty())
-    {
-        return false;
-    }
-
-    uint32_t transform_index = io_scene.transforms.Append(MakeSceneTransform(model_to_world)).offset;
-
-    for (RenderInstance const& cached_instance : cached_instances)
-    {
-        RenderInstance instance = cached_instance;
-        instance.transform_index = transform_index;
-        instance.bone_offset = bone_offset;
-        instance.bone_count = bone_count;
-        instance.is_visible = RenderInstance::kVisible;
-        if (use_per_vertex_lighting)
-        {
-            instance.vertex_color_offset = AppendStaticPropVertexColors(io_scene.vertices, cached_instance.vertex_offset,
-                cached_instance.padding0, model_to_world, io_scene.vertex_colors);
-            instance.ambient_cube_offset = RenderInstance::kInvalidAmbientCubeOffset;
-        }
-        else
-        {
-            instance.vertex_color_offset = RenderInstance::kInvalidVertexColorOffset;
-            instance.ambient_cube_offset = AppendAmbientCube(model_to_world, io_scene.ambient_cubes);
-            instance.color[0] = 1.0f;
-            instance.color[1] = 1.0f;
-            instance.color[2] = 1.0f;
-            instance.color[3] = 1.0f;
-        }
-        io_scene.instances.Append(instance);
-    }
-
-    return true;
-}
-
 uint32_t ResolveMaterialIndex(studiohdr_t const& studio_hdr, studioloddata_t const& lod_data,
     mstudiomesh_t const& mesh, int skin, RenderScene& scene, gpu::DevicePtr const& device,
     gpu::CommandBuffer& cmd_buffer, std::unordered_map<gpu::Image*, gpu::ImageLayout>& image_layouts,
@@ -276,6 +238,53 @@ void AppendStripAsTriangleList(std::vector<uint32_t>& io_indices, std::vector<ui
 }
 }
 
+bool SourceModelManager::AppendInstanceRanges(std::vector<ModelMeshRange> const& cached_instances, int body,
+    matrix3x4_t const& model_to_world,
+    bool use_per_vertex_lighting, uint32_t bone_offset, uint32_t bone_count, RenderScene& io_scene, float const* modulation)
+{
+    if (cached_instances.empty())
+    {
+        return false;
+    }
+
+    uint32_t transform_index = io_scene.transforms.Append(MakeSceneTransform(model_to_world)).offset;
+    uint32_t ambient_cube_offset = use_per_vertex_lighting ? RenderInstance::kInvalidAmbientCubeOffset
+        : AppendAmbientCube(model_to_world, io_scene.ambient_cubes);
+
+    bool appended = false;
+    for (ModelMeshRange const& range : cached_instances)
+    {
+        int selected_bodygroup = range.bodygroup_base > 0
+            ? ((std::max)(0, body) / range.bodygroup_base) % range.bodygroup_count : 0;
+        if (range.bodygroup_model != selected_bodygroup)
+            continue;
+
+        RenderInstance const& cached_instance = range.instance;
+        RenderInstance instance = cached_instance;
+        instance.transform_index = transform_index;
+        instance.bone_offset = bone_offset;
+        instance.bone_count = bone_count;
+        instance.is_visible = RenderInstance::kVisible;
+        if (use_per_vertex_lighting)
+        {
+            instance.vertex_color_offset = AppendStaticPropVertexColors(io_scene.vertices, cached_instance.vertex_offset,
+                cached_instance.padding0, model_to_world, io_scene.vertex_colors);
+            instance.ambient_cube_offset = RenderInstance::kInvalidAmbientCubeOffset;
+        }
+        else
+        {
+            instance.vertex_color_offset = RenderInstance::kInvalidVertexColorOffset;
+            instance.ambient_cube_offset = ambient_cube_offset;
+        }
+        if (modulation)
+            std::copy_n(modulation, 3, instance.color);
+        io_scene.instances.Append(instance);
+        appended = true;
+    }
+
+    return appended;
+}
+
 void SourceModelManager::Reset()
 {
     material_indices_.clear();
@@ -285,7 +294,7 @@ void SourceModelManager::Reset()
 bool SourceModelManager::AppendLoadedModelGeometry(char const* model_name, int skin, RenderScene& io_scene,
     gpu::DevicePtr const& device, gpu::CommandBuffer& cmd_buffer,
     std::unordered_map<gpu::Image*, gpu::ImageLayout>& image_layouts, SourceTextureManager& texture_manager,
-    SourceMaterialManager& material_manager, std::vector<RenderInstance>& out_cached_instances)
+    SourceMaterialManager& material_manager, std::vector<ModelMeshRange>& out_cached_instances)
 {
     if (!model_name || model_name[0] == '\0' || !mdlcache || !g_pStudioRender)
     {
@@ -410,7 +419,7 @@ bool SourceModelManager::AppendLoadedModelGeometry(char const* model_name, int s
                 instance.bone_count = 0;
                 instance.is_visible = RenderInstance::kVisible;
                 instance.padding0 = vertex_slice.count;
-                out_cached_instances.push_back(instance);
+                out_cached_instances.push_back({instance, body_part->base, body_part->nummodels, model_index});
             }
         }
     }
@@ -419,21 +428,21 @@ bool SourceModelManager::AppendLoadedModelGeometry(char const* model_name, int s
     return !out_cached_instances.empty();
 }
 
-bool SourceModelManager::LoadModel(char const* model_name, int skin, matrix3x4_t const& model_to_world,
+bool SourceModelManager::LoadModel(char const* model_name, int skin, int body, matrix3x4_t const& model_to_world,
     bool use_per_vertex_lighting, RenderScene& io_scene, uint32_t bone_offset, uint32_t bone_count,
     gpu::DevicePtr const& device, gpu::CommandBuffer& cmd_buffer,
     std::unordered_map<gpu::Image*, gpu::ImageLayout>& image_layouts, SourceTextureManager& texture_manager,
-    SourceMaterialManager& material_manager)
+    SourceMaterialManager& material_manager, float const* modulation)
 {
     std::string model_key = BuildModelCacheKey(model_name, skin);
     auto existing_instance = model_instances_by_key_.find(model_key);
     if (existing_instance != model_instances_by_key_.end())
     {
-        return AppendInstanceRanges(existing_instance->second, model_to_world, use_per_vertex_lighting,
-            bone_offset, bone_count, io_scene);
+        return AppendInstanceRanges(existing_instance->second, body, model_to_world, use_per_vertex_lighting,
+            bone_offset, bone_count, io_scene, modulation);
     }
 
-    std::vector<RenderInstance> cached_instances;
+    std::vector<ModelMeshRange> cached_instances;
     if (!AppendLoadedModelGeometry(model_name, skin, io_scene, device, cmd_buffer, image_layouts,
             texture_manager, material_manager, cached_instances))
     {
@@ -442,6 +451,6 @@ bool SourceModelManager::LoadModel(char const* model_name, int skin, matrix3x4_t
 
     model_instances_by_key_.emplace(model_key, cached_instances);
 
-    return AppendInstanceRanges(cached_instances, model_to_world, use_per_vertex_lighting,
-        bone_offset, bone_count, io_scene);
+    return AppendInstanceRanges(cached_instances, body, model_to_world, use_per_vertex_lighting,
+        bone_offset, bone_count, io_scene, modulation);
 }

@@ -102,47 +102,12 @@ bool LoadBspHeader(uint8_t const* file_data, size_t file_size, dheader_t& out_he
     return out_header.version >= MINBSPVERSION && out_header.version <= BSPVERSION;
 }
 
-uint32_t ConvertLightType(emittype_t light_type, bool& out_supported)
-{
-    out_supported = true;
-    switch (light_type)
-    {
-    case emit_skylight:
-        return SceneLight::kDirectional;
-    case emit_point:
-        return SceneLight::kPoint;
-    case emit_spotlight:
-        return SceneLight::kSpot;
-    case emit_surface:
-        return SceneLight::kSurface;
-    default:
-        out_supported = false;
-        return SceneLight::kDirectional;
-    }
-}
-
 SceneLight ConvertWorldLight(dworldlight_t const& world_light)
 {
     SceneLight scene_light;
-    bool supported = false;
-    scene_light.type = ConvertLightType(world_light.type, supported);
-    if (!supported)
-    {
-        scene_light.type = UINT32_MAX;
-        return scene_light;
-    }
-
-    scene_light.radius = world_light.radius;
-    scene_light.stopdot = world_light.stopdot;
-    scene_light.stopdot2 = world_light.stopdot2;
     scene_light.radiance[0] = world_light.intensity.x;
     scene_light.radiance[1] = world_light.intensity.y;
     scene_light.radiance[2] = world_light.intensity.z;
-    scene_light.exponent = world_light.exponent;
-    scene_light.position[0] = world_light.origin.x;
-    scene_light.position[1] = world_light.origin.y;
-    scene_light.position[2] = world_light.origin.z;
-    scene_light.constant_attn = world_light.constant_attn;
 
     Vector direction = world_light.normal;
     if (direction.LengthSqr() > 1e-12f)
@@ -157,8 +122,6 @@ SceneLight ConvertWorldLight(dworldlight_t const& world_light)
     scene_light.direction[0] = direction.x;
     scene_light.direction[1] = direction.y;
     scene_light.direction[2] = direction.z;
-    scene_light.linear_attn = world_light.linear_attn;
-    scene_light.quadratic_attn = world_light.quadratic_attn;
     return scene_light;
 }
 }
@@ -192,12 +155,10 @@ void SourceLightAdapter::LoadWorldLights(char const* level_name, RenderScene& io
 
     for (dworldlight_t const& world_light : world_lights)
     {
-        SceneLight scene_light = ConvertWorldLight(world_light);
-        if (scene_light.type == UINT32_MAX)
-        {
+        if (world_light.type != emit_skylight)
             continue;
-        }
-
-        io_scene.lights.Append(scene_light);
+        io_scene.lights.Append(ConvertWorldLight(world_light));
+        if (io_scene.lights.Size() == RenderScene::kMaxShadowmaps)
+            break;
     }
 }
