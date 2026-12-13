@@ -39,6 +39,7 @@ struct VSInput
     float4 bone_weights : BLENDWEIGHT;
     uint4 bone_indices : BLENDINDICES;
     float blend_weight : TEXCOORD2;
+    float4 tangent : TANGENT;
 };
 
 struct VSOutput
@@ -58,6 +59,7 @@ struct VSOutput
     nointerpolation uint ambient_cube_offset : TEXCOORD10;
     nointerpolation float4 modulation : TEXCOORD11;
     nointerpolation uint local_cubemap : TEXCOORD12;
+    float4 tangent : TEXCOORD13;
 };
 
 float3 VertexShaderAmbientLight(const float3 worldNormal, uint ambient_cube_offset)
@@ -83,11 +85,13 @@ VSOutput main(VSInput input, uint vertex_id : SV_VertexID)
 
     float3 world_position_xyz;
     float3 world_normal;
+    float3 world_tangent;
     bool is_skinned = instance_data.bone_count > 0 && instance_data.bone_offset != 0xFFFFFFFFu;
     if (is_skinned)
     {
         world_position_xyz = float3(0.0f, 0.0f, 0.0f);
         world_normal = float3(0.0f, 0.0f, 0.0f);
+        world_tangent = float3(0.0f, 0.0f, 0.0f);
         [unroll]
         for (uint influence_index = 0; influence_index < 4; ++influence_index)
         {
@@ -106,6 +110,7 @@ VSOutput main(VSInput input, uint vertex_id : SV_VertexID)
             float4x4 bone_matrix = g_scene_bones[instance_data.bone_offset + bone_index];
             world_position_xyz += mul(float4(input.position, 1.0f), bone_matrix).xyz * bone_weight;
             world_normal += mul(input.normal, (float3x3)bone_matrix) * bone_weight;
+            world_tangent += mul(input.tangent.xyz, (float3x3)bone_matrix) * bone_weight;
         }
     }
     else
@@ -114,6 +119,7 @@ VSOutput main(VSInput input, uint vertex_id : SV_VertexID)
         float4 static_world_position = mul(float4(input.position, 1.0f), model);
         world_position_xyz = static_world_position.xyz;
         world_normal = mul(input.normal, (float3x3)model);
+        world_tangent = mul(input.tangent.xyz, (float3x3)model);
     }
 
     float4 world_position = float4(world_position_xyz, 1.0f);
@@ -122,6 +128,8 @@ VSOutput main(VSInput input, uint vertex_id : SV_VertexID)
     output.position = output.curr_clip_position;
     output.position.xy += g_jitter_ndc * output.position.w;
     output.normal = normalize(world_normal);
+    // SkinPositionNormalAndTangentSpace leaves the tangent unnormalized.
+    output.tangent = float4(world_tangent, input.tangent.w);
     output.world_position = world_position_xyz;
     output.texcoord = input.texcoord;
     output.lightmap_texcoord = input.lightmap_texcoord;

@@ -15,6 +15,7 @@ struct PSInput
     nointerpolation uint ambient_cube_offset : TEXCOORD10;
     nointerpolation float4 modulation : TEXCOORD11;
     nointerpolation uint local_cubemap : TEXCOORD12;
+    float4 tangent : TEXCOORD13;
 };
 
 static const uint RENDER_NEW_MAX_TEXTURES = 2048;
@@ -456,7 +457,21 @@ float4 ShadeSurface(PSInput input, bool translucent_pass, bool front_face)
             float2 bump_y = float2(dot(material.bump_transform[0].xy, uv_y), dot(material.bump_transform[1].xy, uv_y));
             float3 tangent;
             float3 bitangent;
-            if (BuildTangentFrame(normal, position_x, position_y, bump_x, bump_y, tangent, bitangent))
+            bool has_frame;
+            [branch]
+            if (input.tangent.w != 0.0f)
+            {
+                // VertexLitGeneric bump: studiomdl's tangent S is not always orthogonal to the
+                // normal, and the binormal is cross(N, S) * w (vertexlit_and_unlit_generic_bump_ps2x).
+                tangent = input.tangent.xyz;
+                bitangent = cross(input.normal, tangent) * input.tangent.w;
+                has_frame = true;
+            }
+            else
+            {
+                has_frame = BuildTangentFrame(normal, position_x, position_y, bump_x, bump_y, tangent, bitangent);
+            }
+            if (has_frame)
             {
                 envmap_normal = tangent * raw_tangent_normal.x + bitangent * raw_tangent_normal.y
                     + input.normal * raw_tangent_normal.z;

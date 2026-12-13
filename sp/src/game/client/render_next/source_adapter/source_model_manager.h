@@ -40,6 +40,7 @@ private:
         uint32_t lod;
         std::vector<uint32_t> group_sizes;
         bool ambient_boost; // STUDIOHDR_FLAGS_AMBIENT_BOOST
+        bool uses_bumpmapping; // STUDIOHDR_FLAGS_USES_BUMPMAPPING
     };
 
     static bool AppendInstanceRanges(std::vector<ModelMeshRange> const& cached_instances, int body,

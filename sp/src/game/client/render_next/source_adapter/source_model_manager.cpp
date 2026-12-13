@@ -526,7 +526,9 @@ bool SourceModelManager::AppendInstanceRanges(std::vector<ModelMeshRange> const&
     // Filter the directory by LOD before selecting the active bodygroup.
     std::vector<HardwareVerts::MeshHeader_t> groups;
     CUtlBuffer vhv(0, 0, CUtlBuffer::READ_ONLY);
-    if (prop && !(prop->flags & STATIC_PROP_NO_PER_VERTEX_LIGHTING))
+    // CModelRender::DrawModel: a static prop that uses bump mapping (a $bumpmap or $phong material)
+    // ignores its baked color mesh and is lit from the lighting cache like a dynamic model.
+    if (prop && !(prop->flags & STATIC_PROP_NO_PER_VERTEX_LIGHTING) && !cached_instances.front().uses_bumpmapping)
     {
         bool hdr = g_pMaterialSystemHardwareConfig->GetHDRType() != HDR_TYPE_NONE;
         char filename[64];
@@ -696,6 +698,14 @@ bool SourceModelManager::AppendLoadedModelGeometry(char const* model_name, int s
                         Vertex vertex = MakeStudioMeshVertex(*mesh_vertex_data->Position(index),
                             *mesh_vertex_data->Normal(index), *mesh_vertex_data->Texcoord(index),
                             fallback_lightmap_u, fallback_lightmap_v);
+                        if (mesh_vertex_data->HasTangentData())
+                        {
+                            Vector4D const& tangent = *mesh_vertex_data->TangentS(index);
+                            vertex.tangent[0] = tangent.x;
+                            vertex.tangent[1] = tangent.y;
+                            vertex.tangent[2] = tangent.z;
+                            vertex.tangent[3] = tangent.w < 0.0f ? -1.0f : 1.0f;
+                        }
                         FillStudioBoneData(*mesh_vertex_data->BoneWeights(index), vertex);
                         mesh_vertices.push_back(vertex);
                     }
@@ -739,7 +749,8 @@ bool SourceModelManager::AppendLoadedModelGeometry(char const* model_name, int s
                 instance.is_visible = RenderInstance::kVisible;
                 out_cached_instances.push_back({instance, body_part->base, body_part->nummodels, model_index,
                     static_cast<uint32_t>(studio_hdr->checksum), static_cast<uint32_t>(lod_index), std::move(group_sizes),
-                    (studio_hdr->flags & STUDIOHDR_FLAGS_AMBIENT_BOOST) != 0});
+                    (studio_hdr->flags & STUDIOHDR_FLAGS_AMBIENT_BOOST) != 0,
+                    (studio_hdr->flags & STUDIOHDR_FLAGS_USES_BUMPMAPPING) != 0});
             }
         }
     }

@@ -26,6 +26,9 @@ struct Vertex
     float bone_weights[4] = {};
     uint32_t bone_indices[4] = {};
     float blend_weight = 0.0f;
+    // Studio models: studiomdl's tangent S and binormal sign (w). w = 0 builds the frame from
+    // texture-space derivatives in the pixel shader.
+    float tangent[4] = {};
 };
 
 struct MeshSourceRange
