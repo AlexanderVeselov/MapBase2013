@@ -35,6 +35,12 @@ void DrawSceneTask::Initialize(gpu::DevicePtr const& device, gpu::BufferPtr cons
         pipeline_desc.color_blend_attachments[1].color_write_mask = gpu::kColorWriteNone;
     }
     pipeline_ = device->CreateGraphicsPipeline(pipeline_desc);
+    if (pass_type_ == PassType::kOpaque)
+    {
+        gpu::GraphicsPipelineDesc nocull_desc = pipeline_desc;
+        nocull_desc.cull_mode = gpu::CullMode::kNone;
+        nocull_pipeline_ = device->CreateGraphicsPipeline(nocull_desc);
+    }
     if (pass_type_ == PassType::kTranslucent)
     {
         pipeline_desc.color_blend_attachments[0].dst_color_blend_factor = gpu::BlendFactor::kOne;
@@ -174,6 +180,7 @@ void DrawSceneTask::Execute(RenderTaskContext& context)
     struct TransparentDraw { uint32_t index; float depth; };
     std::vector<TransparentDraw> transparent_draws;
     std::vector<uint32_t> decal_draws;
+    bool nocull_bound = false;
     for (uint32_t instance_index = 0; instance_index < context.scene.instances.Size(); ++instance_index)
     {
         RenderInstance const& instance = context.scene.instances[instance_index];
@@ -194,7 +201,17 @@ void DrawSceneTask::Execute(RenderTaskContext& context)
         if (pass_type_ == PassType::kOpaque)
         {
             if (opaque)
+            {
+                // Source disables culling for $nocull materials (e.g. foliage cards).
+                bool const nocull = (material.flags & Material::kNoCull) != 0;
+                if (nocull != nocull_bound)
+                {
+                    commands.BindPipeline(nocull ? nocull_pipeline_ : pipeline_);
+                    commands.BindDescriptorSet(descriptor_set_);
+                    nocull_bound = nocull;
+                }
                 draw_instance(instance_index);
+            }
             continue;
         }
 

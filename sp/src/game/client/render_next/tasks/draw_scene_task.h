@@ -25,6 +25,7 @@ public:
 private:
     PassType pass_type_ = PassType::kOpaque;
     gpu::GraphicsPipelinePtr pipeline_;
+    gpu::GraphicsPipelinePtr nocull_pipeline_;
     gpu::GraphicsPipelinePtr additive_pipeline_;
     gpu::GraphicsPipelinePtr decal_pipeline_;
     gpu::GraphicsPipelinePtr decal_additive_pipeline_;
