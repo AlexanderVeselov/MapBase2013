@@ -387,25 +387,34 @@ uint32_t AppendLightingBlock(Vector const (&cube)[6], dworldlight_t const* const
     {
         dworldlight_t const& light = *lights[light_index];
         Vector const& color = colors[light_index];
-        // WorldLightToMaterialLight: surfaces are 180 degree spotlights with a cosine falloff.
+        // WorldLightToMaterialLight: surfaces are 180 degree spotlights.
         float type = light.type == emit_skylight ? 2.0f : (light.type == emit_point ? 0.0f : 1.0f);
         float atten0 = light.constant_attn, atten1 = light.linear_attn, atten2 = light.quadratic_attn;
-        float theta_dot = 1.0f, phi_dot = 0.0f, falloff = 1.0f;
+        float theta = 0.0f, phi = 0.0f, falloff = 1.0f;
         if (light.type == emit_surface)
         {
             atten0 = 0.0f;
             atten1 = 0.0f;
             atten2 = 1.0f;
+            theta = phi = float(M_PI);
         }
         else if (light.type == emit_spotlight)
         {
-            theta_dot = light.stopdot;
-            phi_dot = light.stopdot2;
+            theta = 2.0f * acosf(light.stopdot);
+            phi = 2.0f * acosf(light.stopdot2);
             falloff = light.exponent != 0.0f ? light.exponent : 1.0f;
         }
         if (atten0 == 0.0f && atten1 == 0.0f && atten2 == 0.0f)
             atten0 = 1.0f;
-        float spot_scale = theta_dot != phi_dot ? 1.0f / (theta_dot - phi_dot) : 1.0f;
+        // CShaderAPIDx8::SetLight keeps theta 1e-3 inside phi, and CommitVertexShaderLighting packs
+        // stopdot, stopdot2 and 1 / (stopdot - stopdot2). A surface light's cone is then a step at
+        // 90 degrees, not a cosine falloff.
+        phi = (std::min)(phi, float(M_PI));
+        if (theta - phi > -1e-3f)
+            theta = phi - 1e-3f;
+        float const theta_dot = cosf(theta * 0.5f);
+        float const phi_dot = cosf(phi * 0.5f);
+        float const spot_scale = theta_dot > phi_dot ? 1.0f / (theta_dot - phi_dot) : 0.0f;
         AppendFloat4(out, color.x, color.y, color.z, type);
         AppendFloat4(out, light.origin.x, light.origin.y, light.origin.z, falloff);
         AppendFloat4(out, light.normal.x, light.normal.y, light.normal.z, phi_dot);
