@@ -189,15 +189,20 @@ void ResolveMaterialProperties(IMaterial* material, Material& out_material)
     if (auto* value = DefinedMaterialVar(material, "$invertphongmask"); value && value->GetIntValue())
         out_material.flags |= Material::kInvertPhongMask;
 
-    if (material->GetMaterialVarFlag(MATERIAL_VAR_ADDITIVE))
-        out_material.blend = Material::kAdditive;
-    else if (material->GetMaterialVarFlag(MATERIAL_VAR_TRANSLUCENT) || (!out_material.alpha_test && material->IsTranslucent()))
-        out_material.blend = Material::kTranslucent;
-
     bool found = false;
     IMaterialVar* alpha = material->FindVar("$alpha", &found, false);
     if (found && alpha && alpha->IsDefined())
         out_material.opacity = alpha->GetFloatValue();
+
+    // CBaseVSShader::EvaluateBlendRequirements: texture alpha blends only without $alphatest, so an
+    // alpha-tested $translucent material (e.g. trainstation_column001) draws opaque with depth writes
+    // and culling. $alpha below 1 and vertex alpha still blend.
+    if (material->GetMaterialVarFlag(MATERIAL_VAR_ADDITIVE))
+        out_material.blend = Material::kAdditive;
+    else if (out_material.alpha_test
+        ? out_material.opacity < 1.0f || material->GetMaterialVarFlag(MATERIAL_VAR_VERTEXALPHA)
+        : material->GetMaterialVarFlag(MATERIAL_VAR_TRANSLUCENT) || material->IsTranslucent())
+        out_material.blend = Material::kTranslucent;
     if (auto* alpha2 = DefinedMaterialVar(material, "$alpha2"); alpha2 && alpha2->GetFloatValue() > 0.0f)
         out_material.opacity *= alpha2->GetFloatValue();
 
