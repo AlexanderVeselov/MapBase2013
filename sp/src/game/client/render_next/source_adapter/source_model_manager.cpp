@@ -198,6 +198,45 @@ float WorldLightRatio(dworldlight_t const& light, Vector const& point, Vector& o
     return ratio;
 }
 
+// Distance (squared) beyond which a light adds less than one LinearToLightmap step (1/1024,
+// with headroom for bright light styles); such lights never matter and are skipped untraced.
+std::vector<float> const& WorldLightRangesSquared(std::vector<dworldlight_t> const& lights)
+{
+    static std::vector<float> ranges;
+    static dworldlight_t const* cached_data = nullptr;
+    static size_t cached_count = 0;
+    if (cached_data == lights.data() && cached_count == lights.size())
+        return ranges;
+    cached_data = lights.data();
+    cached_count = lights.size();
+    ranges.assign(lights.size(), FLT_MAX);
+    for (size_t i = 0; i < lights.size(); ++i)
+    {
+        dworldlight_t const& light = lights[i];
+        float peak = (std::max)(light.intensity.x, (std::max)(light.intensity.y, light.intensity.z));
+        float limit = peak * 2.0f * 1024.0f; // falloff denominator where the light drops below 1/1024
+        float distance = FLT_MAX;
+        if (light.type == emit_surface)
+            distance = sqrtf(limit);
+        else if (light.type == emit_point || light.type == emit_spotlight)
+        {
+            float c = light.constant_attn, l = light.linear_attn, q = light.quadratic_attn;
+            if (c == 0.0f && l == 0.0f && q == 0.0f)
+                c = 1.0f;
+            if (limit <= c)
+                distance = 0.0f;
+            else if (q > 0.0f)
+                distance = (-l + sqrtf(l * l + 4.0f * q * (limit - c))) / (2.0f * q);
+            else if (l > 0.0f)
+                distance = (limit - c) / l;
+        }
+        if (light.radius > 0.0f && (light.type == emit_surface || light.type == emit_point || light.type == emit_spotlight))
+            distance = (std::min)(distance, light.radius);
+        ranges[i] = distance >= 1e18f ? FLT_MAX : distance * distance;
+    }
+    return ranges;
+}
+
 bool WorldLightVisible(Vector const& point, Vector const& light_origin)
 {
     CTraceFilterWorldOnly world_only;
@@ -247,11 +286,23 @@ uint32_t AppendAmbientCube(Vector const& world_position, RenderScene& io_scene, 
 
         bool const shadowed_sun = !io_scene.shadowmap_textures.empty();
         std::vector<LocalLightCandidate> candidates;
-        for (dworldlight_t const& light : GetSourceWorldLights())
+        std::vector<dworldlight_t> const& world_lights = GetSourceWorldLights();
+        std::vector<float> const& ranges_squared = WorldLightRangesSquared(world_lights);
+        for (size_t light_index = 0; light_index < world_lights.size(); ++light_index)
         {
+            dworldlight_t const& light = world_lights[light_index];
             if (light.type != emit_point && light.type != emit_spotlight && light.type != emit_surface
                 && light.type != emit_skylight)
                 continue;
+            if (light.type != emit_skylight)
+            {
+                Vector nearest = world_position;
+                if (bounds_min && bounds_max)
+                    for (int axis = 0; axis < 3; ++axis)
+                        nearest[axis] = clamp(light.origin[axis], (*bounds_min)[axis], (*bounds_max)[axis]);
+                if (nearest.DistToSqr(light.origin) > ranges_squared[light_index])
+                    continue;
+            }
             float style = light.style == 0 ? 1.0f : engine->LightStyleValue(light.style);
             if (style <= 0.0f)
                 continue;
@@ -281,7 +332,7 @@ uint32_t AppendAmbientCube(Vector const& world_position, RenderScene& io_scene, 
                 Vector unused;
                 rank_ratio = (std::max)(rank_ratio, WorldLightRatio(light, closest, unused));
             }
-            if (rank_ratio <= 0.0f && point_ratio <= 0.0f)
+            if (rank_ratio * VectorMaximum(candidate.color) < 1.0f / 1024.0f)
                 continue;
             candidate.rank = rank_ratio * (candidate.color.x + candidate.color.y + candidate.color.z);
             candidates.push_back(candidate);
@@ -290,13 +341,18 @@ uint32_t AppendAmbientCube(Vector const& world_position, RenderScene& io_scene, 
         std::sort(candidates.begin(), candidates.end(),
             [](LocalLightCandidate const& a, LocalLightCandidate const& b) { return a.rank > b.rank; });
         int const max_lights = (std::min)(r_worldlights.IsValid() ? r_worldlights.GetInt() : 4, 4);
+        // Occluded candidates are skipped; bound the visibility traces per model so a room full of
+        // lights behind walls stays cheap. The rest stay folded in the engine's cube.
+        constexpr int kMaxVisibilityTests = 12;
+        int visibility_tests = 0;
         for (LocalLightCandidate& candidate : candidates)
         {
             dworldlight_t const& light = *candidate.light;
             bool const sky = light.type == emit_skylight;
             bool const selectable = candidate.selectable;
-            if (selectable && int(selected.size()) >= max_lights)
+            if (selectable && (int(selected.size()) >= max_lights || visibility_tests >= kMaxVisibilityTests))
                 break;
+            ++visibility_tests;
             bool const origin_sees = sky ? SkyVisible(world_position, candidate.direction)
                 : WorldLightVisible(world_position, light.origin);
             bool const visible = origin_sees
