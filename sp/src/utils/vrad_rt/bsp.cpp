@@ -76,7 +76,23 @@ std::vector<Color> Pack(Layout const& layout, Bsp const& bsp, std::vector<Lighti
     std::vector<Color> pixels(layout.colors);
     for (auto const& chart : layout.charts)
     {
-        size_t start = bsp.faces[chart.face].lightOffset / 4;
+        auto const& face = bsp.faces[chart.face];
+        size_t start = face.lightOffset / 4;
+        // Keep switchable lights separate from the rebaked static layer. Source
+        // stores the per-style averages backwards immediately before lightofs.
+        if (face.styles[1] != 255 && mode != Mode::Indirect)
+        {
+            auto const& lump = bsp.header.lumps[bsp.hdr ? HdrLightData : LightData];
+            auto source = bsp.bytes.data() + lump.offset;
+            size_t stride = chart.count * chart.directions;
+            for (size_t s = 1; s < 4 && face.styles[s] != 255; ++s)
+            {
+                size_t offset = start + s * stride;
+                std::memcpy(&pixels[offset], source + offset * sizeof(Color), stride * sizeof(Color));
+                size_t avg = start - 1 - s;
+                std::memcpy(&pixels[avg], source + avg * sizeof(Color), sizeof(Color));
+            }
+        }
         Vec average{};
         for (size_t j = 0; j < chart.count * chart.directions; ++j)
         {

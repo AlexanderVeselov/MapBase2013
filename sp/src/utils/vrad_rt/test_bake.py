@@ -308,6 +308,38 @@ with tempfile.TemporaryDirectory() as temp:
             assert payload == [lump(direct,8), bytes(len(local)), local, no_sun][mode]
     run(dual_path, root/'rejected.bsp', fails=True)
 
+    # Game launch profile: just the active layout, never overwrite a shipped pair.
+    for kind in ('ldr', 'hdr'):
+        cache = root/'cache with spaces'/kind
+        subprocess.run([EXE, 'bake', dual_path, '--dir', cache, '--layout', kind,
+                        '--sidecar', 'none', '--bounces', '0'], check=True)
+        tag = '.hdr' if kind == 'hdr' else ''
+        assert sorted(p.name for p in cache.iterdir()) == [
+            f'dual.nosun{tag}.lmp', f'dual.rt{tag}.lmp']
+        for p in cache.iterdir():
+            assert p.read_bytes() == (root/p.name).read_bytes()
+
+    # Add a second style to the first face and an extra switched light.
+    # It must not be baked into the static pass or lost from either CSM layer.
+    faces = bytearray(lump(direct, 7))
+    faces[17] = 32
+    struct.pack_into('<i', faces, 20, 8)
+    struct.pack_into('<i', faces, 56+20, 212)
+    replace_lump(7, faces)
+    switch_avg = bytes([12, 13, 14, 0])
+    switch_pixels = bytes([22, 23, 24, 0]) * 25
+    replace_lump(8, switch_avg + bytes(104) + switch_pixels + bytes(324))
+    switched = bytearray(lump(direct, 15)[:88])
+    struct.pack_into('<i', switched, 44, 32)
+    replace_lump(15, lump(direct, 15) + switched)
+    styled = root/'styled.bsp'
+    styled.write_bytes(dual)
+    subprocess.run([EXE, 'bake', styled, '--layout', 'ldr', '--sidecar', 'none', '--bounces', '0'], check=True)
+    for suffix, static in [('rt', lump(direct, 8)), ('nosun', no_sun)]:
+        result = styled.with_suffix('.'+suffix+'.lmp').read_bytes()[32:]
+        assert result == switch_avg + static[:104] + switch_pixels + static[104:]
+    assert styled.read_bytes() == dual
+
     full = run(src, dest, "--rays", "64")
     indirect, partial = sidecar(dest, 1), sidecar(dest, 2)
     assert rgb(indirect, 12)[1] > 0  # green light reflected from wall

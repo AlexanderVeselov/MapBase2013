@@ -1,0 +1,174 @@
+#include "lightmap_baker.h"
+#include "rt_lightmaps.h"
+
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <filesystem>
+#include <fstream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include "tier0/dbg.h"
+
+namespace
+{
+namespace fs = std::filesystem;
+
+// Resolve only the installed tool next to this client.dll. No map-provided
+// names, search paths or shell expansion participate in launching a process.
+fs::path BakerPath()
+{
+    HMODULE client = nullptr;
+    wchar_t path[MAX_PATH];
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            reinterpret_cast<LPCWSTR>(&BakerPath), &client))
+        throw std::runtime_error("Cannot locate client module");
+    DWORD n = GetModuleFileNameW(client, path, MAX_PATH);
+    if (!n || n >= MAX_PATH)
+        throw std::runtime_error("Cannot resolve client path");
+    return fs::path(path).parent_path() / "vrad_rt" / "vrad_rt.exe";
+}
+
+void RunBaker(fs::path const& game, fs::path const& input, bool hdr)
+{
+    auto exe = BakerPath();
+    std::wstring args = L"\"" + exe.wstring() + L"\" bake \"" + input.filename().wstring()
+        + L"\" --game \"" + game.wstring() + L"\" --layout " + (hdr ? L"hdr" : L"ldr")
+        + L" --sidecar none --log \"" + input.stem().wstring() + L".log\"";
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION process{};
+    if (!CreateProcessW(exe.c_str(), args.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr,
+            input.parent_path().c_str(), &startup, &process))
+        throw std::system_error(GetLastError(), std::system_category(), "Cannot start bin/vrad_rt/vrad_rt.exe");
+    CloseHandle(process.hThread);
+
+    // Stay synchronous during level loading. Pump paint messages without
+    // running input, console commands or another engine frame recursively.
+    DWORD wait;
+    ULONGLONG started = GetTickCount64();
+    ULONGLONG next_notice = 15000;
+    while ((wait = WaitForSingleObjectEx(process.hProcess, 100, FALSE)) == WAIT_TIMEOUT)
+    {
+        MSG msg;
+        if (PeekMessageW(&msg, nullptr, WM_PAINT, WM_PAINT, PM_REMOVE))
+        {
+            if (msg.message == WM_QUIT)
+            {
+                PostQuitMessage(int(msg.wParam));
+                break;
+            }
+            DispatchMessageW(&msg);
+        }
+        auto elapsed = GetTickCount64() - started;
+        if (elapsed >= next_notice)
+        {
+            Msg("RenderNext lightmaps: waiting for vrad_rt (%u s)...\n", unsigned(elapsed / 1000));
+            next_notice += 15000;
+        }
+        if (elapsed > 30 * 60 * 1000)
+            break;
+    }
+    DWORD code = 1;
+    if (wait != WAIT_OBJECT_0)
+    {
+        TerminateProcess(process.hProcess, 1);
+        WaitForSingleObjectEx(process.hProcess, 5000, FALSE);
+    }
+    else
+        GetExitCodeProcess(process.hProcess, &code);
+    CloseHandle(process.hProcess);
+    if (wait != WAIT_OBJECT_0)
+        throw std::runtime_error("Cancelled, timed out or failed waiting for vrad_rt");
+    if (code != 0)
+        throw std::runtime_error("vrad_rt failed (" + std::to_string(code) + "), see "
+            + fs::path(input).replace_extension(".log").string());
+}
+
+struct BakeFiles
+{
+    fs::path input;
+    fs::path full, no_sun;
+
+    BakeFiles(fs::path const& base, bool hdr)
+        : input(base.string() + ".bsp"),
+          full(base.string() + rtlight::Suffix(rtlight::Mode::Full, hdr)),
+          no_sun(base.string() + rtlight::Suffix(rtlight::Mode::NoSun, hdr)) {}
+};
+}
+
+bool LoadOrBakeSunLightmaps(char const* game_dir, uint64_t hash, bool hdr, void const* bsp, size_t bsp_size,
+    size_t bytes, void* full, void* no_sun, bool allow_bake)
+try
+{
+    if (!game_dir || !*game_dir || !bytes)
+        return false;
+    fs::path game = fs::absolute(game_dir).lexically_normal();
+    if (game.filename().empty()) game = game.parent_path();
+    auto cache = game / "rendernext" / "lightmaps" / "v1";
+    auto key = std::to_string(hash);
+    BakeFiles cached(cache / key, hdr);
+    auto load = [&](fs::path const& path, rtlight::Mode mode, void* target)
+    {
+        std::ifstream in(path, std::ios::binary | std::ios::ate);
+        if (!in || in.tellg() != std::streamoff(sizeof(rtlight::Header) + bytes))
+            return false;
+        std::vector<char> data(sizeof(rtlight::Header) + bytes);
+        in.seekg(0);
+        return in.read(data.data(), data.size()) &&
+            rtlight::Load(data.data(), data.size(), rtlight::FileMode(mode, hdr), hash, target, bytes);
+    };
+    auto pair = [&](BakeFiles const& files)
+    {
+        return load(files.no_sun, rtlight::Mode::NoSun, no_sun) && load(files.full, rtlight::Mode::Full, full);
+    };
+    if (pair(cached))
+    {
+        Msg("RenderNext lightmaps: cached %s pair %s\n", hdr ? "HDR" : "LDR", key.c_str());
+        return true;
+    }
+    if (!allow_bake)
+        return false;
+
+    fs::create_directories(cache);
+    // Snapshot the exact bytes Source resolved, including maps mounted from
+    // packages. Never pass the original BSP or manual sidecars to the writer.
+    BakeFiles job(cache / (key + "-" + std::to_string(GetCurrentProcessId())), hdr);
+    struct Cleanup
+    {
+        BakeFiles const& files;
+        ~Cleanup()
+        {
+            std::error_code ec;
+            fs::remove(files.input, ec);
+            fs::remove(files.full, ec);
+            fs::remove(files.no_sun, ec);
+        }
+    } cleanup{job};
+    std::ofstream out(job.input, std::ios::binary);
+    out.write(static_cast<char const*>(bsp), bsp_size);
+    out.close();
+    if (!out)
+        throw std::runtime_error("Cannot write BSP snapshot");
+    ULONGLONG start = GetTickCount64();
+    Msg("RenderNext lightmaps: starting vrad_rt (%s), waiting for DXR bake...\n", hdr ? "HDR" : "LDR");
+    RunBaker(game, job.input, hdr);
+    if (!pair(job))
+        throw std::runtime_error("Invalid vrad_rt output");
+    std::error_code ec;
+    fs::rename(job.no_sun, cached.no_sun, ec);
+    if (!ec) fs::rename(job.full, cached.full, ec);
+    if (ec)
+        Warning("RenderNext lightmaps: failed to cache pair, using result for this session.\n");
+    fs::remove(fs::path(job.input).replace_extension(".log"), ec);
+    Msg("RenderNext lightmaps: validated %s pair %s in %.1f s\n", hdr ? "HDR" : "LDR", key.c_str(),
+        (GetTickCount64() - start) / 1000.0);
+    return true;
+}
+catch (std::exception const& error)
+{
+    Warning("RenderNext lightmaps: %s. Keeping baked light.\n", error.what());
+    return false;
+}

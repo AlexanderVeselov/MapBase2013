@@ -192,17 +192,21 @@ Vertex AtLuxel(Mesh const& mesh, Vec uv)
         auto& c = mesh.vertices[tri[2]];
         Vec u = b.uv - a.uv, v = c.uv - a.uv, delta = uv - a.uv;
         float det = Cross(u, v).z;
-        if (std::abs(det) < 1e-10f)
-            continue;
-        float s = Cross(delta, v).z / det, t = Cross(u, delta).z / det;
-        if (s >= -1e-5f && t >= -1e-5f && s + t <= 1.00001f)
-            return {a.p * (1 - s - t) + b.p * s + c.p * t, uv, Normal(a.n * (1 - s - t) + b.n * s + c.n * t)};
+        if (std::abs(det) >= 1e-10f)
+        {
+            float s = Cross(delta, v).z / det, t = Cross(u, delta).z / det;
+            if (s >= -1e-5f && t >= -1e-5f && s + t <= 1.00001f)
+                return {a.p * (1 - s - t) + b.p * s + c.p * t, uv, Normal(a.n * (1 - s - t) + b.n * s + c.n * t)};
+        }
+        // Sliver faces can collapse to a line in lightmap space. Their edges
+        // still define a valid nearest sample even without a triangle inverse.
         for (int j = 0; j < 3; ++j)
         {
             auto& p = mesh.vertices[tri[j]];
             auto& q = mesh.vertices[tri[(j + 1) % 3]];
             Vec edge = q.uv - p.uv;
-            float k = std::clamp(Dot(uv - p.uv, edge) / Dot(edge, edge), 0.f, 1.f);
+            float len2 = Dot(edge, edge);
+            float k = len2 > 0 ? std::clamp(Dot(uv - p.uv, edge) / len2, 0.f, 1.f) : .5f;
             Vec offset = uv - p.uv - edge * k;
             if (Dot(offset, offset) < closest)
             {
@@ -253,9 +257,11 @@ void AddChart(Layout& layout, Scene& scene, Mesh const& mesh, Face& f, size_t in
     layout.charts.push_back({index, scene.samples.size(), count, directions});
     if (external)
     {
-        Check(f.styles[0] == 0 && f.styles[1] == 255, "Only single static style 0 is supported");
-        Check(f.lightOffset >= 4 && f.lightOffset % 4 == 0 &&
-            size_t(f.lightOffset / 4) + count * directions <= layout.colors, "Invalid source lightmap range");
+        Check(f.styles[0] == 0, "Expected static light style in slot 0");
+        int styles = 1;
+        while (styles < 4 && f.styles[styles] != 255) ++styles;
+        Check(f.lightOffset >= 4 * styles && f.lightOffset % 4 == 0 &&
+            size_t(f.lightOffset / 4) + count * directions * styles <= layout.colors, "Invalid source lightmap range");
     }
     else
     {
@@ -312,7 +318,8 @@ Layout BuildScene(Bsp& bsp, Scene& scene, bool external)
         // WORLDLIGHTS preserves VRAD's .rad emitters, attenuation and HDR intensity.
         for (auto const& w : bsp.Read<WorldLight>(bsp.hdr ? HdrWorldLights : WorldLights))
         {
-            Check(w.style == 0, "Only static world lights are supported");
+            // Switched lights already have separate layers in the original lump.
+            if (w.style != 0) continue;
             Check(w.type >= Emitter && w.type <= Sky && w.type != 4, "Unsupported world light");
             scene.lights.push_back({w.origin, LightType(w.type), w.intensity * 255.f, w.radius,
                 w.direction, w.inner, w.attenuation, w.outer, w.exponent});
@@ -332,7 +339,8 @@ Layout BuildScene(Bsp& bsp, Scene& scene, bool external)
     if (external)
     {
         auto const& lump = bsp.header.lumps[bsp.hdr ? HdrLightData : LightData];
-        Check(!lump.compressed && lump.length % 4 == 0 && lump.length <= 0x1000000,
+        // Existing PC maps (e.g. d1_canals_10) can exceed VBSP's 16 MiB writer limit.
+        Check(!lump.compressed && lump.length % 4 == 0 && lump.length <= 64 * 1024 * 1024,
             "Invalid source lighting layout");
         layout.colors = lump.length / 4;
     }

@@ -134,6 +134,7 @@ struct Scene
 
 struct Options
 {
+    enum class Layers { All, Ldr, Hdr } layers = Layers::All;
     fs::path input, output;
     fs::path directory, game;
     bool external = false;

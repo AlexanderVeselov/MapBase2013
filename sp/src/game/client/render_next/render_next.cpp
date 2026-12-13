@@ -39,7 +39,7 @@
 ConVar r_dynamic_shadows("r_dynamic_shadows", "0", FCVAR_ARCHIVE,
     "RenderNext: replace baked direct sun with cascaded shadows (requires RT and NoSun lightmaps).",
     true, 0.0f, true, 1.0f);
-static ConVar r_rendernext("r_rendernext", "1", 0,
+ConVar r_rendernext("r_rendernext", "1", 0,
     "Use RenderNext for the main view. Set to 0 to compare against the original Source renderer.");
 static ConVar r_rendernext_taa("r_rendernext_taa", "1", FCVAR_ARCHIVE,
     "Enable RenderNext temporal anti-aliasing (sub-pixel projection jitter and history resolve).", true, 0.0f, true, 1.0f);
@@ -294,7 +294,7 @@ bool RenderImpl::RenderView(CViewSetup const& view_setup, float fog_max_density,
             taa_task_.ResetHistory(backend_);
         }
 
-        if (RefreshLightmapAtlas(scene_.lightmap_atlas))
+        if (RefreshLightmapAtlas(scene_.lightmap_atlas, scene_.no_sun_texture != nullptr))
         {
             EnsureRenderCommandBuffer(backend_);
             UploadLightmapPair(backend_.device, *backend_.cmd_buffer, backend_.image_layouts, scene_);

@@ -20,6 +20,11 @@ else()
     message(FATAL_ERROR "Unsupported SOURCE_SDK_GAME=${SOURCE_SDK_GAME}. Expected episodic or hl2.")
 endif()
 
+if(SOURCE_SDK_RENDER_NEXT)
+    list(APPEND CLIENT_GAME_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/render_next/lightmap_baker.cpp")
+    list(APPEND CLIENT_NO_PCH_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/render_next/lightmap_baker.cpp")
+endif()
+
 source_sdk_shared_library(client
     ${CLIENT_GAME_SOURCES}
 )
@@ -148,6 +153,35 @@ endif()
 
 if(SOURCE_SDK_RENDER_NEXT)
     target_compile_definitions(client PRIVATE SOURCE_SDK_RENDER_NEXT)
+    # Keep the x64 DXR tool and its DXC runtime isolated from the Win32 client.
+    # The nested build is incremental, including changes to bake.hlsl.
+    if(CMAKE_GENERATOR MATCHES "Visual Studio")
+        include(ExternalProject)
+        set(baker_build "${CMAKE_BINARY_DIR}/render_next_baker")
+        ExternalProject_Add(vrad_rt_host
+            SOURCE_DIR "${SOURCE_SDK_ROOT}/utils/vrad_rt"
+            BINARY_DIR "${baker_build}"
+            CMAKE_GENERATOR "${CMAKE_GENERATOR}"
+            CMAKE_GENERATOR_PLATFORM x64
+            CMAKE_ARGS -DBUILD_TESTING=OFF
+            BUILD_COMMAND "${CMAKE_COMMAND}" --build <BINARY_DIR> --config Release --target vrad_rt
+            BUILD_ALWAYS TRUE
+            INSTALL_COMMAND "")
+        set(baker_files "${baker_build}/Release/vrad_rt.exe" "${baker_build}/Release/bake.hlsl"
+            "${baker_build}/Release/dxcompiler.dll" "${baker_build}/Release/dxil.dll")
+        add_custom_target(stage_vrad_rt
+            COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:client>/vrad_rt"
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different ${baker_files} "$<TARGET_FILE_DIR:client>/vrad_rt"
+            VERBATIM)
+        if(SOURCE_SDK_COPY_GAME_DLLS)
+            add_custom_command(TARGET stage_vrad_rt POST_BUILD
+                COMMAND "${CMAKE_COMMAND}" -E make_directory "${SOURCE_SDK_GAME_DLL_OUTPUT_DIR}/vrad_rt"
+                COMMAND "${CMAKE_COMMAND}" -E copy_if_different ${baker_files} "${SOURCE_SDK_GAME_DLL_OUTPUT_DIR}/vrad_rt"
+                VERBATIM)
+        endif()
+        add_dependencies(stage_vrad_rt vrad_rt_host)
+        add_dependencies(client stage_vrad_rt)
+    endif()
     target_include_directories(client PRIVATE
         "${SOURCE_SDK_ROOT}/thirdparty/GpuApi/src/d3d12"
     )

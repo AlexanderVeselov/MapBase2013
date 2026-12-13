@@ -1,5 +1,8 @@
 #include "bsp_loader.h"
 #include "rt_lightmaps.h"
+#include "lightmap_baker.h"
+#include "cdll_int.h"
+#include "cdll_client_int.h"
 #include "convar.h"
 #include "decal_geometry.h"
 #include "render_scene.h"
@@ -26,6 +29,14 @@
 extern IMaterialSystemHardwareConfig* g_pMaterialSystemHardwareConfig;
 
 extern ConVar r_dynamic_shadows;
+extern ConVar r_rendernext;
+static ConVar r_dynamic_shadows_autobake("r_dynamic_shadows_autobake", "1", FCVAR_ARCHIVE,
+    "Wait for vrad_rt to build missing dynamic sun lightmaps and cache them for later loads.");
+
+static bool ShouldBakeSun()
+{
+    return r_rendernext.GetBool() && r_dynamic_shadows.GetBool() && r_dynamic_shadows_autobake.GetBool();
+}
 static ConVar r_rendernext_lightmaps("r_rendernext_lightmaps", "3", 0,
     "RenderNext world lighting: 0 BSP, 1 RT indirect, 2 RT indirect + local direct, 3 RT full.",
     true, 0.0f, true, 3.0f);
@@ -430,6 +441,7 @@ bool LoadBspLightingLumps(uint8_t const* file_data, size_t file_size, dheader_t 
         }
     }
     atlas.requested_mode = RequestedLightmaps();
+    atlas.autobake_requested = ShouldBakeSun();
     auto load = [&](rtlight::Mode mode, std::vector<ColorRGBExp32>& target)
     {
         std::string path = atlas.source_path.substr(0, atlas.source_path.rfind('.')) + rtlight::Suffix(mode, atlas.hdr);
@@ -448,16 +460,37 @@ bool LoadBspLightingLumps(uint8_t const* file_data, size_t file_size, dheader_t 
     if (atlas.requested_mode != 0)
     {
         auto mode = atlas.requested_mode == 3 ? rtlight::Mode::Full : static_cast<rtlight::Mode>(atlas.requested_mode);
-        if (load(mode, out_data.lighting))
+        bool const loaded = load(mode, out_data.lighting);
+        if (mode == rtlight::Mode::Full && !out_data.lighting.empty())
         {
-            if (mode == rtlight::Mode::Full)
+            // A manual pair always wins. Never mix a manually baked Full with
+            // an automatically generated NoSun (their indirect light may differ).
+            auto& no_sun = out_data.no_sun_lighting;
+            no_sun.resize(out_data.lighting.size());
+            if (loaded && load(rtlight::Mode::NoSun, no_sun))
+                return true;
+            bool bake = atlas.autobake_requested;
+            if (bake)
             {
-                out_data.no_sun_lighting.resize(out_data.lighting.size());
-                if (!load(rtlight::Mode::NoSun, out_data.no_sun_lighting))
-                    out_data.no_sun_lighting.clear();
+                std::vector<dworldlight_t> lights;
+                int lump = atlas.hdr ? LUMP_WORLDLIGHTS_HDR : LUMP_WORLDLIGHTS;
+                bake = ReadLump(file_data, file_size, header.lumps[lump], lights)
+                    && std::count_if(lights.begin(), lights.end(), [](dworldlight_t const& light) {
+                        return light.type == emit_skylight && light.normal.LengthSqr() >= 1e-10f;
+                    }) == 1 && std::none_of(lights.begin(), lights.end(), [](dworldlight_t const& light) {
+                        return light.type == emit_skylight && light.style != 0;
+                    });
+                if (!bake)
+                    Msg("RenderNext lightmaps: skipping automatic bake, need one sun in the active layout.\n");
             }
-            return true;
+            if ((!loaded || r_dynamic_shadows.GetBool()) && engine
+                && LoadOrBakeSunLightmaps(engine->GetGameDirectory(), atlas.source_hash, atlas.hdr,
+                    file_data, file_size, out_data.lighting.size() * sizeof(ColorRGBExp32),
+                    out_data.lighting.data(), no_sun.data(), bake))
+                return true;
+            no_sun.clear();
         }
+        if (loaded) return true;
         if (atlas.requested_mode != 3)
             Warning("RenderNext lightmaps: missing or invalid RTLM, using BSP.\n");
     }
@@ -580,10 +613,14 @@ std::vector<PackedLightmapRect> BuildLightmapAtlas(BspLoadData const& bsp, Light
     return rects;
 }
 
-bool RefreshLightmapAtlas(LightmapAtlas& atlas)
+bool RefreshLightmapAtlas(LightmapAtlas& atlas, bool has_sun_pair)
 {
     int requested = RequestedLightmaps();
-    if (atlas.requested_mode == requested || atlas.pixels.empty() || atlas.source_path.empty())
+    bool const bake = ShouldBakeSun();
+    // The CPU copy of NoSun is released on upload. Test the GPU texture.
+    bool const retry = bake && !atlas.autobake_requested && !has_sun_pair;
+    atlas.autobake_requested = bake;
+    if ((atlas.requested_mode == requested && !retry) || atlas.pixels.empty() || atlas.source_path.empty())
         return false;
     // Retry only on the next change, never once per frame on an I/O failure.
     atlas.requested_mode = requested;

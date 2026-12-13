@@ -1,5 +1,6 @@
 #include "bsp.h"
 #include <charconv>
+#include <cstdio>
 #include <iostream>
 
 namespace bake
@@ -27,6 +28,16 @@ Options Parse(int argc, char** argv)
             opts.output = value;
         else if (key == "--dir")
             opts.directory = value;
+        else if (key == "--log")
+        {
+            Check(fs::path(value).extension() == ".log", "Expected a .log file");
+            Check(std::freopen(value.c_str(), "w", stderr) != nullptr, "Cannot open error log");
+        }
+        else if (key == "--layout")
+        {
+            Check(value == "ldr" || value == "hdr", "Expected --layout ldr or hdr");
+            opts.layers = value == "hdr" ? Options::Layers::Hdr : Options::Layers::Ldr;
+        }
         else if (key == "--game")
         {
             opts.game = fs::absolute(value);
@@ -67,6 +78,7 @@ Options Parse(int argc, char** argv)
         return opts;
     }
     Check(opts.directory.empty(), "--dir and --out are mutually exclusive");
+    Check(opts.layers == Options::Layers::All, "--layout is for external lightmaps only");
     Check(opts.output.extension() == ".bsp", "Output must end in .bsp");
     Check(!fs::exists(opts.output) || !fs::equivalent(opts.input, opts.output),
         "Use an output distinct from the input BSP");
@@ -141,7 +153,7 @@ try
     {
         std::cout << "vrad_rt bake map.bsp [--dir folder | --out new.bsp] [--bounces 0|1] [--rays 1..1024] [--sky-rays 1..1024]\n"
                   << "             Default: external RTLM files for each existing LDR/HDR layout. --out creates a new LDR BSP.\n"
-                  << "             [--game mod-folder] [--bsp-mode full|indirect|noenv] [--sidecar both|indirect|noenv|none]\n";
+                  << "             [--game mod-folder] [--layout ldr|hdr] [--log errors.log] [--bsp-mode full|indirect|noenv] [--sidecar both|indirect|noenv|none]\n";
         return argc == 1 ? 1 : 0;
     }
     auto options = Parse(argc, argv);
@@ -157,13 +169,15 @@ try
         Bake(bsp, options, materials);
         return 0;
     }
-    Check(lumps[LightData].length || lumps[HdrLightData].length,
+    bool ldr = options.layers != Options::Layers::Hdr && lumps[LightData].length;
+    bool hdr = options.layers != Options::Layers::Ldr && lumps[HdrLightData].length;
+    Check(ldr || hdr,
         "External files need an existing lightmap layout. Use --out new.bsp for unlit maps");
     if (!options.directory.empty())
         fs::create_directories(options.directory);
-    if (lumps[LightData].length)
+    if (ldr)
         Bake(bsp, options, materials);
-    if (lumps[HdrLightData].length)
+    if (hdr)
     {
         auto faces = bsp.Read<Face>(HdrFaces);
         Check(faces.size() == bsp.faces.size() && lumps[HdrFaces].version <= 1, "Invalid HDR faces");
