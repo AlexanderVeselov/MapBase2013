@@ -24,6 +24,9 @@
 
 namespace
 {
+ConVar r_dynamic_shadows_grates("r_dynamic_shadows_grates", "1", FCVAR_ARCHIVE,
+    "Cast dynamic sun shadows from alpha-tested fences and grates marked Disable Shadows in the BSP.");
+
 ReflectionProbe& NearestProbe(std::vector<ReflectionProbe>& probes, Vector const& origin)
 {
     ReflectionProbe* nearest = &probes.front();
@@ -119,9 +122,20 @@ void SourceRenderableEntityAdapter::UpdateRenderableEntities(RenderScene& scene,
                     nullptr, &prop))
                 continue;
             bind_reflections(first, lighting_origin);
+            // Legacy maps often disable shadows for the whole fence. Include the
+            // opaque frame along with the mesh when the selected skin has a grate.
+            bool const no_shadow = (prop.flags & STATIC_PROP_NO_SHADOW) != 0;
+            bool grate = false;
             for (uint32_t i = first; i < scene.instances.Size(); ++i)
-                scene.instances.Data()[i].is_visible = (prop.flags & STATIC_PROP_NO_SHADOW)
-                    ? RenderInstance::kHidden : RenderInstance::kShadowOnly;
+            {
+                RenderInstance& instance = scene.instances.Data()[i];
+                instance.is_visible = no_shadow ? RenderInstance::kHidden : RenderInstance::kShadowOnly;
+                if (no_shadow && (scene.materials[instance.material_index].flags & Material::kGrate))
+                    grate = true;
+            }
+            if (grate)
+                for (uint32_t i = first; i < scene.instances.Size(); ++i)
+                    build_cache.disabled_grate_instances.push_back(i);
             bool ambient_lit = first < scene.instances.Size()
                 && scene.instances[first].ambient_cube_offset != RenderInstance::kInvalidAmbientCubeOffset;
             Vector bounds_min, bounds_max;
@@ -235,6 +249,18 @@ void SourceRenderableEntityAdapter::UpdateRenderableEntities(RenderScene& scene,
         for (int group = RENDER_GROUP_OPAQUE_STATIC_HUGE; group <= RENDER_GROUP_OPAQUE_STATIC; group += 2)
             submit_group(group);
         submit_group(RENDER_GROUP_TRANSLUCENT_ENTITY);
+    }
+
+    // Keep the BSP policy in the cache. Only change shadow visibility for
+    // this frame, including off-screen fences that cast onto visible surfaces.
+    if (!scene.shadowmap_textures.empty() && r_dynamic_shadows_grates.GetBool())
+    {
+        for (uint32_t index : build_cache.disabled_grate_instances)
+        {
+            RenderInstance& instance = scene.instances.Data()[index];
+            instance.is_visible = instance.is_visible == RenderInstance::kColorOnly
+                ? RenderInstance::kVisible : RenderInstance::kShadowOnly;
+        }
     }
 
     if (!cl_entitylist || !modelinfo)

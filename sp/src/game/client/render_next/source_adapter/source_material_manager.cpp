@@ -371,6 +371,13 @@ uint32_t SourceMaterialManager::LoadMaterial(gpu::DevicePtr const& device, gpu::
     material.flags |= Material::kSrgbAlbedo;
     material.albedo_texture_id = load_texture("$basetexture", Usage::kSrgb);
     material.albedo2_texture_id = load_texture("$basetexture2", Usage::kSrgb);
+    if (material.alpha_test && material.blend == Material::kOpaque && material.albedo_texture_id)
+    {
+        auto* surface = DefinedMaterialVar(source_material, "$surfaceprop");
+        char const* prop = surface ? surface->GetStringValue() : "";
+        if (!Q_stricmp(prop, "chainlink") || !Q_stricmp(prop, "metalgrate"))
+            material.flags |= Material::kGrate;
+    }
 
     // Detail sampler sRGB state: LightmappedGeneric only for mode 1 (additive), VertexLitGeneric
     // for every mode except 0 (mod2x). LightmappedGeneric also switches ssbump details to 10/11.

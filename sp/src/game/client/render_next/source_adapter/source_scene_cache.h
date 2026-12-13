@@ -26,5 +26,6 @@ struct SourceSceneBuildCache
     };
     std::unordered_map<IClientRenderable*, PropRange> props;
     std::vector<RenderInstance> static_instances;
+    std::vector<uint32_t> disabled_grate_instances;
     std::vector<BrushModelSourceRange> brush_model_ranges;
 };
