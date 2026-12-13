@@ -16,6 +16,7 @@
 #include <array>
 #include <string>
 #include <unordered_map>
+#include <functional>
 #include <vector>
 
 extern IMaterialSystemHardwareConfig* g_pMaterialSystemHardwareConfig;
@@ -670,14 +671,8 @@ struct BspGeometryBuilder
             return;
         }
 
-        auto add_disp_triangle = [&](int a, int b, int c, int disp_triangle_index)
+        auto add_disp_triangle = [&](int a, int b, int c)
         {
-            if (disp_triangle_index >= 0 && disp_triangle_index < static_cast<int>(bsp.disptris.size())
-                && (bsp.disptris[disp_triangle_index].m_uiTags & DISPTRI_TAG_REMOVE) != 0)
-            {
-                return;
-            }
-
             Vector triangle_normal = (disp_vertex_data[b].position - disp_vertex_data[a].position)
                 .Cross(disp_vertex_data[c].position - disp_vertex_data[a].position);
             if (triangle_normal.Dot(base_surface_normal) < 0.0f)
@@ -698,19 +693,66 @@ struct BspGeometryBuilder
             disp_triangles.push_back({a, b, c});
         };
 
-        for (int y = 0; y < subdivision_count; ++y)
+        // Port of the engine's TesselateDisplacement (public/disp_tesselate.h) with every allowed
+        // vertex active, which is how the engine renders displacements (no LOD): each quadtree node
+        // fans around its center, and vertices that VBSP disallowed to match a coarser neighbor
+        // are skipped so the edges have no T-junctions.
+        auto is_active = [&](int x, int y)
         {
-            for (int x = 0; x < subdivision_count; ++x)
+            int const bit = grid_index(x, y);
+            return (face_dispinfo.m_AllowedVerts[bit >> 5] & (1ul << (bit & 31))) != 0;
+        };
+        struct WindingVert { int dx, dy; bool child; };
+        static WindingVert const kWinding[] = {
+            {1, -1, true}, {0, -1, false}, {-1, -1, true}, {-1, 0, false}, {-1, 1, true},
+            {0, 1, false}, {1, 1, true}, {1, 0, false}, {1, -1, true},
+        };
+        int const power = face_dispinfo.power;
+        std::function<void(int, int, int)> tesselate = [&](int node_x, int node_y, int level)
+        {
+            int const vert_inc = 1 << (power - level - 1);
+            int const half = vert_inc >> 1;
+            bool const has_children = level < power - 1;
+            bool active_children[2][2] = {};
+            if (has_children)
             {
-                int a = grid_index(x, y);
-                int b = grid_index(x + 1, y);
-                int c = grid_index(x, y + 1);
-                int d = grid_index(x + 1, y + 1);
-                int disp_triangle_start = face_dispinfo.m_iDispTriStart + ((y * subdivision_count + x) * 2);
-                add_disp_triangle(a, b, d, disp_triangle_start);
-                add_disp_triangle(a, d, c, disp_triangle_start + 1);
+                for (int cy = 0; cy < 2; ++cy)
+                    for (int cx = 0; cx < 2; ++cx)
+                    {
+                        int const child_x = node_x + (cx ? half : -half);
+                        int const child_y = node_y + (cy ? half : -half);
+                        active_children[cy][cx] = is_active(child_x, child_y);
+                        if (active_children[cy][cx])
+                            tesselate(child_x, child_y, level + 1);
+                    }
             }
-        }
+
+            int const center = grid_index(node_x, node_y);
+            int temp[2] = {};
+            int cur = 0;
+            for (WindingVert const& wv : kWinding)
+            {
+                if (wv.child && has_children && active_children[wv.dy > 0][wv.dx > 0])
+                {
+                    if (cur == 2)
+                        add_disp_triangle(temp[0], temp[1], center);
+                    cur = 0;
+                    continue;
+                }
+                int const vx = node_x + wv.dx * vert_inc;
+                int const vy = node_y + wv.dy * vert_inc;
+                if (!is_active(vx, vy))
+                    continue;
+                temp[cur++] = grid_index(vx, vy);
+                if (cur == 2)
+                {
+                    add_disp_triangle(temp[0], temp[1], center);
+                    temp[0] = temp[1];
+                    cur = 1;
+                }
+            }
+        };
+        tesselate(subdivision_count / 2, subdivision_count / 2, 0);
 
         for (DispVertexData& vertex_data : disp_vertex_data)
         {
