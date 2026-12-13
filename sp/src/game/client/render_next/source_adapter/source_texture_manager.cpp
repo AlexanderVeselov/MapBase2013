@@ -124,8 +124,94 @@ void DecodeBc4Block(uint8_t const* block, uint8_t (&pixels)[16])
         pixels[i] = values[(selectors >> (3 * i)) & 7];
 }
 
+// BC1 color block as the GPU decodes it. ImageLoader's DXT path expands 565 colors with plain
+// shifts (r << 3, g << 2), which darkens every texel slightly and shifts the hue towards green;
+// Source draws DXT textures through the hardware decoder, which replicates the high bits.
+void DecodeBc1ColorBlock(uint8_t const* block, bool allow_transparent, uint8_t (&pixels)[16][4])
+{
+    uint16_t const c0 = uint16_t(block[0] | (block[1] << 8));
+    uint16_t const c1 = uint16_t(block[2] | (block[3] << 8));
+    auto expand = [](uint16_t c, uint8_t (&out)[4])
+    {
+        uint32_t const r = (c >> 11) & 31, g = (c >> 5) & 63, b = c & 31;
+        out[0] = uint8_t((r << 3) | (r >> 2));
+        out[1] = uint8_t((g << 2) | (g >> 4));
+        out[2] = uint8_t((b << 3) | (b >> 2));
+        out[3] = 255;
+    };
+    uint8_t palette[4][4];
+    expand(c0, palette[0]);
+    expand(c1, palette[1]);
+    for (int i = 0; i < 3; ++i)
+    {
+        if (c0 > c1 || !allow_transparent)
+        {
+            palette[2][i] = uint8_t((2 * palette[0][i] + palette[1][i] + 1) / 3);
+            palette[3][i] = uint8_t((palette[0][i] + 2 * palette[1][i] + 1) / 3);
+        }
+        else
+        {
+            palette[2][i] = uint8_t((palette[0][i] + palette[1][i] + 1) / 2);
+            palette[3][i] = 0;
+        }
+    }
+    palette[2][3] = 255;
+    palette[3][3] = (c0 > c1 || !allow_transparent) ? 255 : 0;
+
+    uint32_t const selectors = uint32_t(block[4]) | (uint32_t(block[5]) << 8) | (uint32_t(block[6]) << 16)
+        | (uint32_t(block[7]) << 24);
+    for (unsigned i = 0; i < 16; ++i)
+        std::memcpy(pixels[i], palette[(selectors >> (2 * i)) & 3], 4);
+}
+
+bool DecodeDxtTexture(uint8_t const* input, ::ImageFormat format, uint8_t* output, int width, int height)
+{
+    bool const dxt1 = format == IMAGE_FORMAT_DXT1 || format == IMAGE_FORMAT_DXT1_ONEBITALPHA;
+    for (int by = 0; by < height; by += 4)
+    {
+        for (int bx = 0; bx < width; bx += 4)
+        {
+            uint8_t pixels[16][4];
+            uint8_t alpha[16];
+            bool has_alpha = false;
+            if (format == IMAGE_FORMAT_DXT3)
+            {
+                for (int i = 0; i < 16; ++i)
+                    alpha[i] = uint8_t(((input[i / 2] >> (4 * (i & 1))) & 15) * 17);
+                has_alpha = true;
+                input += 8;
+            }
+            else if (format == IMAGE_FORMAT_DXT5)
+            {
+                DecodeBc4Block(input, alpha);
+                has_alpha = true;
+                input += 8;
+            }
+            // Only DXT1 has the 3-color mode; DXT3/5 always use 4 colors.
+            DecodeBc1ColorBlock(input, dxt1, pixels);
+            input += 8;
+
+            for (int y = 0; y < 4 && by + y < height; ++y)
+            {
+                for (int x = 0; x < 4 && bx + x < width; ++x)
+                {
+                    int const i = y * 4 + x;
+                    uint8_t* pixel = output + ((by + y) * width + bx + x) * 4;
+                    std::memcpy(pixel, pixels[i], 4);
+                    if (has_alpha)
+                        pixel[3] = alpha[i];
+                }
+            }
+        }
+    }
+    return true;
+}
+
 bool ConvertTexturePixels(uint8_t const* input, ::ImageFormat format, uint8_t* output, int width, int height)
 {
+    if (format == IMAGE_FORMAT_DXT1 || format == IMAGE_FORMAT_DXT1_ONEBITALPHA || format == IMAGE_FORMAT_DXT3
+        || format == IMAGE_FORMAT_DXT5)
+        return DecodeDxtTexture(input, format, output, width, height);
     if (format != IMAGE_FORMAT_ATI2N && format != IMAGE_FORMAT_ATI1N)
         return ImageLoader::ConvertImageFormat(input, format, output, IMAGE_FORMAT_RGBA8888, width, height, 0, 0);
 
