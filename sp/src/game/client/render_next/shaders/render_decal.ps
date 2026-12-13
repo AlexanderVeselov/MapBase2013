@@ -1,0 +1,36 @@
+#include "render_surface.hlsli"
+
+struct DecalOutput
+{
+    float4 color : SV_TARGET0;
+    float depth : SV_DEPTH;
+};
+
+// Overlays and decals lie on the surfaces they cover. The engine draws them with a polygon
+// offset; here a slope-scaled bias is applied to the rasterized depth instead.
+DecalOutput main(PSInput input, bool front_face : SV_IsFrontFace)
+{
+    DecalOutput output;
+    MaterialData material = g_scene_materials[input.material_index];
+    [branch]
+    if ((material.flags & MATERIAL_DECAL_MODULATE) != 0)
+    {
+        // DecalModulate: gamma-space texture blended as dst * src * 2, faded to neutral grey by
+        // its alpha and by fog.
+        float2 uv = input.texcoord;
+        float4 base = SampleMaterial(material.albedo_texture_id, material.base_transform, uv, ddx(uv), ddy(uv));
+        float3 color = (material.flags & MATERIAL_SRGB_ALBEDO) != 0 ? LinearToSrgb(base.rgb) : base.rgb;
+        color = lerp(0.5f, color, saturate(base.a * material.opacity * input.modulation.a));
+        if (g_fog_mode != 0 && (material.flags & MATERIAL_NO_FOG) == 0)
+            color = lerp(color, 0.5f, ComputeFogFactor(input.world_position));
+        output.color = float4(color, 1.0f);
+    }
+    else
+    {
+        output.color = ShadeSurface(input, true, front_face);
+    }
+
+    float slope = max(abs(ddx(input.position.z)), abs(ddy(input.position.z)));
+    output.depth = saturate(input.position.z - (2.0f * slope + 1e-6f));
+    return output;
+}

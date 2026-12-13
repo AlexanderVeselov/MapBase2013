@@ -136,8 +136,11 @@ void SourceAdapter::BuildWorldScene(char const* level_name, RenderScene& out_sce
     build_cache_ = {};
     model_manager_.Reset();
     out_scene.transforms.Append(MakeIdentitySceneTransform());
+    BspDecalData decal_data;
     LoadBsp(resolved_level_name, out_scene, device, cmd_buffer, image_layouts, texture_manager, material_manager,
-        out_scene.lightmap_atlas, build_cache_.brush_model_ranges, build_cache_.pending_props);
+        out_scene.lightmap_atlas, build_cache_.brush_model_ranges, build_cache_.pending_props, decal_data);
+    decal_manager_.BuildWorld(std::move(decal_data), out_scene, device, cmd_buffer, image_layouts, texture_manager,
+        material_manager);
     light_adapter_.LoadWorldLights(resolved_level_name, out_scene);
 
     build_cache_.static_transforms = out_scene.transforms.ToVector();
@@ -156,4 +159,5 @@ void SourceAdapter::UpdateRenderableEntities(RenderScene& scene, CClientRenderab
 
     renderable_entity_adapter_.UpdateRenderableEntities(scene, renderables, build_cache_, model_manager_, device,
         cmd_buffer, image_layouts, texture_manager, material_manager);
+    decal_manager_.Update(scene, device, cmd_buffer, image_layouts, texture_manager, material_manager);
 }

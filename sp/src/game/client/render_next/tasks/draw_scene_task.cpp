@@ -40,6 +40,21 @@ void DrawSceneTask::Initialize(gpu::DevicePtr const& device, gpu::BufferPtr cons
         pipeline_desc.color_blend_attachments[0].dst_color_blend_factor = gpu::BlendFactor::kOne;
         pipeline_desc.color_blend_attachments[0].color_write_mask = gpu::kColorWriteR | gpu::kColorWriteG | gpu::kColorWriteB;
         additive_pipeline_ = device->CreateGraphicsPipeline(pipeline_desc);
+
+        // Overlays and decals: depth-tested against the surfaces they lie on, before translucents.
+        gpu::GraphicsPipelineDesc decal_desc = pipeline_desc;
+        decal_desc.ps_filename = "render_decal.ps";
+        decal_desc.depth_func = gpu::DepthFunc::kLessEqual;
+        auto& decal_blend = decal_desc.color_blend_attachments[0];
+        decal_blend.src_color_blend_factor = gpu::BlendFactor::kSrcAlpha;
+        decal_blend.dst_color_blend_factor = gpu::BlendFactor::kOneMinusSrcAlpha;
+        decal_blend.color_write_mask = gpu::kColorWriteR | gpu::kColorWriteG | gpu::kColorWriteB;
+        decal_pipeline_ = device->CreateGraphicsPipeline(decal_desc);
+        decal_blend.dst_color_blend_factor = gpu::BlendFactor::kOne;
+        decal_additive_pipeline_ = device->CreateGraphicsPipeline(decal_desc);
+        decal_blend.src_color_blend_factor = gpu::BlendFactor::kDstColor;
+        decal_blend.dst_color_blend_factor = gpu::BlendFactor::kSrcColor;
+        decal_modulate_pipeline_ = device->CreateGraphicsPipeline(decal_desc);
     }
 
     gpu::SamplerDesc sampler_desc;
@@ -156,12 +171,19 @@ void DrawSceneTask::Execute(RenderTaskContext& context)
 
     struct TransparentDraw { uint32_t index; float depth; };
     std::vector<TransparentDraw> transparent_draws;
+    std::vector<uint32_t> decal_draws;
     for (uint32_t instance_index = 0; instance_index < context.scene.instances.Size(); ++instance_index)
     {
         RenderInstance const& instance = context.scene.instances[instance_index];
         if (instance.index_count == 0 || instance.is_visible == RenderInstance::kHidden
             || instance.is_visible == RenderInstance::kShadowOnly)
         {
+            continue;
+        }
+        if (instance.is_visible == RenderInstance::kDecal)
+        {
+            if (pass_type_ == PassType::kTranslucent)
+                decal_draws.push_back(instance_index);
             continue;
         }
 
@@ -196,6 +218,27 @@ void DrawSceneTask::Execute(RenderTaskContext& context)
                 center[axis] += local.x * transform[0][axis] + local.y * transform[1][axis] + local.z * transform[2][axis];
         }
         transparent_draws.push_back({instance_index, DotProduct(center - context.camera_origin, context.camera_forward)});
+    }
+
+    // Source draws overlays and decals with the opaque world, in creation order.
+    gpu::GraphicsPipelinePtr const* bound_decal_pipeline = nullptr;
+    for (uint32_t index : decal_draws)
+    {
+        Material const& material = context.scene.materials[context.scene.instances[index].material_index];
+        gpu::GraphicsPipelinePtr const* wanted = (material.flags & Material::kDecalModulate) ? &decal_modulate_pipeline_
+            : material.blend == Material::kAdditive ? &decal_additive_pipeline_ : &decal_pipeline_;
+        if (wanted != bound_decal_pipeline)
+        {
+            commands.BindPipeline(*wanted);
+            commands.BindDescriptorSet(descriptor_set_);
+            bound_decal_pipeline = wanted;
+        }
+        draw_instance(index);
+    }
+    if (bound_decal_pipeline)
+    {
+        commands.BindPipeline(pipeline_);
+        commands.BindDescriptorSet(descriptor_set_);
     }
 
     std::stable_sort(transparent_draws.begin(), transparent_draws.end(),

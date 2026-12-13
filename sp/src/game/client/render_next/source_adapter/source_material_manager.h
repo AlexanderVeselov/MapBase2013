@@ -19,7 +19,8 @@ struct Material
     {
         kUnlit = 1, kSelfIllum = 2, kWater = 4, kSsBump = 8, kNoDiffuseBump = 16, kNoFog = 32,
         kEnvBaseAlpha = 64, kEnvNormalAlpha = 128, kEnvParallax = 256, kPhong = 512,
-        kPhongBaseAlpha = 1024, kInvertPhongMask = 2048, kLocalCubemap = 4096, kHalfLambert = 8192, kSrgbAlbedo = 16384, kLinearModulation = 32768
+        kPhongBaseAlpha = 1024, kInvertPhongMask = 2048, kLocalCubemap = 4096, kHalfLambert = 8192, kSrgbAlbedo = 16384, kLinearModulation = 32768,
+        kDecalModulate = 65536
     };
 
     uint32_t albedo_texture_id = 0;

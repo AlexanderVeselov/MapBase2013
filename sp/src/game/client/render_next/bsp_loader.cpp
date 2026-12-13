@@ -1,4 +1,5 @@
 #include "bsp_loader.h"
+#include "decal_geometry.h"
 #include "render_scene.h"
 #include "source_adapter/source_scene_utils.h"
 #include "bspfile.h"
@@ -270,6 +271,8 @@ struct BspLoadData
     std::vector<ColorRGBExp32> lighting;
     std::vector<int32_t> texdata_string_table;
     std::vector<char> texdata_string_data;
+    std::vector<dplane_t> planes;
+    std::vector<doverlay_t> overlays;
 };
 
 std::array<std::string, 3> GetBspFilesystemCandidates(char const* filename)
@@ -349,6 +352,10 @@ bool LoadBspGeometryLumps(uint8_t const* file_data, size_t file_size, dheader_t 
     if (!ReadLump(file_data, file_size, header.lumps[LUMP_SURFEDGES], out_data.surfedges)) return false;
     if (!ReadLump(file_data, file_size, header.lumps[LUMP_FACES], out_data.faces)) return false;
     if (!ReadLump(file_data, file_size, header.lumps[LUMP_MODELS], out_data.models)) return false;
+    if (!ReadLump(file_data, file_size, header.lumps[LUMP_PLANES], out_data.planes)) return false;
+    // Overlays are optional: a failed read only drops them.
+    if (!ReadLump(file_data, file_size, header.lumps[LUMP_OVERLAYS], out_data.overlays))
+        out_data.overlays.clear();
     return true;
 }
 
@@ -510,6 +517,16 @@ struct BspGeometryBuilder
     SourceMaterialManager& material_manager;
     LightmapAtlas const& lightmap_atlas;
     std::unordered_map<std::string, uint32_t> material_indices;
+
+    // Triangles built for each world face (model 0), used to cut overlays and decals.
+    struct FaceRange
+    {
+        uint32_t first_vertex = 0;
+        uint32_t first_index = 0;
+        uint32_t index_count = 0;
+        uint32_t lightmap_index = 0;
+    };
+    std::vector<FaceRange> face_ranges;
 
     uint32_t GetTextureIndex(std::string const& material_name, dtexdata_t const& face_texdata)
     {
@@ -888,8 +905,13 @@ struct BspGeometryBuilder
                 continue;
             }
 
-            on_range_built(first_vertex, first_index, index_count, material_index,
-                face_lightmap_rects[model.firstface + face_offset].lightmap_index);
+            uint32_t const lightmap_index = face_lightmap_rects[model.firstface + face_offset].lightmap_index;
+            if (is_world)
+            {
+                face_ranges.resize(bsp.faces.size());
+                face_ranges[model.firstface + face_offset] = {first_vertex, first_index, index_count, lightmap_index};
+            }
+            on_range_built(first_vertex, first_index, index_count, material_index, lightmap_index);
         }
     }
 
@@ -899,6 +921,175 @@ struct BspGeometryBuilder
         {
             AddRenderInstance(scene.instances, first_vertex, first_index, index_count, material_index, 0, lightmap_index);
         });
+    }
+
+    // Port of the engine's overlay fragments: each listed face is projected into the overlay plane,
+    // clipped to the overlay quad and textured by the quad's bilinear parameterization, whose
+    // corners carry (U0,V0), (U0,V1), (U1,V1), (U1,V0).
+    void BuildOverlays()
+    {
+        std::vector<uint32_t> order(bsp.overlays.size());
+        for (uint32_t i = 0; i < order.size(); ++i)
+            order[i] = i;
+        std::stable_sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b)
+        {
+            return bsp.overlays[a].GetRenderOrder() < bsp.overlays[b].GetRenderOrder();
+        });
+
+        std::vector<DecalClipVertex> polygon;
+        std::vector<DecalClipVertex> scratch;
+        for (uint32_t overlay_index : order)
+        {
+            doverlay_t const& overlay = bsp.overlays[overlay_index];
+            if (overlay.nTexInfo < 0 || overlay.nTexInfo >= static_cast<int>(bsp.texinfo.size()))
+                continue;
+            texinfo_t const& tex = bsp.texinfo[overlay.nTexInfo];
+            if (tex.texdata < 0 || tex.texdata >= static_cast<int>(bsp.texdata.size()))
+                continue;
+            dtexdata_t const& texdata = bsp.texdata[tex.texdata];
+            char const* material_name = GetTexdataString(bsp.texdata_string_table, bsp.texdata_string_data,
+                texdata.nameStringTableID);
+            if (!material_name || !material_name[0])
+                continue;
+            uint32_t const material_index = GetTextureIndex(material_name, texdata);
+
+            Vector const basis_u(overlay.vecUVPoints[0].z, overlay.vecUVPoints[1].z, overlay.vecUVPoints[2].z);
+            Vector const& basis_normal = overlay.vecBasisNormal;
+            Vector basis_v = basis_normal.Cross(basis_u);
+            if (overlay.vecUVPoints[3].z == 1.0f)
+                basis_v = -basis_v;
+
+            Vector2D quad[4];
+            for (int i = 0; i < 4; ++i)
+                quad[i].Init(overlay.vecUVPoints[i].x, overlay.vecUVPoints[i].y);
+            float area = 0.0f;
+            for (int i = 0; i < 4; ++i)
+                area += quad[i].x * quad[(i + 1) % 4].y - quad[(i + 1) % 4].x * quad[i].y;
+            if (std::fabs(area) < 1e-4f)
+                continue;
+            float const winding = area > 0.0f ? 1.0f : -1.0f;
+
+            int const face_count = (std::min)(static_cast<int>(overlay.GetFaceCount()), OVERLAY_BSP_FACE_COUNT);
+            for (int face_slot = 0; face_slot < face_count; ++face_slot)
+            {
+                int const face_index = overlay.aFaces[face_slot];
+                if (face_index < 0 || face_index >= static_cast<int>(face_ranges.size()))
+                    continue;
+                FaceRange const& range = face_ranges[face_index];
+                if (range.index_count == 0)
+                    continue;
+
+                uint32_t const first_vertex = static_cast<uint32_t>(out_vertices.size());
+                uint32_t const first_index = static_cast<uint32_t>(out_indices.size());
+                for (uint32_t tri = 0; tri + 2 < range.index_count; tri += 3)
+                {
+                    polygon.clear();
+                    for (int corner = 0; corner < 3; ++corner)
+                    {
+                        DecalClipVertex v;
+                        v.vertex = out_vertices[range.first_vertex + out_indices[range.first_index + tri + corner]];
+                        Vector const offset = v.vertex.pos - overlay.vecOrigin;
+                        v.x = DotProduct(offset, basis_u);
+                        v.y = DotProduct(offset, basis_v);
+                        polygon.push_back(v);
+                    }
+                    Vector const tri_normal = (polygon[2].vertex.pos - polygon[0].vertex.pos)
+                        .Cross(polygon[1].vertex.pos - polygon[0].vertex.pos);
+                    if (DotProduct(tri_normal, basis_normal) <= 0.0f)
+                        continue;
+                    for (int edge = 0; edge < 4 && polygon.size() >= 3; ++edge)
+                    {
+                        Vector2D const& a = quad[edge];
+                        Vector2D const& b = quad[(edge + 1) % 4];
+                        float const nx = -(b.y - a.y) * winding;
+                        float const ny = (b.x - a.x) * winding;
+                        ClipDecalPolygon(polygon, nx, ny, -(nx * a.x + ny * a.y), scratch);
+                    }
+                    for (DecalClipVertex& v : polygon)
+                    {
+                        Vector2D const st = InverseBilinear(quad, Vector2D(v.x, v.y));
+                        v.vertex.uv[0] = overlay.flU[0] + (overlay.flU[1] - overlay.flU[0]) * st.x;
+                        v.vertex.uv[1] = overlay.flV[0] + (overlay.flV[1] - overlay.flV[0]) * st.y;
+                        v.vertex.blend_weight = 0.0f;
+                    }
+                    EmitDecalPolygon(polygon, first_vertex, out_vertices, out_indices);
+                }
+
+                uint32_t const index_count = static_cast<uint32_t>(out_indices.size()) - first_index;
+                if (index_count == 0)
+                    continue;
+                uint32_t instance = AddRenderInstance(scene.instances, first_vertex, first_index, index_count,
+                    material_index, 0, range.lightmap_index);
+                scene.instances.Data()[instance].is_visible = RenderInstance::kDecal;
+            }
+        }
+    }
+
+    // Parameters (s, t) of p in the bilinear patch
+    // P(s, t) = (1-s)(1-t) q0 + (1-s) t q1 + s t q2 + s (1-t) q3.
+    static Vector2D InverseBilinear(Vector2D const quad[4], Vector2D const& p)
+    {
+        auto cross = [](Vector2D const& a, Vector2D const& b) { return a.x * b.y - a.y * b.x; };
+        Vector2D const e = quad[3] - quad[0];
+        Vector2D const f = quad[1] - quad[0];
+        Vector2D const g = quad[0] - quad[3] + quad[2] - quad[1];
+        Vector2D const h = p - quad[0];
+        float const k2 = cross(g, f);
+        float const k1 = cross(e, f) + cross(h, g);
+        float const k0 = cross(h, e);
+        auto solve_s = [&](float t)
+        {
+            float const dx = e.x + g.x * t;
+            float const dy = e.y + g.y * t;
+            return std::fabs(dx) > std::fabs(dy) ? (h.x - f.x * t) / dx : (h.y - f.y * t) / dy;
+        };
+        if (std::fabs(k2) < 1e-6f * (std::max)(std::fabs(k1), 1e-6f))
+        {
+            float const t = std::fabs(k1) > 1e-12f ? -k0 / k1 : 0.0f;
+            return Vector2D(solve_s(t), t);
+        }
+        float const w = std::sqrt((std::max)(k1 * k1 - 4.0f * k0 * k2, 0.0f));
+        float t = (-k1 - w) / (2.0f * k2);
+        float s = solve_s(t);
+        if (s < -1e-3f || s > 1.001f || t < -1e-3f || t > 1.001f)
+        {
+            t = (-k1 + w) / (2.0f * k2);
+            s = solve_s(t);
+        }
+        return Vector2D(s, t);
+    }
+
+    void CollectDecalSurfaces(std::vector<DecalSurface>& out_surfaces) const
+    {
+        for (size_t face_index = 0; face_index < face_ranges.size(); ++face_index)
+        {
+            FaceRange const& range = face_ranges[face_index];
+            if (range.index_count == 0)
+                continue;
+            dface_t const& face = bsp.faces[face_index];
+            if (bsp.texinfo[face.texinfo].flags & SURF_NODECALS)
+                continue;
+            if (face.planenum >= bsp.planes.size())
+                continue;
+            DecalSurface surface;
+            surface.first_vertex = range.first_vertex;
+            surface.first_index = range.first_index;
+            surface.index_count = range.index_count;
+            surface.lightmap_index = range.lightmap_index;
+            surface.normal = bsp.planes[face.planenum].normal;
+            if (face.side)
+                surface.normal = -surface.normal;
+            surface.displacement = face.dispinfo != -1;
+            surface.mins.Init(FLT_MAX, FLT_MAX, FLT_MAX);
+            surface.maxs.Init(-FLT_MAX, -FLT_MAX, -FLT_MAX);
+            for (uint32_t i = 0; i < range.index_count; ++i)
+            {
+                Vector const& p = out_vertices[range.first_vertex + out_indices[range.first_index + i]].pos;
+                surface.mins = surface.mins.Min(p);
+                surface.maxs = surface.maxs.Max(p);
+            }
+            out_surfaces.push_back(surface);
+        }
     }
 
     void BuildBrushModelGeometry(int submodel_index, std::vector<BrushModelSourceRange>& out_brush_model_ranges)
@@ -1093,11 +1284,74 @@ static void ReadStaticProps(uint8_t const* bsp_bytes, size_t bsp_size, dheader_t
     }
 }
 
+// infodecal entities without a name are applied by the server at spawn through StaticDecal,
+// which never reaches the client dll. Named ones are fired later as temp entities.
+static void ReadStaticDecals(uint8_t const* bsp_bytes, size_t bsp_size, dheader_t const& hdr,
+    std::vector<BspStaticDecal>& out_decals)
+{
+    lump_t const& lump = hdr.lumps[LUMP_ENTITIES];
+    if (lump.fileofs < 0 || lump.filelen <= 0 || size_t(lump.fileofs) + size_t(lump.filelen) > bsp_size)
+        return;
+    char const* cursor = reinterpret_cast<char const*>(bsp_bytes + lump.fileofs);
+    char const* const end = cursor + lump.filelen;
+    auto read_string = [&](std::string& out) -> bool
+    {
+        while (cursor < end && *cursor != '"')
+            ++cursor;
+        if (cursor >= end)
+            return false;
+        char const* start = ++cursor;
+        while (cursor < end && *cursor != '"')
+            ++cursor;
+        out.assign(start, cursor);
+        if (cursor < end)
+            ++cursor;
+        return true;
+    };
+    while (cursor < end)
+    {
+        while (cursor < end && *cursor != '{')
+            ++cursor;
+        if (cursor >= end)
+            break;
+        ++cursor;
+        std::string classname, texture, targetname, origin, key, value;
+        for (;;)
+        {
+            while (cursor < end && (*cursor == ' ' || *cursor == '\t' || *cursor == '\r' || *cursor == '\n'))
+                ++cursor;
+            if (cursor >= end || *cursor == '}')
+                break;
+            if (!read_string(key) || !read_string(value))
+                break;
+            if (!Q_stricmp(key.c_str(), "classname"))
+                classname = value;
+            else if (!Q_stricmp(key.c_str(), "texture"))
+                texture = value;
+            else if (!Q_stricmp(key.c_str(), "targetname"))
+                targetname = value;
+            else if (!Q_stricmp(key.c_str(), "origin"))
+                origin = value;
+        }
+        if (cursor < end)
+            ++cursor;
+        if (Q_stricmp(classname.c_str(), "infodecal") || texture.empty() || !targetname.empty())
+            continue;
+        BspStaticDecal decal;
+        decal.material_name = texture;
+        if (sscanf(origin.c_str(), "%f %f %f", &decal.origin.x, &decal.origin.y, &decal.origin.z) != 3)
+            continue;
+        out_decals.push_back(decal);
+    }
+}
+
 void LoadBsp(char const* filename, RenderScene& io_scene, gpu::DevicePtr const& device, gpu::CommandBuffer& cmd_buffer,
     std::unordered_map<gpu::Image*, gpu::ImageLayout>& image_layouts, SourceTextureManager& texture_manager,
     SourceMaterialManager& material_manager, LightmapAtlas& out_lightmap_atlas,
-    std::vector<BrushModelSourceRange>& out_brush_model_ranges, std::vector<StaticPropInstance>& out_static_props)
+    std::vector<BrushModelSourceRange>& out_brush_model_ranges, std::vector<StaticPropInstance>& out_static_props,
+    BspDecalData& out_decal_data)
 {
+    out_decal_data = {};
     CUtlBuffer bsp_file_data(0, 0, CUtlBuffer::READ_ONLY);
     out_brush_model_ranges.clear();
     out_static_props.clear();
@@ -1116,6 +1370,7 @@ void LoadBsp(char const* filename, RenderScene& io_scene, gpu::DevicePtr const& 
     }
 
     ReadStaticProps(bsp_bytes, bsp_size, hdr, out_static_props);
+    ReadStaticDecals(bsp_bytes, bsp_size, hdr, out_decal_data.static_decals);
     BspLoadData bsp = {};
     if (!LoadBspGeometryLumps(bsp_bytes, bsp_size, hdr, bsp)) return;
     if (!LoadBspMaterialLumps(bsp_bytes, bsp_size, hdr, bsp)) return;
@@ -1162,6 +1417,7 @@ void LoadBsp(char const* filename, RenderScene& io_scene, gpu::DevicePtr const& 
         texture_manager,
         material_manager,
         out_lightmap_atlas,
+        {},
         {}
     };
 
@@ -1170,6 +1426,8 @@ void LoadBsp(char const* filename, RenderScene& io_scene, gpu::DevicePtr const& 
     {
         geometry_builder.BuildBrushModelGeometry(submodel_index, out_brush_model_ranges);
     }
+    geometry_builder.BuildOverlays();
+    geometry_builder.CollectDecalSurfaces(out_decal_data.surfaces);
 
     io_scene.vertices.Append(vertices);
     io_scene.indices.Append(indices);

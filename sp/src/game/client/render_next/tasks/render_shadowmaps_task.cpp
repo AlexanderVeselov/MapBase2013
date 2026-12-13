@@ -245,7 +245,7 @@ void RenderShadowmapsTask::Execute(RenderTaskContext& context)
         {
             RenderInstance const& instance = context.scene.instances[instance_index];
             if (instance.index_count == 0 || instance.is_visible == RenderInstance::kHidden
-                || instance.is_visible == RenderInstance::kColorOnly)
+                || instance.is_visible == RenderInstance::kColorOnly || instance.is_visible == RenderInstance::kDecal)
             {
                 continue;
             }

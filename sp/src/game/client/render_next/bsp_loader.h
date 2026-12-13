@@ -77,7 +77,35 @@ struct BrushModelSourceRange
     uint32_t lightmap_index = 0;
 };
 
+// A world face that runtime decals can be projected onto. Its triangles live in the scene
+// vertex/index buffers; indices are relative to first_vertex.
+struct DecalSurface
+{
+    uint32_t first_vertex = 0;
+    uint32_t first_index = 0;
+    uint32_t index_count = 0;
+    uint32_t lightmap_index = 0;
+    Vector normal;
+    Vector mins;
+    Vector maxs;
+    bool displacement = false;
+};
+
+// An infodecal that the server places at map load through IVEngineServer::StaticDecal.
+struct BspStaticDecal
+{
+    std::string material_name;
+    Vector origin;
+};
+
+struct BspDecalData
+{
+    std::vector<DecalSurface> surfaces;
+    std::vector<BspStaticDecal> static_decals;
+};
+
 void LoadBsp(char const* filename, RenderScene& io_scene, gpu::DevicePtr const& device, gpu::CommandBuffer& cmd_buffer,
     std::unordered_map<gpu::Image*, gpu::ImageLayout>& image_layouts, SourceTextureManager& texture_manager,
     SourceMaterialManager& material_manager, LightmapAtlas& out_lightmap_atlas,
-    std::vector<BrushModelSourceRange>& out_brush_model_ranges, std::vector<StaticPropInstance>& out_static_props);
+    std::vector<BrushModelSourceRange>& out_brush_model_ranges, std::vector<StaticPropInstance>& out_static_props,
+    BspDecalData& out_decal_data);

@@ -155,6 +155,9 @@ void ResolveMaterialProperties(IMaterial* material, Material& out_material)
         out_material.flags |= Material::kWater;
     if (shader && (!Q_stricmp(shader, "UnlitGeneric") || !Q_stricmp(shader, "SDK_UnlitGeneric")))
         out_material.flags |= Material::kUnlit;
+    // DecalModulate multiplies the framebuffer by 2 * lerp(0.5, base, alpha).
+    if (shader && Q_stristr(shader, "DecalModulate"))
+        out_material.flags |= Material::kDecalModulate | Material::kUnlit;
     if (material->GetMaterialVarFlag(MATERIAL_VAR_HALFLAMBERT))
         out_material.flags |= Material::kHalfLambert;
     if (material->GetMaterialVarFlag(MATERIAL_VAR_SELFILLUM))

@@ -59,6 +59,8 @@ struct RenderInstance
 {
     static constexpr uint32_t kShadowOnly = 2;
     static constexpr uint32_t kColorOnly = 3;
+    // Overlays and decals: drawn over the opaque scene before translucents, never cast shadows.
+    static constexpr uint32_t kDecal = 4;
     static constexpr uint32_t kInvalidAmbientCubeOffset = UINT32_MAX;
     static constexpr uint32_t kInvalidBoneOffset = UINT32_MAX;
     static constexpr uint32_t kVisible = 1;

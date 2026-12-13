@@ -342,6 +342,17 @@ float3 EvaluateDirectionalPhong(float3 position, float3 normal, float3 eye_refle
     return specular;
 }
 
+float ComputeFogFactor(float3 world_position)
+{
+    float inv_range = rcp(max(g_fog_end - g_fog_start, 1e-5f));
+    if (g_fog_mode == 2)
+        return saturate((g_fog_z - world_position.z - 2.0f) * inv_range);
+    // Source's BlendPixelFog squares only the density-limited range fog.
+    float range = (distance(g_camera_origin, world_position) - g_fog_start) * inv_range;
+    float fog = saturate(min(g_fog_max_density, range));
+    return fog * fog;
+}
+
 float4 ShadeSurface(PSInput input, bool translucent_pass, bool front_face)
 {
     MaterialData material = g_scene_materials[input.material_index];
@@ -571,21 +582,6 @@ float4 ShadeSurface(PSInput input, bool translucent_pass, bool front_face)
     }
     color *= g_linear_tone_scale;
     if (g_fog_mode != 0 && (material.flags & MATERIAL_NO_FOG) == 0)
-    {
-        float inv_range = rcp(max(g_fog_end - g_fog_start, 1e-5f));
-        float fog;
-        if (g_fog_mode == 2)
-        {
-            fog = saturate((g_fog_z - input.world_position.z - 2.0f) * inv_range);
-        }
-        else
-        {
-            // Source's BlendPixelFog squares only the density-limited range fog.
-            float range = (distance(g_camera_origin, input.world_position) - g_fog_start) * inv_range;
-            fog = saturate(min(g_fog_max_density, range));
-            fog *= fog;
-        }
-        color = lerp(color, material.blend == 2 ? 0.0f : SrgbToLinear(g_fog_color), fog);
-    }
+        color = lerp(color, material.blend == 2 ? 0.0f : SrgbToLinear(g_fog_color), ComputeFogFactor(input.world_position));
     return float4(LinearToSrgb(color), alpha * input.modulation.a);
 }
