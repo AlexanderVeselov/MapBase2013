@@ -5,6 +5,7 @@
 #include "source_light_adapter.h"
 #include "source_model_manager.h"
 #include "bspfile.h"
+#include "builddisp.h"
 #include "collisionutils.h"
 #include "engine/IEngineTrace.h"
 #include "materialsystem/imaterial.h"
@@ -801,6 +802,12 @@ void LoadDisplacements(uint8_t const* file_data, size_t file_size, dheader_t con
         // Displacement faces never take part in the BSP walk.
         g_world.faces[face_index].flags |= kFaceDisp;
         ddispinfo_t const& info = dispinfos[face.dispinfo];
+        // CDispCollTree::AABBTree_Ray: rays pass through displacements flagged SURF_NORAY_COLL
+        // (minTess with the high bit set carries the flags) and non-opaque ones, such as the
+        // translucent tree cards around outdoor maps.
+        bool const no_ray_coll = (info.minTess & 0x80000000) && (info.minTess & CCoreDispInfo::SURF_NORAY_COLL);
+        if (no_ray_coll || !(info.contents & MASK_OPAQUE))
+            continue;
         int const row = (1 << info.power) + 1;
         if (face.numedges != 4 || info.power < MIN_MAP_DISP_POWER || info.power > MAX_MAP_DISP_POWER
             || info.m_iDispVertStart < 0 || info.m_iDispVertStart + row * row > int(dispverts.size()))
