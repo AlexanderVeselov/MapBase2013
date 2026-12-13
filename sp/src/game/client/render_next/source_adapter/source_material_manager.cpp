@@ -155,6 +155,14 @@ void ResolveMaterialProperties(IMaterial* material, Material& out_material)
         out_material.flags |= Material::kWater;
     if (shader && (!Q_stricmp(shader, "UnlitGeneric") || !Q_stricmp(shader, "SDK_UnlitGeneric")))
         out_material.flags |= Material::kUnlit;
+    // UnlitTwoTexture: base * $texture2 * linear modulation, written with alpha 1.
+    bool const two_texture = shader && Q_stristr(shader, "UnlitTwoTexture");
+    if (two_texture)
+    {
+        out_material.flags |= Material::kUnlit | Material::kOpaqueAlpha;
+        out_material.detail_mode = 8;
+        out_material.detail_factor = 1.0f;
+    }
     // DecalModulate multiplies the framebuffer by 2 * lerp(0.5, base, alpha).
     if (shader && Q_stristr(shader, "DecalModulate"))
         out_material.flags |= Material::kDecalModulate | Material::kUnlit;
@@ -199,7 +207,7 @@ void ResolveMaterialProperties(IMaterial* material, Material& out_material)
     for (int i = 0; i < 3; ++i)
         out_material.tint[i] *= color2[i];
     ReadMaterialTint(material, "$detailtint", out_material.detail_tint);
-    if (vertex_lit)
+    if (vertex_lit || two_texture)
     {
         // SetModulationPixelShaderDynamicState_LinearColorSpace / SetPixelShaderConstantGammaToLinear.
         out_material.flags |= Material::kLinearModulation;
@@ -267,6 +275,13 @@ void ResolveMaterialProperties(IMaterial* material, Material& out_material)
     if (vertex_lit)
         ReadTextureTransform(material, "$detailtexturetransform", out_material.detail_transform);
     ApplyTextureScale(DefinedMaterialVar(material, "$detailscale"), out_material.detail_transform, 4.0f);
+    if (two_texture)
+    {
+        // $texture2 rides in the detail slot, on the model coordinates with $texture2transform.
+        float identity[2][4] = {{1, 0, 0, 0}, {0, 1, 0, 0}};
+        std::copy(&identity[0][0], &identity[0][0] + 8, &out_material.detail_transform[0][0]);
+        ReadTextureTransform(material, "$texture2transform", out_material.detail_transform);
+    }
 
     ReadTextureTransform(material, "$bumptransform", out_material.bump_transform);
     ReadTextureTransform(material, "$bumptransform2", out_material.bump2_transform);
@@ -366,6 +381,8 @@ uint32_t SourceMaterialManager::LoadMaterial(gpu::DevicePtr const& device, gpu::
     }
     bool const srgb_detail = vertex_lit ? material.detail_mode != 0 : material.detail_mode == 1;
     material.detail_texture_id = load_texture("$detail", srgb_detail ? Usage::kSrgb : Usage::kRaw);
+    if (shader && Q_stristr(shader, "UnlitTwoTexture"))
+        material.detail_texture_id = load_texture("$texture2", Usage::kSrgb); // sampler 1 reads sRGB
     material.bump_texture_id = load_texture("$bumpmap");
     material.bump2_texture_id = load_texture("$bumpmap2");
     material.blend_mask_id = load_texture("$blendmodulatetexture");

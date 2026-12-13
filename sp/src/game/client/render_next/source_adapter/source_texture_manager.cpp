@@ -439,7 +439,9 @@ uint32_t SourceTextureManager::LoadTexture(gpu::DevicePtr const& device, gpu::Co
     try
     {
         texture = CreateTextureImage(device, cmd_buffer, image_layouts, texture_data.width, texture_data.height,
-            srgb ? gpu::ImageFormat::kRGBA8_SRGB : gpu::ImageFormat::kRGBA8_UNorm, texture_data.mip_pixels,
+            // LDR envmaps are bound with sRGB reads (lightmappedgeneric_dx9_helper.cpp), so texels are
+            // decoded before filtering.
+            srgb || cubemap ? gpu::ImageFormat::kRGBA8_SRGB : gpu::ImageFormat::kRGBA8_UNorm, texture_data.mip_pixels,
             texture_data.layer_count);
     }
     catch (std::exception const& error)

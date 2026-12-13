@@ -12,6 +12,7 @@ static const uint MATERIAL_INVERT_PHONG_MASK = 2048u;
 static const uint MATERIAL_HALF_LAMBERT = 8192u;
 static const uint MATERIAL_SRGB_ALBEDO = 16384u;
 static const uint MATERIAL_DECAL_MODULATE = 65536u;
+static const uint MATERIAL_OPAQUE_ALPHA = 262144u; // UnlitTwoTexture writes alpha 1
 static const uint MATERIAL_LINEAR_MODULATION = 32768u; // VertexLitGeneric: per-instance color is gamma -> linear
 
 struct MaterialData

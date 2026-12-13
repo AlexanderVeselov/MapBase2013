@@ -21,7 +21,8 @@ struct Material
         kEnvBaseAlpha = 64, kEnvNormalAlpha = 128, kEnvParallax = 256, kPhong = 512,
         kPhongBaseAlpha = 1024, kInvertPhongMask = 2048, kLocalCubemap = 4096, kHalfLambert = 8192, kSrgbAlbedo = 16384, kLinearModulation = 32768,
         kDecalModulate = 65536,
-        kNoCull = 131072 // $nocull: drawn without back-face culling.
+        kNoCull = 131072, // $nocull: drawn without back-face culling.
+        kOpaqueAlpha = 262144 // The shader writes alpha 1 (UnlitTwoTexture).
     };
 
     uint32_t albedo_texture_id = 0;

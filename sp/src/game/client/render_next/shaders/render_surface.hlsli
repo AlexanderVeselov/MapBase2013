@@ -284,9 +284,9 @@ float3 SampleAmbientCube(uint offset, float3 normal)
 
 float3 SampleReflection(uint texture_id, float3 direction)
 {
-    // texCUBE: the hardware picks the face and filters across face edges, as in Source.
-    return SrgbToLinear(g_cubemaps[NonUniformResourceIndex(texture_id)].SampleGrad(g_sampler, direction,
-        ddx(direction), ddy(direction)).rgb);
+    // texCUBE: the hardware picks the face, filters across face edges and decodes sRGB per texel.
+    return g_cubemaps[NonUniformResourceIndex(texture_id)].SampleGrad(g_sampler, direction,
+        ddx(direction), ddy(direction)).rgb;
 }
 
 float3 CorrectReflectionParallax(float3 reflection, float3 position, MaterialData material)
@@ -384,6 +384,8 @@ float4 ShadeSurface(PSInput input, bool translucent_pass, bool front_face)
     if ((material.flags & (MATERIAL_ENVMAP_BASE_ALPHA | MATERIAL_SELFILLUM)) != 0)
         alpha = 1.0f;
     alpha *= material.opacity;
+    if ((material.flags & MATERIAL_OPAQUE_ALPHA) != 0)
+        alpha = 1.0f;
     bool coverage = input.lighting_kind == 1 && material.alpha_test != 0 && material.blend == 0
         && g_coverage_samples > 1;
     if (coverage)
@@ -588,5 +590,8 @@ float4 ShadeSurface(PSInput input, bool translucent_pass, bool front_face)
     color *= g_linear_tone_scale;
     if (g_fog_mode != 0 && (material.flags & MATERIAL_NO_FOG) == 0)
         color = lerp(color, material.blend == 2 ? 0.0f : SrgbToLinear(g_fog_color), ComputeFogFactor(input.world_position));
-    return float4(LinearToSrgb(color), alpha * input.modulation.a);
+    float out_alpha = (material.flags & MATERIAL_OPAQUE_ALPHA) != 0 ? 1.0f : alpha * input.modulation.a;
+    // Blended passes render through the sRGB view so blending happens in linear space, as Source's
+    // sRGB writes do on DX10-class hardware (CHardwareConfig::UsesSRGBCorrectBlending).
+    return float4(translucent_pass ? color : LinearToSrgb(color), out_alpha);
 }

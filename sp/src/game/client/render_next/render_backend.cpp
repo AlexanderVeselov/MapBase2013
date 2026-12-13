@@ -68,7 +68,8 @@ bool ResizeRenderTargets(RenderBackendContext& context, RenderBackendResources& 
     context.image_layouts.erase(resources.velocity_texture.get());
     context.image_layouts.erase(resources.depth_texture.get());
     resources.scene_color_texture = context.device->CreateImage(width, height, gpu::ImageFormat::kBGRA8_UNorm,
-        gpu::ImageFlags::kShaderResource | gpu::ImageFlags::kRenderTarget | gpu::ImageFlags::kStorage);
+        gpu::ImageFlags::kShaderResource | gpu::ImageFlags::kRenderTarget | gpu::ImageFlags::kStorage
+            | gpu::ImageFlags::kSrgbViews);
     resources.velocity_texture = context.device->CreateImage(width, height, gpu::ImageFormat::kRG16_Float,
         gpu::ImageFlags::kShaderResource | gpu::ImageFlags::kRenderTarget);
     resources.depth_texture = context.device->CreateImage(width, height, gpu::ImageFormat::kR32_Typeless,

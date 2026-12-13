@@ -26,6 +26,8 @@ void DrawSceneTask::Initialize(gpu::DevicePtr const& device, gpu::BufferPtr cons
     pipeline_desc.depth_attachment_format = gpu::ImageFormat::kR32_Typeless;
     if (pass_type_ == PassType::kTranslucent)
     {
+        // Blended draws write linear color through the scene's sRGB view.
+        pipeline_desc.color_attachment_formats[0] = gpu::ImageFormat::kBGRA8_SRGB;
         pipeline_desc.color_blend_attachments.resize(2);
         pipeline_desc.color_blend_attachments[0].blend_enabled = true;
         pipeline_desc.color_blend_attachments[0].src_color_blend_factor = gpu::BlendFactor::kSrcAlpha;
@@ -62,6 +64,8 @@ void DrawSceneTask::Initialize(gpu::DevicePtr const& device, gpu::BufferPtr cons
         decal_additive_pipeline_ = device->CreateGraphicsPipeline(decal_desc);
         decal_blend.src_color_blend_factor = gpu::BlendFactor::kDstColor;
         decal_blend.dst_color_blend_factor = gpu::BlendFactor::kSrcColor;
+        // DecalModulate disables sRGB writes and modulates the gamma-space framebuffer.
+        decal_desc.color_attachment_formats[0] = gpu::ImageFormat::kBGRA8_UNorm;
         decal_modulate_pipeline_ = device->CreateGraphicsPipeline(decal_desc);
     }
 
@@ -151,9 +155,14 @@ void DrawSceneTask::Execute(RenderTaskContext& context)
         context.backend.cmd_buffer->ClearImage(context.backend_resources.velocity_texture, 0.0f, 0.0f, 0.0f, 0.0f);
     }
 
-    context.backend.cmd_buffer->SetRenderTargets(
-        {context.backend_resources.scene_color_texture, context.backend_resources.velocity_texture},
-        context.backend_resources.depth_texture);
+    auto set_render_targets = [&](bool srgb_color)
+    {
+        context.backend.cmd_buffer->SetRenderTargets(
+            {context.backend_resources.scene_color_texture, context.backend_resources.velocity_texture},
+            context.backend_resources.depth_texture, srgb_color ? 1u : 0u);
+    };
+    bool srgb_color = pass_type_ == PassType::kTranslucent;
+    set_render_targets(srgb_color);
     if (pass_type_ == PassType::kOpaque)
     {
         context.backend.cmd_buffer->ClearDepthImage(context.backend_resources.depth_texture, 1.0f);
@@ -251,11 +260,22 @@ void DrawSceneTask::Execute(RenderTaskContext& context)
             : material.blend == Material::kAdditive ? &decal_additive_pipeline_ : &decal_pipeline_;
         if (wanted != bound_decal_pipeline)
         {
+            bool const wants_srgb = wanted != &decal_modulate_pipeline_;
+            if (wants_srgb != srgb_color)
+            {
+                set_render_targets(wants_srgb);
+                srgb_color = wants_srgb;
+            }
             commands.BindPipeline(*wanted);
             commands.BindDescriptorSet(descriptor_set_);
             bound_decal_pipeline = wanted;
         }
         draw_instance(index);
+    }
+    if (pass_type_ == PassType::kTranslucent && !srgb_color)
+    {
+        set_render_targets(true);
+        srgb_color = true;
     }
     if (bound_decal_pipeline)
     {
