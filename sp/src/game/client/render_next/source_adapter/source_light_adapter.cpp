@@ -2,6 +2,7 @@
 #include "source_light_adapter.h"
 
 #include "../render_scene.h"
+#include "source_static_prop_lighting.h"
 #include "bspfile.h"
 #include "filesystem.h"
 #include "materialsystem/imaterialsystemhardwareconfig.h"
@@ -141,6 +142,7 @@ void SourceLightAdapter::LoadWorldLights(char const* level_name, RenderScene& io
 {
     io_scene.lights.Clear();
     g_world_lights.clear();
+    ResetStaticPropLightingWorld();
 
     CUtlBuffer bsp_buffer;
     if (!TryReadBspFile(level_name, bsp_buffer))
@@ -169,6 +171,7 @@ void SourceLightAdapter::LoadWorldLights(char const* level_name, RenderScene& io
     }
 
     g_world_lights = world_lights;
+    LoadStaticPropLightingWorld(file_data, file_size, header, hdr);
     for (dworldlight_t const& world_light : world_lights)
     {
         if (world_light.type != emit_skylight)

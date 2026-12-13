@@ -8,8 +8,14 @@
 #include <vector>
 
 // Appends Source's model lighting at a point as a six-axis ambient cube; returns its offset.
-uint32_t AppendAmbientCube(Vector const& world_position, RenderScene& io_scene, Vector const* bounds_min = nullptr,
-    Vector const* bounds_max = nullptr);
+uint32_t AppendAmbientCube(Vector const& world_position, bool ambient_boost, RenderScene& io_scene);
+
+struct dworldlight_t;
+
+// Appends a model lighting block: six ambient cube faces (w of the first = local light count),
+// then four float4 per local light; returns its offset.
+uint32_t AppendLightingBlock(Vector const (&cube)[6], dworldlight_t const* const* lights, Vector const* colors,
+    int count, RenderScene& io_scene);
 
 class SourceModelManager
 {
@@ -33,6 +39,7 @@ private:
         uint32_t checksum;
         uint32_t lod;
         std::vector<uint32_t> group_sizes;
+        bool ambient_boost; // STUDIOHDR_FLAGS_AMBIENT_BOOST
     };
 
     static bool AppendInstanceRanges(std::vector<ModelMeshRange> const& cached_instances, int body,

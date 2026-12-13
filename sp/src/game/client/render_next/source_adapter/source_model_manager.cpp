@@ -15,6 +15,9 @@
 #include "optimize.h"
 #include "source_scene_utils.h"
 #include "source_light_adapter.h"
+#include "source_static_prop_lighting.h"
+#include "dlight.h"
+#include "iefx.h"
 #include "engine/IEngineTrace.h"
 
 #include <algorithm>
@@ -268,9 +271,16 @@ void AppendFloat4(MirroredBuffer<AmbientCubeColorData>& out, float x, float y, f
 }
 }
 
-uint32_t AppendAmbientCube(Vector const& world_position, RenderScene& io_scene, Vector const* bounds_min,
-    Vector const* bounds_max)
+uint32_t AppendAmbientCube(Vector const& world_position, bool ambient_boost, RenderScene& io_scene)
 {
+    // The engine's own light cache for dynamic models, when the world data is loaded.
+    {
+        dlight_t* active_dlights[MAX_DLIGHTS];
+        bool const dynamic_lights = effects && effects->CL_GetActiveDLights(active_dlights) != 0;
+        uint32_t offset;
+        if (AppendDynamicModelLighting(world_position, ambient_boost, dynamic_lights, io_scene, offset))
+            return offset;
+    }
     static Vector const axes[6] = {Vector(1, 0, 0), Vector(-1, 0, 0), Vector(0, 1, 0),
         Vector(0, -1, 0), Vector(0, 0, 1), Vector(0, 0, -1)};
     static ConVarRef r_worldlights("r_worldlights");
@@ -294,15 +304,8 @@ uint32_t AppendAmbientCube(Vector const& world_position, RenderScene& io_scene, 
             if (light.type != emit_point && light.type != emit_spotlight && light.type != emit_surface
                 && light.type != emit_skylight)
                 continue;
-            if (light.type != emit_skylight)
-            {
-                Vector nearest = world_position;
-                if (bounds_min && bounds_max)
-                    for (int axis = 0; axis < 3; ++axis)
-                        nearest[axis] = clamp(light.origin[axis], (*bounds_min)[axis], (*bounds_max)[axis]);
-                if (nearest.DistToSqr(light.origin) > ranges_squared[light_index])
-                    continue;
-            }
+            if (light.type != emit_skylight && world_position.DistToSqr(light.origin) > ranges_squared[light_index])
+                continue;
             float style = light.style == 0 ? 1.0f : engine->LightStyleValue(light.style);
             if (style <= 0.0f)
                 continue;
@@ -321,20 +324,9 @@ uint32_t AppendAmbientCube(Vector const& world_position, RenderScene& io_scene, 
 
             float point_ratio = WorldLightRatio(light, world_position, candidate.direction);
             candidate.fold = candidate.color * point_ratio;
-            float rank_ratio = point_ratio;
-            if (bounds_min && bounds_max)
-            {
-                // Static props pick their lights against their bounds, so a light close to one end of
-                // a large prop is evaluated per vertex even when it misses the lighting origin.
-                Vector closest;
-                for (int axis = 0; axis < 3; ++axis)
-                    closest[axis] = clamp(light.origin[axis], (*bounds_min)[axis], (*bounds_max)[axis]);
-                Vector unused;
-                rank_ratio = (std::max)(rank_ratio, WorldLightRatio(light, closest, unused));
-            }
-            if (rank_ratio * VectorMaximum(candidate.color) < 1.0f / 1024.0f)
+            if (point_ratio * VectorMaximum(candidate.color) < 1.0f / 1024.0f)
                 continue;
-            candidate.rank = rank_ratio * (candidate.color.x + candidate.color.y + candidate.color.z);
+            candidate.rank = point_ratio * (candidate.color.x + candidate.color.y + candidate.color.z);
             candidates.push_back(candidate);
         }
 
@@ -353,37 +345,48 @@ uint32_t AppendAmbientCube(Vector const& world_position, RenderScene& io_scene, 
             if (selectable && (int(selected.size()) >= max_lights || visibility_tests >= kMaxVisibilityTests))
                 break;
             ++visibility_tests;
-            bool const origin_sees = sky ? SkyVisible(world_position, candidate.direction)
+            bool const visible = sky ? SkyVisible(world_position, candidate.direction)
                 : WorldLightVisible(world_position, light.origin);
-            bool const visible = origin_sees
-                || (!sky && bounds_min && bounds_max && WorldLightVisible((*bounds_min + *bounds_max) * 0.5f, light.origin));
             if (!visible)
                 continue;
 
             // The engine's sample at the origin already contains this light (as one of its local
             // lights or folded into the cube, with the same N.L weights); take it out before it is
             // added back per vertex, or by the shadowed sun pass.
-            if (origin_sees)
+            for (int i = 0; i < 6; ++i)
             {
-                for (int i = 0; i < 6; ++i)
-                {
-                    cube[i] -= candidate.fold * (std::max)(DotProduct(axes[i], candidate.direction), 0.0f);
-                    cube[i] = cube[i].Max(vec3_origin);
-                }
+                cube[i] -= candidate.fold * (std::max)(DotProduct(axes[i], candidate.direction), 0.0f);
+                cube[i] = cube[i].Max(vec3_origin);
             }
             if (selectable)
                 selected.push_back(candidate);
         }
     }
 
+    dworldlight_t const* lights[4];
+    Vector colors[4];
+    int count = 0;
+    for (LocalLightCandidate const& candidate : selected)
+    {
+        lights[count] = candidate.light;
+        colors[count] = candidate.color;
+        ++count;
+    }
+    return AppendLightingBlock(cube, lights, colors, count, io_scene);
+}
+
+uint32_t AppendLightingBlock(Vector const (&cube)[6], dworldlight_t const* const* lights, Vector const* colors,
+    int count, RenderScene& io_scene)
+{
     // Layout: 6 cube faces (w of the first = local light count), then 4 float4 per local light.
     MirroredBuffer<AmbientCubeColorData>& out = io_scene.ambient_cubes;
     uint32_t ambient_cube_offset = out.Size();
     for (int i = 0; i < 6; ++i)
-        AppendFloat4(out, cube[i].x, cube[i].y, cube[i].z, i == 0 ? float(selected.size()) : 0.0f);
-    for (LocalLightCandidate const& candidate : selected)
+        AppendFloat4(out, cube[i].x, cube[i].y, cube[i].z, i == 0 ? float(count) : 0.0f);
+    for (int light_index = 0; light_index < count; ++light_index)
     {
-        dworldlight_t const& light = *candidate.light;
+        dworldlight_t const& light = *lights[light_index];
+        Vector const& color = colors[light_index];
         // WorldLightToMaterialLight: surfaces are 180 degree spotlights with a cosine falloff.
         float type = light.type == emit_skylight ? 2.0f : (light.type == emit_point ? 0.0f : 1.0f);
         float atten0 = light.constant_attn, atten1 = light.linear_attn, atten2 = light.quadratic_attn;
@@ -403,7 +406,7 @@ uint32_t AppendAmbientCube(Vector const& world_position, RenderScene& io_scene, 
         if (atten0 == 0.0f && atten1 == 0.0f && atten2 == 0.0f)
             atten0 = 1.0f;
         float spot_scale = theta_dot != phi_dot ? 1.0f / (theta_dot - phi_dot) : 1.0f;
-        AppendFloat4(out, candidate.color.x, candidate.color.y, candidate.color.z, type);
+        AppendFloat4(out, color.x, color.y, color.z, type);
         AppendFloat4(out, light.origin.x, light.origin.y, light.origin.z, falloff);
         AppendFloat4(out, light.normal.x, light.normal.y, light.normal.z, phi_dot);
         AppendFloat4(out, atten0, atten1, atten2, spot_scale);
@@ -551,7 +554,7 @@ bool SourceModelManager::AppendInstanceRanges(std::vector<ModelMeshRange> const&
     // from the lighting cache at the lighting origin, like dynamic models. The cube is refreshed
     // every frame (SourceRenderableEntityAdapter) so switchable light styles are followed.
     bool const ambient_lit = lighting_origin && (!prop || groups.empty());
-    uint32_t ambient_cube_offset = ambient_lit ? AppendAmbientCube(*lighting_origin, io_scene)
+    uint32_t ambient_cube_offset = ambient_lit ? AppendAmbientCube(*lighting_origin, cached_instances.front().ambient_boost, io_scene)
         : RenderInstance::kInvalidAmbientCubeOffset;
 
     bool appended = false;
@@ -735,7 +738,8 @@ bool SourceModelManager::AppendLoadedModelGeometry(char const* model_name, int s
                 instance.bone_count = 0;
                 instance.is_visible = RenderInstance::kVisible;
                 out_cached_instances.push_back({instance, body_part->base, body_part->nummodels, model_index,
-                    static_cast<uint32_t>(studio_hdr->checksum), static_cast<uint32_t>(lod_index), std::move(group_sizes)});
+                    static_cast<uint32_t>(studio_hdr->checksum), static_cast<uint32_t>(lod_index), std::move(group_sizes),
+                    (studio_hdr->flags & STUDIOHDR_FLAGS_AMBIENT_BOOST) != 0});
             }
         }
     }

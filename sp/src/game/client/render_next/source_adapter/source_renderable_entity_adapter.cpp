@@ -12,6 +12,7 @@
 #include "model_types.h"
 #include "source_scene_utils.h"
 #include "source_model_manager.h"
+#include "source_static_prop_lighting.h"
 #include "dlight.h"
 #include "iefx.h"
 
@@ -19,6 +20,7 @@
 
 #include <cstdlib>
 #include <unordered_map>
+#include <vector>
 
 namespace
 {
@@ -124,8 +126,10 @@ void SourceRenderableEntityAdapter::UpdateRenderableEntities(RenderScene& scene,
                 && scene.instances[first].ambient_cube_offset != RenderInstance::kInvalidAmbientCubeOffset;
             Vector bounds_min, bounds_max;
             collideable->WorldSpaceSurroundingBounds(&bounds_min, &bounds_max);
+            studiohdr_t const* studio_hdr = modelinfo->GetStudiomodel(renderable->GetModel());
+            bool const ambient_boost = studio_hdr && (studio_hdr->flags & STUDIOHDR_FLAGS_AMBIENT_BOOST);
             build_cache.props[renderable] = {first, scene.instances.Size(), lighting_origin, bounds_min, bounds_max,
-                ambient_lit};
+                ambient_lit, ambient_boost};
         }
         build_cache.static_transforms = scene.transforms.ToVector();
         build_cache.static_instances = scene.instances.ToVector();
@@ -176,7 +180,16 @@ void SourceRenderableEntityAdapter::UpdateRenderableEntities(RenderScene& scene,
                     }
                     else
                     {
-                        AppendAmbientCube(range.lighting_origin, scene, &range.bounds_min, &range.bounds_max);
+                        // CreateStaticLightingCache + ComputeStaticLightingForCacheEntry run once, on
+                        // the first draw as in the engine; light styles are added on top each time.
+                        if (!range.base_lighting.valid)
+                            ComputeStaticPropBaseLighting(range.lighting_origin, range.bounds_min, range.bounds_max,
+                                range.base_lighting);
+                        if (range.base_lighting.valid)
+                            AppendStaticPropLighting(range.lighting_origin, range.base_lighting, range.ambient_boost,
+                                dynamic_lights, scene);
+                        else
+                            AppendAmbientCube(range.lighting_origin, range.ambient_boost, scene);
                         range.lighting.assign(scene.ambient_cubes.Data() + ambient_cube_offset,
                             scene.ambient_cubes.Data() + scene.ambient_cubes.Size());
                         range.lighting_signature = dynamic_lights ? 0 : lighting_signature;
@@ -216,6 +229,42 @@ void SourceRenderableEntityAdapter::UpdateRenderableEntities(RenderScene& scene,
     if (highest_entity_index < 0)
     {
         return;
+    }
+
+    // LightcacheGetDynamic takes a cache cell's lighting origin from the first model drawn in it.
+    // Claim the cells in CRendering3dView::DrawOpaqueRenderables order: the opaque entity buckets
+    // with NPCs held back to the end, then the translucent entities.
+    if (renderables)
+    {
+        auto claim = [&](IClientRenderable* renderable)
+        {
+            model_t const* model = renderable ? renderable->GetModel() : nullptr;
+            if (!model || modelinfo->GetModelType(model) != mod_studio || build_cache.props.count(renderable))
+                return;
+            Vector lighting_origin;
+            modelinfo->GetIlluminationPoint(model, renderable, renderable->GetRenderOrigin(),
+                renderable->GetRenderAngles(), &lighting_origin);
+            ClaimDynamicModelLighting(lighting_origin);
+        };
+        std::vector<IClientRenderable*> npcs;
+        for (int bucket = 0; bucket < RENDER_GROUP_CFG_NUM_OPAQUE_ENT_BUCKETS; ++bucket)
+        {
+            int const group = RENDER_GROUP_OPAQUE_ENTITY_HUGE + 2 * bucket;
+            for (int n = 0; n < renderables->m_RenderGroupCounts[group]; ++n)
+            {
+                IClientRenderable* renderable = renderables->m_RenderGroups[group][n].m_pRenderable;
+                IClientUnknown* unknown = renderable ? renderable->GetIClientUnknown() : nullptr;
+                C_BaseEntity* entity = unknown ? unknown->GetBaseEntity() : nullptr;
+                if (entity && entity->IsNPC())
+                    npcs.push_back(renderable);
+                else
+                    claim(renderable);
+            }
+        }
+        for (IClientRenderable* renderable : npcs)
+            claim(renderable);
+        for (int n = 0; n < renderables->m_RenderGroupCounts[RENDER_GROUP_TRANSLUCENT_ENTITY]; ++n)
+            claim(renderables->m_RenderGroups[RENDER_GROUP_TRANSLUCENT_ENTITY][n].m_pRenderable);
     }
 
     for (int entity_index = 0; entity_index <= highest_entity_index; ++entity_index)
