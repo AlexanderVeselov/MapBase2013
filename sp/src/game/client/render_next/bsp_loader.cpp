@@ -993,10 +993,6 @@ struct BspGeometryBuilder
                         v.y = DotProduct(offset, basis_v);
                         polygon.push_back(v);
                     }
-                    Vector const tri_normal = (polygon[2].vertex.pos - polygon[0].vertex.pos)
-                        .Cross(polygon[1].vertex.pos - polygon[0].vertex.pos);
-                    if (DotProduct(tri_normal, basis_normal) <= 0.0f)
-                        continue;
                     for (int edge = 0; edge < 4 && polygon.size() >= 3; ++edge)
                     {
                         Vector2D const& a = quad[edge];
@@ -1077,8 +1073,7 @@ struct BspGeometryBuilder
             surface.index_count = range.index_count;
             surface.lightmap_index = range.lightmap_index;
             surface.normal = bsp.planes[face.planenum].normal;
-            if (face.side)
-                surface.normal = -surface.normal;
+            surface.plane_dist = bsp.planes[face.planenum].dist;
             surface.displacement = face.dispinfo != -1;
             surface.mins.Init(FLT_MAX, FLT_MAX, FLT_MAX);
             surface.maxs.Init(-FLT_MAX, -FLT_MAX, -FLT_MAX);

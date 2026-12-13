@@ -5,6 +5,9 @@
 #include "source_material_manager.h"
 #include "source_scene_utils.h"
 #include "iefx.h"
+#include "gametrace.h"
+#include "engine/ivmodelinfo.h"
+#include "model_types.h"
 #include "materialsystem/imaterial.h"
 #include "materialsystem/imaterialvar.h"
 
@@ -149,50 +152,49 @@ bool SourceDecalManager::ResolveMaterial(char const* material_name, gpu::DeviceP
     return material.width > 0.0f && material.height > 0.0f;
 }
 
+// R_DecalShoot_ / R_DecalNode / R_DecalLeaf: planar faces take the decal when the impact lies
+// within DECAL_DISTANCE of their plane (on either side); displacements when their bounds touch
+// the decal's half size, then per triangle unless the impact is m_Size or more in front of it
+// (CDispInfo::TestAddDecalTri). The basis comes from the face's BSP plane (R_DecalVertsClip).
 void SourceDecalManager::BuildGeometry(RenderScene const& scene, Vector const& position, Vector const* s_axis,
     DecalMaterial const& material, std::vector<Vertex>& out_vertices, std::vector<uint32_t>& out_indices,
-    std::vector<Piece>& out_pieces, Vector* out_normal) const
+    std::vector<Piece>& out_pieces) const
 {
-    float nearest_distance = FLT_MAX;
-    float const radius = 0.5f * std::sqrt(material.width * material.width + material.height * material.height);
+    constexpr float kDecalDistance = 4.0f;
+    float const size = 0.5f * (std::max)(material.width, material.height);
     float const inv_width = 1.0f / material.width;
     float const inv_height = 1.0f / material.height;
     std::vector<DecalClipVertex> polygon;
     std::vector<DecalClipVertex> scratch;
 
-    for (DecalSurface const& surface : surfaces_)
+    for (uint32_t surface_index = 0; surface_index < surfaces_.size(); ++surface_index)
     {
-        if (position.x + radius < surface.mins.x || position.x - radius > surface.maxs.x
-            || position.y + radius < surface.mins.y || position.y - radius > surface.maxs.y
-            || position.z + radius < surface.mins.z || position.z - radius > surface.maxs.z)
+        DecalSurface const& surface = surfaces_[surface_index];
+        if (surface.displacement)
+        {
+            if (!(position.x - size < surface.maxs.x && position.x + size > surface.mins.x
+                && position.y - size < surface.maxs.y && position.y + size > surface.mins.y
+                && position.z - size < surface.maxs.z && position.z + size > surface.mins.z))
+                continue;
+        }
+        else if (std::fabs(DotProduct(position, surface.normal) - surface.plane_dist) >= kDecalDistance)
+        {
             continue;
+        }
 
         Vertex const* vertices = scene.vertices.Data() + surface.first_vertex;
         uint32_t const* indices = scene.indices.Data() + surface.first_index;
-        if (!surface.displacement)
-        {
-            // Only surfaces in front of the impact, within the decal's reach (R_DecalNode).
-            float const distance = DotProduct(position - vertices[indices[0]].pos, surface.normal);
-            if (distance > radius || distance < -1.0f)
-                continue;
-        }
-
         Vector basis_s, basis_t;
         ComputeDecalBasis(surface.normal, s_axis, basis_s, basis_t);
         uint32_t const piece_first_index = static_cast<uint32_t>(out_indices.size());
-        uint32_t const piece_first_vertex = static_cast<uint32_t>(out_vertices.size());
         for (uint32_t tri = 0; tri + 2 < surface.index_count; tri += 3)
         {
-            Vector const& p0 = vertices[indices[tri]].pos;
-            Vector const& p1 = vertices[indices[tri + 1]].pos;
-            Vector const& p2 = vertices[indices[tri + 2]].pos;
             if (surface.displacement)
             {
-                Vector tri_normal = (p2 - p0).Cross(p1 - p0);
-                if (DotProduct(tri_normal, surface.normal) <= 0.0f || !tri_normal.NormalizeInPlace())
-                    continue;
-                float const distance = DotProduct(position - p0, tri_normal);
-                if (distance > radius || distance < -radius)
+                Vector const& p0 = vertices[indices[tri]].pos;
+                Vector tri_normal = (vertices[indices[tri + 2]].pos - p0).Cross(vertices[indices[tri + 1]].pos - p0);
+                VectorNormalize(tri_normal);
+                if (DotProduct(tri_normal, position - p0) >= size)
                     continue;
             }
 
@@ -224,55 +226,59 @@ void SourceDecalManager::BuildGeometry(RenderScene const& scene, Vector const& p
 
         uint32_t const index_count = static_cast<uint32_t>(out_indices.size()) - piece_first_index;
         if (index_count != 0)
-        {
-            out_pieces.push_back({piece_first_index, index_count, surface.lightmap_index});
-            float const distance = std::fabs(DotProduct(position - out_vertices[piece_first_vertex].pos, surface.normal));
-            if (out_normal && distance < nearest_distance)
-            {
-                nearest_distance = distance;
-                *out_normal = surface.normal;
-            }
-        }
+            out_pieces.push_back({surface_index, piece_first_index, index_count});
     }
 }
 
-// R_DecalIntersect: a new decal that covers more than r_decal_overlap_area of at least
-// r_decal_overlap_count existing decals replaces the one it overlaps least.
-void SourceDecalManager::RemoveOverlappedDecal(Decal const& decal)
+// R_DecalIntersect: before a decal is added to a surface, the existing decals on that surface are
+// tested by projecting the new decal's extents into each one's [0,1] decal space. When at least
+// r_decal_overlap_count of them are covered by more than r_decal_overlap_area, the one covered
+// least is removed.
+void SourceDecalManager::RemoveOverlappedDecal(uint32_t surface, Vector const& position, Vector const* s_axis,
+    float width, float height)
 {
     static ConVarRef r_decal_overlap_count("r_decal_overlap_count");
     static ConVarRef r_decal_overlap_area("r_decal_overlap_area");
     int const max_overlaps = r_decal_overlap_count.IsValid() ? r_decal_overlap_count.GetInt() : 3;
     float const min_area = r_decal_overlap_area.IsValid() ? r_decal_overlap_area.GetFloat() : 0.4f;
-    if (max_overlaps <= 0)
-        return;
+
+    Vector const& normal = surfaces_[surface].normal;
+    Vector basis_s, basis_t;
+    ComputeDecalBasis(normal, s_axis, basis_s, basis_t);
+    Vector const extent_s = basis_s * (width * 0.5f);
+    Vector const extent_t = basis_t * (height * 0.5f);
 
     int count = 0;
     auto victim = decals_.end();
-    float victim_area = FLT_MAX;
+    float victim_area = 2.0f;
     for (auto it = decals_.begin(); it != decals_.end(); ++it)
     {
-        if (DotProduct(it->normal, decal.normal) < 0.9f
-            || std::fabs(DotProduct(it->position - decal.position, decal.normal)) > 1.0f)
+        if (it->surface != surface)
             continue;
-        // The existing decal's box in the new decal's texture space.
-        Vector const offset = it->position - decal.position;
-        float const cx = DotProduct(offset, decal.basis_s) / decal.width + 0.5f;
-        float const cy = DotProduct(offset, decal.basis_t) / decal.height + 0.5f;
-        float const hx = 0.5f * it->width / decal.width;
-        float const hy = 0.5f * it->height / decal.height;
-        float const min_x = (std::max)(cx - hx, 0.0f), max_x = (std::min)(cx + hx, 1.0f);
-        float const min_y = (std::max)(cy - hy, 0.0f), max_y = (std::min)(cy + hy, 1.0f);
-        if (min_x >= max_x || min_y >= max_y)
-            continue;
-        float const area = (max_x - min_x) * (max_y - min_y);
-        if (area <= min_area)
-            continue;
-        ++count;
-        if (area <= victim_area)
+        Vector test_s, test_t;
+        ComputeDecalBasis(normal, it->has_s_axis ? &it->s_axis : nullptr, test_s, test_t);
+        test_s /= it->width;
+        test_t /= it->height;
+        float const dx = DotProduct(it->position, test_s);
+        float const dy = DotProduct(it->position, test_t);
+        Vector2D const decal_min(DotProduct(position - extent_s, test_s) - dx + 0.5f,
+            DotProduct(position - extent_t, test_t) - dy + 0.5f);
+        Vector2D const decal_max(DotProduct(position + extent_s, test_s) - dx + 0.5f,
+            DotProduct(position + extent_t, test_t) - dy + 0.5f);
+        Vector2D const union_min((std::max)(decal_min.x, 0.0f), (std::max)(decal_min.y, 0.0f));
+        Vector2D const union_max((std::min)(decal_max.x, 1.0f), (std::min)(decal_max.y, 1.0f));
+        if (union_min.x < 1.0f && union_min.y < 1.0f && union_max.x > 0.0f && union_max.y > 0.0f)
         {
-            victim = it;
-            victim_area = area;
+            float const area = (union_max.x - union_min.x) * (union_max.y - union_min.y);
+            if (area > min_area)
+            {
+                ++count;
+                if (victim == decals_.end() || area <= victim_area)
+                {
+                    victim = it;
+                    victim_area = area;
+                }
+            }
         }
     }
     if (count >= max_overlaps && victim != decals_.end())
@@ -295,8 +301,8 @@ bool SourceDecalManager::Allocate(uint32_t vertex_count, uint32_t index_count, u
     // The pool is a ring: the space handed out now belonged to the oldest decals.
     decals_.erase(std::remove_if(decals_.begin(), decals_.end(), [&](Decal const& decal)
     {
-        return RangesOverlap(decal.first_vertex, decal.vertex_count, out_vertex, vertex_count)
-            || RangesOverlap(decal.first_index, decal.index_count, out_index, index_count);
+        return RangesOverlap(decal.pool_vertex, decal.pool_vertex_count, out_vertex, vertex_count)
+            || RangesOverlap(decal.pool_index, decal.pool_index_count, out_index, index_count);
     }), decals_.end());
     return true;
 }
@@ -311,11 +317,52 @@ void SourceDecalManager::BuildWorld(BspDecalData&& decal_data, RenderScene& scen
     decals_.clear();
     g_pending_decals.clear();
 
+    pending_static_decals_ = std::move(decal_data.static_decals);
+    static_decal_instances_.clear();
+
+    pool_first_vertex_ = scene.vertices.Append(std::vector<Vertex>(kPoolVertexCount)).offset;
+    pool_first_index_ = scene.indices.Append(std::vector<uint32_t>(kPoolIndexCount, 0u)).offset;
+    pool_vertex_cursor_ = 0;
+    pool_index_cursor_ = 0;
+    pool_ready_ = true;
+}
+
+// Hits what CDecal::StaticDecal's trace hits: brushes and world, skipping what its
+// CTraceFilterValidForDecal ignores (props, weapons, items) and invisible entities.
+class StaticDecalTraceFilter final : public CTraceFilter
+{
+public:
+    bool ShouldHitEntity(IHandleEntity* handle, int) override
+    {
+        if (staticpropmgr && staticpropmgr->IsStaticProp(handle))
+            return false;
+        C_BaseEntity* entity = EntityFromEntityHandle(handle);
+        if (!entity)
+            return true;
+        if (entity->IsEffectActive(EF_NODRAW))
+            return false;
+        model_t const* model = entity->GetModel();
+        return !model || modelinfo->GetModelType(model) == mod_brush;
+    }
+};
+
+void SourceDecalManager::BuildStaticDecals(RenderScene& scene, gpu::DevicePtr const& device,
+    gpu::CommandBuffer& cmd_buffer, std::unordered_map<gpu::Image*, gpu::ImageLayout>& image_layouts,
+    SourceTextureManager& texture_manager, SourceMaterialManager& material_manager)
+{
     std::vector<Vertex> vertices;
     std::vector<uint32_t> indices;
     std::vector<Piece> pieces;
-    for (BspStaticDecal const& static_decal : decal_data.static_decals)
+    StaticDecalTraceFilter filter;
+    for (BspStaticDecal const& static_decal : pending_static_decals_)
     {
+        // Decals that land on an entity follow it in the engine; only world decals are built here.
+        trace_t trace;
+        UTIL_TraceLine(static_decal.origin - Vector(5, 5, 5), static_decal.origin + Vector(5, 5, 5), MASK_SOLID,
+            &filter, &trace);
+        if (trace.m_pEnt && !trace.m_pEnt->IsWorld())
+            continue;
+
         DecalMaterial material;
         if (!ResolveMaterial(static_decal.material_name.c_str(), device, cmd_buffer, image_layouts, scene,
                 texture_manager, material_manager, material))
@@ -330,17 +377,17 @@ void SourceDecalManager::BuildWorld(BspDecalData&& decal_data, RenderScene& scen
         uint32_t const first_index = scene.indices.Append(indices).offset;
         for (Piece const& piece : pieces)
         {
-            uint32_t instance = AddRenderInstance(scene.instances, first_vertex, first_index + piece.first_index,
-                piece.index_count, material.material_index, 0, piece.lightmap_index);
-            scene.instances.Data()[instance].is_visible = RenderInstance::kDecal;
+            RenderInstance instance = {};
+            instance.vertex_offset = first_vertex;
+            instance.index_offset = first_index + piece.first_index;
+            instance.index_count = piece.index_count;
+            instance.material_index = material.material_index;
+            instance.lightmap_index = surfaces_[piece.surface].lightmap_index;
+            instance.is_visible = RenderInstance::kDecal;
+            static_decal_instances_.push_back(instance);
         }
     }
-
-    pool_first_vertex_ = scene.vertices.Append(std::vector<Vertex>(kPoolVertexCount)).offset;
-    pool_first_index_ = scene.indices.Append(std::vector<uint32_t>(kPoolIndexCount, 0u)).offset;
-    pool_vertex_cursor_ = 0;
-    pool_index_cursor_ = 0;
-    pool_ready_ = true;
+    pending_static_decals_.clear();
 }
 
 void SourceDecalManager::Update(RenderScene& scene, gpu::DevicePtr const& device, gpu::CommandBuffer& cmd_buffer,
@@ -350,43 +397,59 @@ void SourceDecalManager::Update(RenderScene& scene, gpu::DevicePtr const& device
     if (!pool_ready_)
         return;
 
+    if (!pending_static_decals_.empty())
+        BuildStaticDecals(scene, device, cmd_buffer, image_layouts, texture_manager, material_manager);
+    scene.instances.Append(static_decal_instances_.begin(), static_decal_instances_.end());
+
     static ConVarRef r_decals("r_decals");
     size_t const max_decals = r_decals.IsValid() ? static_cast<size_t>((std::max)(r_decals.GetInt(), 0)) : 2048;
     std::vector<Vertex> vertices;
     std::vector<uint32_t> indices;
+    std::vector<Piece> pieces;
     for (PendingDecal const& pending : g_pending_decals)
     {
         DecalMaterial material;
         if (!ResolveMaterial(pending.material_name.c_str(), device, cmd_buffer, image_layouts, scene, texture_manager,
                 material_manager, material))
             continue;
-        Decal decal;
+        Vector const* s_axis = pending.has_s_axis ? &pending.s_axis : nullptr;
         vertices.clear();
         indices.clear();
-        BuildGeometry(scene, pending.position, pending.has_s_axis ? &pending.s_axis : nullptr, material, vertices,
-            indices, decal.pieces, &decal.normal);
-        if (decal.pieces.empty()
-            || !Allocate(static_cast<uint32_t>(vertices.size()), static_cast<uint32_t>(indices.size()),
-                decal.first_vertex, decal.first_index))
+        pieces.clear();
+        BuildGeometry(scene, pending.position, s_axis, material, vertices, indices, pieces);
+        uint32_t pool_vertex = 0, pool_index = 0;
+        if (pieces.empty()
+            || !Allocate(static_cast<uint32_t>(vertices.size()), static_cast<uint32_t>(indices.size()), pool_vertex,
+                pool_index))
             continue;
-        decal.position = pending.position;
-        decal.width = material.width;
-        decal.height = material.height;
-        ComputeDecalBasis(decal.normal, pending.has_s_axis ? &pending.s_axis : nullptr, decal.basis_s, decal.basis_t);
-        RemoveOverlappedDecal(decal);
-        decal.vertex_count = static_cast<uint32_t>(vertices.size());
-        decal.index_count = static_cast<uint32_t>(indices.size());
-        decal.material_index = material.material_index;
-        decal.color[0] = pending.color.r / 255.0f;
-        decal.color[1] = pending.color.g / 255.0f;
-        decal.color[2] = pending.color.b / 255.0f;
-        std::copy(vertices.begin(), vertices.end(), scene.vertices.Data() + decal.first_vertex);
-        std::copy(indices.begin(), indices.end(), scene.indices.Data() + decal.first_index);
-        scene.vertices.MarkDirtyRange(decal.first_vertex, decal.vertex_count);
-        scene.indices.MarkDirtyRange(decal.first_index, decal.index_count);
-        for (Piece& piece : decal.pieces)
-            piece.first_index += decal.first_index;
-        decals_.push_back(std::move(decal));
+        std::copy(vertices.begin(), vertices.end(), scene.vertices.Data() + pool_vertex);
+        std::copy(indices.begin(), indices.end(), scene.indices.Data() + pool_index);
+        scene.vertices.MarkDirtyRange(pool_vertex, static_cast<uint32_t>(vertices.size()));
+        scene.indices.MarkDirtyRange(pool_index, static_cast<uint32_t>(indices.size()));
+
+        for (Piece const& piece : pieces)
+        {
+            RemoveOverlappedDecal(piece.surface, pending.position, s_axis, material.width, material.height);
+            Decal decal;
+            decal.surface = piece.surface;
+            decal.first_vertex = pool_vertex;
+            decal.first_index = pool_index + piece.first_index;
+            decal.index_count = piece.index_count;
+            decal.pool_vertex = pool_vertex;
+            decal.pool_vertex_count = static_cast<uint32_t>(vertices.size());
+            decal.pool_index = pool_index;
+            decal.pool_index_count = static_cast<uint32_t>(indices.size());
+            decal.material_index = material.material_index;
+            decal.color[0] = pending.color.r / 255.0f;
+            decal.color[1] = pending.color.g / 255.0f;
+            decal.color[2] = pending.color.b / 255.0f;
+            decal.position = pending.position;
+            decal.has_s_axis = pending.has_s_axis;
+            decal.s_axis = pending.s_axis;
+            decal.width = material.width;
+            decal.height = material.height;
+            decals_.push_back(decal);
+        }
     }
     g_pending_decals.clear();
     while (decals_.size() > max_decals)
@@ -394,11 +457,8 @@ void SourceDecalManager::Update(RenderScene& scene, gpu::DevicePtr const& device
 
     for (Decal const& decal : decals_)
     {
-        for (Piece const& piece : decal.pieces)
-        {
-            uint32_t instance = AddRenderInstance(scene.instances, decal.first_vertex, piece.first_index,
-                piece.index_count, decal.material_index, 0, piece.lightmap_index, decal.color);
-            scene.instances.Data()[instance].is_visible = RenderInstance::kDecal;
-        }
+        uint32_t instance = AddRenderInstance(scene.instances, decal.first_vertex, decal.first_index, decal.index_count,
+            decal.material_index, 0, surfaces_[decal.surface].lightmap_index, decal.color);
+        scene.instances.Data()[instance].is_visible = RenderInstance::kDecal;
     }
 }

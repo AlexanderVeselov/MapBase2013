@@ -85,7 +85,10 @@ struct DecalSurface
     uint32_t first_index = 0;
     uint32_t index_count = 0;
     uint32_t lightmap_index = 0;
+    // The BSP plane of the face, not flipped for faces on its back side: the engine builds the
+    // decal basis from MSurf_Plane(surfID).normal as is.
     Vector normal;
+    float plane_dist = 0.0f;
     Vector mins;
     Vector maxs;
     bool displacement = false;

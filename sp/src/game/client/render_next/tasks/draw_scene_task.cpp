@@ -45,6 +45,8 @@ void DrawSceneTask::Initialize(gpu::DevicePtr const& device, gpu::BufferPtr cons
         gpu::GraphicsPipelineDesc decal_desc = pipeline_desc;
         decal_desc.ps_filename = "render_decal.ps";
         decal_desc.depth_func = gpu::DepthFunc::kLessEqual;
+        // Decal fragments keep the winding of the faces they were cut from.
+        decal_desc.cull_mode = gpu::CullMode::kBack;
         auto& decal_blend = decal_desc.color_blend_attachments[0];
         decal_blend.src_color_blend_factor = gpu::BlendFactor::kSrcAlpha;
         decal_blend.dst_color_blend_factor = gpu::BlendFactor::kOneMinusSrcAlpha;
