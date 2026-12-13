@@ -36,8 +36,9 @@
 #include <memory>
 #include <string>
 
-static ConVar r_shadowmaps("r_shadowmaps", "0", FCVAR_ARCHIVE,
-    "Enable experimental RenderNext shadow maps for dynamic models.", true, 0.0f, true, 1.0f);
+ConVar r_dynamic_shadows("r_dynamic_shadows", "0", FCVAR_ARCHIVE,
+    "RenderNext: replace baked direct sun with cascaded shadows (requires RT and NoSun lightmaps).",
+    true, 0.0f, true, 1.0f);
 static ConVar r_rendernext("r_rendernext", "1", 0,
     "Use RenderNext for the main view. Set to 0 to compare against the original Source renderer.");
 static ConVar r_rendernext_taa("r_rendernext_taa", "1", FCVAR_ARCHIVE,
@@ -58,7 +59,7 @@ public:
 
         shadowmaps_ = new vgui::CheckButton(this, "ShadowMaps", "Dynamic shadow maps");
         shadowmaps_->SetBounds(20, 42, 320, 24);
-        shadowmaps_->SetSelected(r_shadowmaps.GetBool());
+        shadowmaps_->SetSelected(r_dynamic_shadows.GetBool());
 
         auto* apply = new vgui::Button(this, "Apply", "Apply", this, "Apply");
         apply->SetBounds(180, 90, 78, 26);
@@ -70,7 +71,7 @@ public:
     {
         if (!Q_stricmp(command, "Apply"))
         {
-            r_shadowmaps.SetValue(shadowmaps_->IsSelected());
+            r_dynamic_shadows.SetValue(shadowmaps_->IsSelected());
             return;
         }
         Frame::OnCommand(command);
@@ -144,7 +145,8 @@ private:
     bool ready_ = false;
     bool release_callback_registered_ = false;
     bool shadowmaps_enabled_ = false;
-    std::array<Vector, 8> current_camera_frustum_corners_ = {};
+    bool shadow_warning_ = false;
+    Vector2D tan_half_fov_;
     Vector camera_origin_;
     Vector camera_forward_;
     VMatrix previous_view_projection_matrix_ = {};
@@ -170,40 +172,7 @@ float ComputeHalton(uint32_t index, uint32_t base)
     return result;
 }
 
-std::array<Vector, 8> ComputeCameraFrustumCorners(CViewSetup const& view_setup)
-{
-    std::array<Vector, 8> corners = {};
 
-    Vector forward, right, up;
-    AngleVectors(view_setup.angles, &forward, &right, &up);
-
-    float aspect_ratio = view_setup.m_flAspectRatio > 1e-6f ? view_setup.m_flAspectRatio : 1.0f;
-    float tan_half_fov_x = tanf(DEG2RAD(view_setup.fov) * 0.5f);
-    float tan_half_fov_y = tan_half_fov_x / aspect_ratio;
-
-    float near_distance = view_setup.zNear;
-    float far_distance = 1024.0f;
-    far_distance = Max(far_distance, near_distance + 1.0f);
-
-    float near_half_width = tan_half_fov_x * near_distance;
-    float near_half_height = tan_half_fov_y * near_distance;
-    float far_half_width = tan_half_fov_x * far_distance;
-    float far_half_height = tan_half_fov_y * far_distance;
-
-    Vector near_center = view_setup.origin + forward * near_distance;
-    Vector far_center = view_setup.origin + forward * far_distance;
-
-    corners[0] = near_center + up * near_half_height - right * near_half_width;
-    corners[1] = near_center + up * near_half_height + right * near_half_width;
-    corners[2] = near_center - up * near_half_height - right * near_half_width;
-    corners[3] = near_center - up * near_half_height + right * near_half_width;
-    corners[4] = far_center + up * far_half_height - right * far_half_width;
-    corners[5] = far_center + up * far_half_height + right * far_half_width;
-    corners[6] = far_center - up * far_half_height - right * far_half_width;
-    corners[7] = far_center - up * far_half_height + right * far_half_width;
-
-    return corners;
-}
 
 }
 
@@ -325,6 +294,14 @@ bool RenderImpl::RenderView(CViewSetup const& view_setup, float fog_max_density,
             taa_task_.ResetHistory(backend_);
         }
 
+        if (RefreshLightmapAtlas(scene_.lightmap_atlas))
+        {
+            EnsureRenderCommandBuffer(backend_);
+            UploadLightmapPair(backend_.device, *backend_.cmd_buffer, backend_.image_layouts, scene_);
+            UpdateDrawBindings();
+            taa_task_.ResetHistory(backend_);
+            has_previous_view_projection_ = false;
+        }
         bool first_frame = !has_previous_view_projection_;
         RefreshShadowmaps();
         UpdateLightStyles();
@@ -426,8 +403,12 @@ void RenderImpl::SyncSceneToGpu()
         scene_, texture_manager_, material_manager_);
     UpdateLightStyles();
     UpdateDynamicLights();
-    shadowmaps_enabled_ = r_shadowmaps.GetBool();
+    shadow_warning_ = false;
+    shadowmaps_enabled_ = r_dynamic_shadows.GetBool() && scene_.no_sun_texture && scene_.lights.Size() == 1;
     ConfigureShadowmaps(backend_.device, *backend_.cmd_buffer, backend_.image_layouts, scene_, shadowmaps_enabled_);
+    if (shadowmaps_enabled_)
+        Msg("RenderNext CSM: .nosun near, .rt far, %u cascades at %u x %u.\n",
+            RenderScene::kMaxShadowmaps, RenderScene::kShadowmapResolution, RenderScene::kShadowmapResolution);
     SnapshotCurrentTransformsAsPrevious();
     UploadSkyboxTextures();
     UpdateDrawBindings();
@@ -445,7 +426,11 @@ void RenderImpl::UploadSkyboxTextures()
 
 void RenderImpl::RefreshShadowmaps()
 {
-    bool enabled = r_shadowmaps.GetBool();
+    bool requested = r_dynamic_shadows.GetBool();
+    bool enabled = requested && scene_.no_sun_texture && scene_.lights.Size() == 1;
+    if (requested && !enabled && !shadow_warning_)
+        Warning("RenderNext CSM: need one sun and a valid .rt/.nosun pair. Keeping baked light.\n");
+    shadow_warning_ = requested && !enabled;
     if (enabled == shadowmaps_enabled_)
         return;
 
@@ -454,7 +439,7 @@ void RenderImpl::RefreshShadowmaps()
     shadowmaps_enabled_ = enabled;
     UpdateDrawBindings();
     taa_task_.ResetHistory(backend_);
-    DevMsg("RenderNext shadow maps %s (%u active).\n", enabled ? "enabled" : "disabled",
+    Msg("RenderNext shadow maps %s (%u active).\n", enabled ? "enabled" : "disabled",
         static_cast<unsigned>(scene_.shadowmap_textures.size()));
 }
 
@@ -567,7 +552,8 @@ void RenderImpl::PrepareFrame(CViewSetup const& view_setup, float fog_max_densit
     // Keep DX12 on the same projection and sample grid for the shared view.
     VMatrix view_matrix, projection_matrix, view_projection_matrix, world_to_pixels;
     render->GetMatricesForView(view_setup, &view_matrix, &projection_matrix, &view_projection_matrix, &world_to_pixels);
-    current_camera_frustum_corners_ = ComputeCameraFrustumCorners(view_setup);
+    tan_half_fov_.Init(1.f / Max(fabsf(projection_matrix[0][0]), .01f),
+        1.f / Max(fabsf(projection_matrix[1][1]), .01f));
     camera_origin_ = view_setup.origin;
     AngleVectors(view_setup.angles, &camera_forward_);
 
@@ -641,7 +627,7 @@ void RenderImpl::PrepareFrame(CViewSetup const& view_setup, float fog_max_densit
 
 void RenderImpl::DrawScene(bool preserve_background)
 {
-    RenderTaskContext task_context{backend_, backend_resources_, scene_, current_camera_frustum_corners_,
+    RenderTaskContext task_context{backend_, backend_resources_, scene_, tan_half_fov_,
         viewport_width_, viewport_height_, shadowmaps_enabled_, preserve_background, camera_origin_, camera_forward_,
         &clip_reprojection_matrix_, jitter_ndc_, r_rendernext_taa.GetBool()};
     render_graph_.Execute(task_context);

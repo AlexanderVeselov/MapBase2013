@@ -47,7 +47,8 @@ Texture2D g_lightmap : register(t0, space3);
 Texture2D<float> g_shadowmaps[RENDER_NEXT_MAX_SHADOWMAPS] : register(t0, space4);
 TextureCube g_cubemaps[RENDER_NEW_MAX_TEXTURES] : register(t0, space5);
 StructuredBuffer<Light> g_scene_lights : register(t7);
-StructuredBuffer<float4x4> g_shadow_matrices : register(t9);
+#include "sun_cascades.hlsli"
+Texture2D g_no_sun : register(t1, space3);
 SamplerState g_sampler : register(s0, space2);
 SamplerState g_lightmap_sampler : register(s1, space2);
 SamplerComparisonState g_shadowmap_sampler : register(s2, space2);
@@ -69,49 +70,86 @@ float3 LinearToSrgb(float3 color)
     return lerp(srgb_high, srgb_low, use_linear);
 }
 
-float EvaluateDirectionalShadowVisibility(Light light, float3 world_position, float diffuse)
+// Separable cubic B-spline PCF. Each comparison is against the depth
+// of the receiving triangle at that texel center, not at the kernel center.
+float4 CubicWeights(float t)
 {
-    if (light.shadowmap_index >= RENDER_NEXT_MAX_SHADOWMAPS)
-    {
-        return 1.0f;
-    }
-
-    uint shadowmap_index = NonUniformResourceIndex(light.shadowmap_index);
-    float4 shadow_clip_position = mul(float4(world_position, 1.0f), g_shadow_matrices[shadowmap_index]);
-    float inverse_w = rcp(max(abs(shadow_clip_position.w), 1e-6f));
-    float3 shadow_ndc = shadow_clip_position.xyz * inverse_w;
-    float2 shadow_uv = float2(shadow_ndc.x, -shadow_ndc.y) * 0.5f + 0.5f;
-    if (shadow_uv.x <= 0.0f || shadow_uv.x >= 1.0f || shadow_uv.y <= 0.0f || shadow_uv.y >= 1.0f)
-    {
-        return 1.0f;
-    }
-
-    float shadow_depth = shadow_ndc.z;
-    if (shadow_depth <= 0.0f || shadow_depth >= 1.0f)
-    {
-        return 1.0f;
-    }
-
-    float shadow_bias = max(0.0005f, 0.0025f * (1.0f - diffuse));
-
-    return g_shadowmaps[shadowmap_index].SampleCmpLevelZero(g_shadowmap_sampler, shadow_uv, shadow_depth - shadow_bias);
+    float s = 1-t;
+    return float4(s*s*s, 4-6*t*t+3*t*t*t, 4-6*s*s+3*s*s*s, t*t*t) / 6;
 }
 
-float3 EvaluateShadowedModelLighting(float3 world_position, float3 normal)
+float SampleSunCascade(uint index, float3 position, float3 plane_normal)
 {
-    float3 radiance = 0.0f;
-    [loop]
-    for (uint i = 0; i < g_shadow_light_count; ++i)
+    SunCascade c = g_cascades[index];
+    float3 ndc = mul(float4(position,1),c.world_to_shadow).xyz;
+    float2 uv = ndc.xy*float2(.5,-.5)+.5;
+    float2 grid = uv/c.inv_resolution-.5;
+    float2 f = frac(grid);
+    float4 wx = CubicWeights(f.x), wy = CubicWeights(f.y);
+    // For the orthographic projection, transforming the plane normal
+    // directly avoids derivatives of UVs across cascade boundaries.
+    float3 projected = mul(float4(plane_normal,0),c.world_to_shadow).xyz;
+    float inv_depth = length(float3(c.world_to_shadow[0].z,c.world_to_shadow[1].z,c.world_to_shadow[2].z));
+    float facing = projected.z/inv_depth;
+    float radius = .5*c.texel_size/c.inv_resolution;
+    float2 slope = projected.xy*float2(-radius,radius);
+    slope *= (facing < 0 ? -1 : 1)/max(abs(facing),.025);
+    float depth_step = c.texel_size*inv_depth;
+    // D32 rounding plus a small rasterization guard. No fixed clip-space
+    // slope bias or large normal offset that detaches contact shadows.
+    float bias = 2.e-7 + depth_step*(.012 + .004*(abs(slope.x)+abs(slope.y)));
+    float result = 0;
+    [unroll] for (int y=0;y<4;++y)
+    [unroll] for (int x=0;x<4;++x)
     {
-        Light light = g_scene_lights[i];
-        if (light.shadowmap_index < RENDER_NEXT_MAX_SHADOWMAPS)
-        {
-            float diffuse = saturate(dot(normal, normalize(-light.direction)));
-            if (diffuse > 0.0f)
-                radiance += light.radiance * diffuse * EvaluateDirectionalShadowVisibility(light, world_position, diffuse);
-        }
+        float2 delta = float2(x-1,y-1)-f;
+        float z = ndc.z + dot(slope,delta)*depth_step - bias;
+        result += wx[x]*wy[y]*g_shadowmaps[NonUniformResourceIndex(index)].SampleCmpLevelZero(
+            g_shadowmap_sampler,uv+delta*c.inv_resolution,z);
     }
-    return radiance;
+    return result;
+}
+
+float SunDepth(float3 p)
+{
+    return dot(p-g_camera_origin,g_camera_forward);
+}
+
+float BakedSunWeight(float depth)
+{
+    SunCascade last = g_cascades[RENDER_NEXT_MAX_SHADOWMAPS-1];
+    return smoothstep(last.fade_start,last.split_depth,depth);
+}
+
+float SunVisibility(float3 p, float3 plane_normal, float depth)
+{
+    uint i = uint(depth > g_cascades[0].split_depth) + uint(depth > g_cascades[1].split_depth)
+        + uint(depth > g_cascades[2].split_depth);
+    SunCascade c = g_cascades[i];
+    float visible = SampleSunCascade(i,p,plane_normal);
+    [branch] if (i < RENDER_NEXT_MAX_SHADOWMAPS-1 && depth > c.fade_start)
+    {
+        float t = smoothstep(c.fade_start,c.split_depth,depth);
+        visible = lerp(visible,SampleSunCascade(i+1,p,plane_normal),t);
+    }
+    return visible;
+}
+
+float ModelSunVisibility(Light light, float3 p, float3 plane_normal, float far_visibility)
+{
+    if (light.shadowmap_index >= RENDER_NEXT_MAX_SHADOWMAPS) return 1;
+    float depth = SunDepth(p);
+    float fade = BakedSunWeight(depth);
+    if (fade >= 1) return far_visibility;
+    return lerp(SunVisibility(p,plane_normal,depth),far_visibility,fade);
+}
+
+float3 EvaluateShadowedModelLighting(float3 position, float3 normal, float3 plane_normal, float far_visibility)
+{
+    Light light = g_scene_lights[0];
+    float diffuse = saturate(dot(normal,-light.direction));
+    if (diffuse <= 0) return 0;
+    return light.radiance * diffuse * ModelSunVisibility(light,position,plane_normal,far_visibility);
 }
 
 static const float3 kBumpBasis[3] = {
@@ -211,7 +249,7 @@ void PackLdrLightmap(inout float3 sums[4], bool bumped)
         sums[n] = DecodeLdrLightmap(sums[n]);
 }
 
-float3 ReadBakedLight(float2 uv, FaceLightmap face, float3 weights, bool use_bump)
+float3 ReadBakedLight(Texture2D atlas, float2 uv, FaceLightmap face, float3 weights, bool use_bump)
 {
     if ((face.styles & 255u) == 255u)
         return 1.0f;
@@ -231,14 +269,14 @@ float3 ReadBakedLight(float2 uv, FaceLightmap face, float3 weights, bool use_bum
             continue;
 
         float2 sample_uv = uv + float2(0, face.style_stride * slot);
-        sums[0] += intensity * g_lightmap.SampleLevel(g_lightmap_sampler, sample_uv, 0).rgb;
+        sums[0] += intensity * atlas.SampleLevel(g_lightmap_sampler, sample_uv, 0).rgb;
         if (use_bump && bumped)
         {
             [unroll]
             for (int i = 1; i < 4; ++i)
             {
                 float2 bump_uv = sample_uv + float2(face.direction_stride * i, 0);
-                sums[i] += intensity * g_lightmap.SampleLevel(g_lightmap_sampler, bump_uv, 0).rgb;
+                sums[i] += intensity * atlas.SampleLevel(g_lightmap_sampler, bump_uv, 0).rgb;
             }
         }
     }
@@ -305,7 +343,8 @@ float3 CorrectReflectionParallax(float3 reflection, float3 position, MaterialDat
     return position + reflection * distance_to_exit - material.envmap_origin;
 }
 
-float3 EvaluateDirectionalPhong(float3 position, float3 normal, float3 eye_reflection, float exponent)
+float3 EvaluateDirectionalPhong(float3 position, float3 plane_normal, float3 normal, float3 eye_reflection,
+    float exponent, float far_visibility)
 {
     float3 specular = 0.0f;
     [loop]
@@ -317,7 +356,7 @@ float3 EvaluateDirectionalPhong(float3 position, float3 normal, float3 eye_refle
         if (diffuse > 0.0f)
         {
             float spec = pow(saturate(dot(eye_reflection, to_light)), exponent);
-            specular += light.radiance * diffuse * spec * EvaluateDirectionalShadowVisibility(light, position, diffuse);
+            specular += light.radiance * diffuse * spec * ModelSunVisibility(light, position, plane_normal, far_visibility);
         }
     }
     return specular;
@@ -411,6 +450,8 @@ float4 ShadeSurface(PSInput input, bool translucent_pass, bool front_face)
 
     float3 lighting = 1.0f;
     float3 normal = normalize(input.normal);
+    float3 plane_normal = cross(position_x,position_y);
+    plane_normal *= rsqrt(max(dot(plane_normal,plane_normal),1.e-24));
     // LightmappedGeneric reflects off the normal map texel moved to world space without
     // normalizing it or the interpolated basis.
     float3 envmap_normal = input.normal;
@@ -482,8 +523,28 @@ float4 ShadeSurface(PSInput input, bool translucent_pass, bool front_face)
         [branch]
         if (input.lighting_kind == 0)
         {
-            lighting = ReadBakedLight(input.lightmap_texcoord, g_face_lightmaps[input.lightmap_index], bump_weights,
-                use_bump && (material.flags & MATERIAL_NO_DIFFUSE_BUMP) == 0);
+            FaceLightmap face = g_face_lightmaps[input.lightmap_index];
+            bool bumped = use_bump && (material.flags & MATERIAL_NO_DIFFUSE_BUMP) == 0;
+            float depth = SunDepth(input.world_position);
+            float baked = 1;
+            if (g_shadow_light_count && input.lightmap_index != 0)
+                baked = BakedSunWeight(depth);
+            [branch] if (baked < 1)
+            {
+                lighting = ReadBakedLight(g_no_sun,input.lightmap_texcoord,face,bump_weights,bumped);
+                Light sun = g_scene_lights[0];
+                float cosine = saturate(dot(normal,-sun.direction));
+                [branch] if (cosine > 0 && dot(input.normal,-sun.direction) > 0)
+                    lighting += sun.radiance * cosine * g_light_styles[0]
+                        * SunVisibility(input.world_position,plane_normal,depth);
+            }
+            // Cross-fade the entire result to the original full bake at the
+            // last split. This keeps distant interiors shadowed.
+            [branch] if (baked > 0)
+            {
+                float3 full = ReadBakedLight(g_lightmap,input.lightmap_texcoord,face,bump_weights,bumped);
+                lighting = baked >= 1 ? full : lerp(lighting,full,baked);
+            }
         }
         bool phong = (material.flags & MATERIAL_PHONG) != 0;
         // Bump-mapped and Phong models light per pixel; the rest got their lights per vertex.
@@ -493,9 +554,13 @@ float4 ShadeSurface(PSInput input, bool translucent_pass, bool front_face)
             lighting = pixel_model_lighting ? SampleAmbientCube(input.ambient_cube_offset, normal) : input.color;
         }
 
+        float far_visibility = 1;
         [branch]
         if (g_shadow_light_count != 0 && input.lighting_kind == 2)
-            lighting += EvaluateShadowedModelLighting(input.world_position, normal);
+        {
+            far_visibility = g_scene_ambient_cubes[input.ambient_cube_offset+1].w;
+            lighting += EvaluateShadowedModelLighting(input.world_position, normal, plane_normal, far_visibility);
+        }
 
         [branch]
         if (phong || pixel_model_lighting
@@ -522,7 +587,7 @@ float4 ShadeSurface(PSInput input, bool translucent_pass, bool front_face)
             {
                 // Without shadow maps the sun is one of the model's local lights.
                 if (input.lighting_kind != 2 || g_shadow_light_count != 0)
-                    specular += EvaluateDirectionalPhong(input.world_position, normal, reflection, exponent);
+                    specular += EvaluateDirectionalPhong(input.world_position, plane_normal, normal, reflection, exponent, far_visibility);
                 // skin_ps20b: $invertphongmask only affects the envmap mask, not the specular mask.
                 float mask = (material.flags & MATERIAL_PHONG_BASE_ALPHA) != 0 ? base.a : normal_alpha;
                 // common_vertexlitgeneric_dx9.h Fresnel(N, V, ranges) uses the squared term.

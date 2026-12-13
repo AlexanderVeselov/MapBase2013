@@ -126,6 +126,24 @@ void SourceRenderableEntityAdapter::UpdateRenderableEntities(RenderScene& scene,
                 && scene.instances[first].ambient_cube_offset != RenderInstance::kInvalidAmbientCubeOffset;
             Vector bounds_min, bounds_max;
             collideable->WorldSpaceSurroundingBounds(&bounds_min, &bounds_max);
+            // Cull by the rendered vertices. A prop's collision hull can be
+            // much smaller than its mesh, especially for fences and foliage.
+            scene.static_casters.resize(scene.instances.Size());
+            for (uint32_t i = first; i < scene.instances.Size(); ++i)
+            {
+                RenderInstance const& instance = scene.instances[i];
+                Vector lo(FLT_MAX,FLT_MAX,FLT_MAX), hi(-FLT_MAX,-FLT_MAX,-FLT_MAX);
+                for (uint32_t j = 0; j < instance.index_count; ++j)
+                {
+                    uint32_t v = instance.vertex_offset + scene.indices[instance.index_offset+j];
+                    Vector p;
+                    VectorTransform(scene.vertices[v].pos,transform,p);
+                    lo = lo.Min(p);
+                    hi = hi.Max(p);
+                }
+                if (instance.index_count)
+                    scene.static_casters[i] = {(hi+lo)*.5f,(hi-lo)*.5f};
+            }
             studiohdr_t const* studio_hdr = modelinfo->GetStudiomodel(renderable->GetModel());
             bool const ambient_boost = studio_hdr && (studio_hdr->flags & STUDIOHDR_FLAGS_AMBIENT_BOOST);
             build_cache.props[renderable] = {first, scene.instances.Size(), lighting_origin, bounds_min, bounds_max,
@@ -170,7 +188,10 @@ void SourceRenderableEntityAdapter::UpdateRenderableEntities(RenderScene& scene,
                 float opacity = renderable->GetFxBlend() / 255.0f;
                 uint32_t ambient_cube_offset = RenderInstance::kInvalidAmbientCubeOffset;
                 SourceSceneBuildCache::PropRange& range = it->second;
-                if (range.ambient_lit && opacity > 0.0f && draw)
+                // VHV contains inseparable baked sun. Use Source's light cache
+                // while CSM is active and restore VHV on the next static frame.
+                bool const use_cache = range.ambient_lit || !scene.shadowmap_textures.empty();
+                if (use_cache && opacity > 0.0f && draw)
                 {
                     ambient_cube_offset = scene.ambient_cubes.Size();
                     if (!dynamic_lights && range.lighting_signature == lighting_signature && !range.lighting.empty())
@@ -197,9 +218,12 @@ void SourceRenderableEntityAdapter::UpdateRenderableEntities(RenderScene& scene,
                 }
                 for (uint32_t i = it->second.first; i < it->second.end; ++i)
                 {
-                    if (it->second.ambient_lit)
-                        scene.instances.Data()[i].ambient_cube_offset = ambient_cube_offset;
                     RenderInstance& instance = scene.instances.Data()[i];
+                    if (use_cache)
+                    {
+                        instance.ambient_cube_offset = ambient_cube_offset;
+                        instance.static_color_offset = UINT32_MAX;
+                    }
                     if (opacity > 0.0f && draw)
                         instance.is_visible = build_cache.static_instances[i].is_visible == RenderInstance::kHidden
                             ? RenderInstance::kColorOnly : RenderInstance::kVisible;

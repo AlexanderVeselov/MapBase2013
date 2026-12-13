@@ -1139,7 +1139,7 @@ uint32_t EmitLightingState(StaticPropLightingState state, Vector const& lighting
         for (int j = 0; j < 6; ++j)
             state.cube[j] = (state.cube[j] - state.sky_cube[j]).Max(vec3_origin);
     }
-    return AppendLightingBlock(state.cube, selected, colors, count, io_scene);
+    return AppendLightingBlock(state.cube, selected, colors, count, io_scene, state.has_skylight);
 }
 
 }
@@ -1374,6 +1374,7 @@ DynamicCacheEntry CreateDynamicCacheEntry(Vector const& lighting_origin, int ori
     StaticPropLightingState& precalc = entry.precalc;
     for (int i = 0; i < stat.num_local_lights; ++i)
         AddWorldLightToLightingState(stat.local_lights[i], precalc, origin, &entry.pvs, true);
+    precalc.has_skylight |= stat.has_skylight;
     for (int j = 0; j < 6; ++j)
     {
         precalc.cube[j] += stat.cube[j];

@@ -85,8 +85,8 @@ void DrawSceneTask::Initialize(gpu::DevicePtr const& device, gpu::BufferPtr cons
     lightmap_sampler_ = device->GetSampler(lightmap_sampler_desc);
 
     gpu::SamplerDesc shadowmap_sampler_desc;
-    shadowmap_sampler_desc.min_filter = gpu::SamplerFilter::kLinear;
-    shadowmap_sampler_desc.mag_filter = gpu::SamplerFilter::kLinear;
+    shadowmap_sampler_desc.min_filter = gpu::SamplerFilter::kNearest;
+    shadowmap_sampler_desc.mag_filter = gpu::SamplerFilter::kNearest;
     shadowmap_sampler_desc.address_u = gpu::SamplerAddressMode::kClampToEdge;
     shadowmap_sampler_desc.address_v = gpu::SamplerAddressMode::kClampToEdge;
     shadowmap_sampler_desc.address_w = gpu::SamplerAddressMode::kClampToEdge;
@@ -136,6 +136,7 @@ void DrawSceneTask::UpdateSceneBindings(gpu::BufferPtr const& camera_buffer, Ren
     descriptor_set_->BindSampler(*lightmap_sampler_, 1, 2);
     descriptor_set_->BindSampler(*shadowmap_sampler_, 2, 2);
     descriptor_set_->BindImage(*(scene.lightmap_texture ? scene.lightmap_texture : scene.fallback_lightmap_texture), 0, 3);
+    descriptor_set_->BindImage(*(scene.no_sun_texture ? scene.no_sun_texture : scene.fallback_lightmap_texture), 1, 3);
     descriptor_set_->BindImageArray(shadowmap_descriptors, 0, 4);
     descriptor_set_->BindImageArray(cubemap_descriptors, 0, 5);
 }

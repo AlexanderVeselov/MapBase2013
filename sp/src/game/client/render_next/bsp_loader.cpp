@@ -1,4 +1,6 @@
 #include "bsp_loader.h"
+#include "rt_lightmaps.h"
+#include "convar.h"
 #include "decal_geometry.h"
 #include "render_scene.h"
 #include "source_adapter/source_scene_utils.h"
@@ -22,6 +24,16 @@
 #include <vector>
 
 extern IMaterialSystemHardwareConfig* g_pMaterialSystemHardwareConfig;
+
+extern ConVar r_dynamic_shadows;
+static ConVar r_rendernext_lightmaps("r_rendernext_lightmaps", "3", 0,
+    "RenderNext world lighting: 0 BSP, 1 RT indirect, 2 RT indirect + local direct, 3 RT full.",
+    true, 0.0f, true, 3.0f);
+
+static int RequestedLightmaps()
+{
+    return r_dynamic_shadows.GetBool() ? 3 : r_rendernext_lightmaps.GetInt();
+}
 
 template<typename T>
 bool ReadLump(uint8_t const* file_data, size_t file_size, lump_t const& l, std::vector<T>& out)
@@ -277,6 +289,7 @@ struct BspLoadData
     std::vector<CDispVert> dispverts;
     std::vector<CDispTri> disptris;
     std::vector<ColorRGBExp32> lighting;
+    std::vector<ColorRGBExp32> no_sun_lighting;
     std::vector<int32_t> texdata_string_table;
     std::vector<char> texdata_string_data;
     std::vector<dplane_t> planes;
@@ -311,7 +324,7 @@ std::array<std::string, 3> GetBspFilesystemCandidates(char const* filename)
     return candidates;
 }
 
-bool ReadBspFileBytes(char const* filename, CUtlBuffer& out_buffer)
+bool ReadBspFileBytes(char const* filename, CUtlBuffer& out_buffer, std::string& path)
 {
     out_buffer.Clear();
 
@@ -329,6 +342,7 @@ bool ReadBspFileBytes(char const* filename, CUtlBuffer& out_buffer)
 
         if (g_pFullFileSystem->ReadFile(candidate.c_str(), "GAME", out_buffer))
         {
+            path = candidate;
             return true;
         }
     }
@@ -397,7 +411,8 @@ bool LoadBspDisplacementLumps(uint8_t const* file_data, size_t file_size, dheade
     return true;
 }
 
-bool LoadBspLightingLumps(uint8_t const* file_data, size_t file_size, dheader_t const& header, BspLoadData& out_data)
+bool LoadBspLightingLumps(uint8_t const* file_data, size_t file_size, dheader_t const& header,
+    BspLoadData& out_data, LightmapAtlas& atlas)
 {
     if (!ReadLump(file_data, file_size, header.lumps[LUMP_LIGHTING], out_data.lighting)) return false;
     bool const prefer_hdr = g_pMaterialSystemHardwareConfig && g_pMaterialSystemHardwareConfig->GetHDREnabled();
@@ -411,8 +426,42 @@ bool LoadBspLightingLumps(uint8_t const* file_data, size_t file_size, dheader_t 
         {
             out_data.faces.swap(hdr_faces);
             out_data.lighting.swap(hdr_lighting);
+            atlas.hdr = true;
         }
     }
+    atlas.requested_mode = RequestedLightmaps();
+    auto load = [&](rtlight::Mode mode, std::vector<ColorRGBExp32>& target)
+    {
+        std::string path = atlas.source_path.substr(0, atlas.source_path.rfind('.')) + rtlight::Suffix(mode, atlas.hdr);
+        CUtlBuffer data(0, 0, CUtlBuffer::READ_ONLY);
+        size_t bytes = out_data.lighting.size() * sizeof(ColorRGBExp32);
+        if (g_pFullFileSystem->Size(path.c_str(), "GAME") == bytes + sizeof(rtlight::Header)
+            && g_pFullFileSystem->ReadFile(path.c_str(), "GAME", data)
+            && rtlight::Load(data.Base(), data.TellPut(), rtlight::FileMode(mode, atlas.hdr), atlas.source_hash,
+                target.data(), bytes))
+        {
+            Msg("RenderNext lightmaps: loaded %s (%u bytes)\n", path.c_str(), static_cast<unsigned>(bytes));
+            return true;
+        }
+        return false;
+    };
+    if (atlas.requested_mode != 0)
+    {
+        auto mode = atlas.requested_mode == 3 ? rtlight::Mode::Full : static_cast<rtlight::Mode>(atlas.requested_mode);
+        if (load(mode, out_data.lighting))
+        {
+            if (mode == rtlight::Mode::Full)
+            {
+                out_data.no_sun_lighting.resize(out_data.lighting.size());
+                if (!load(rtlight::Mode::NoSun, out_data.no_sun_lighting))
+                    out_data.no_sun_lighting.clear();
+            }
+            return true;
+        }
+        if (atlas.requested_mode != 3)
+            Warning("RenderNext lightmaps: missing or invalid RTLM, using BSP.\n");
+    }
+    Msg("RenderNext lightmaps: %s BSP %s\n", atlas.hdr ? "HDR" : "LDR", atlas.source_path.c_str());
     return true;
 }
 
@@ -473,6 +522,8 @@ std::vector<PackedLightmapRect> BuildLightmapAtlas(BspLoadData const& bsp, Light
         return rects;
 
     atlas.pixels.resize(size_t(atlas.width) * atlas.height * 4, EncodeLightmapComponent(1.0f));
+    if (!bsp.no_sun_lighting.empty())
+        atlas.no_sun_pixels = atlas.pixels;
     bool const ldr = g_pMaterialSystemHardwareConfig->GetHDRType() == HDR_TYPE_NONE;
     for (size_t i = 0; i < rects.size(); ++i)
     {
@@ -493,35 +544,169 @@ std::vector<PackedLightmapRect> BuildLightmapAtlas(BspLoadData const& bsp, Light
         lightmap.direction_stride = float(width + 2) / atlas.width;
         lightmap.style_stride = float(height + 2) / atlas.height;
 
-        ColorRGBExp32 const* samples = bsp.lighting.data() + face.lightofs / sizeof(ColorRGBExp32);
-        // VRAD packs each style as one flat map followed by the three directional maps.
-        for (int style = 0; style < style_count; ++style)
-        {
-            int const base_y = rect.y + (height + 2) * style;
-            for (int y = -1; y <= height; ++y)
+        auto pack = [&](std::vector<ColorRGBExp32> const& lighting, std::vector<uint16_t>& pixels) {
+            ColorRGBExp32 const* samples = lighting.data() + face.lightofs / sizeof(ColorRGBExp32);
+            // VRAD packs each style as one flat map followed by the three directional maps.
+            for (int style = 0; style < style_count; ++style)
             {
-                for (int x = -1; x <= width; ++x)
+                int const base_y = rect.y + (height + 2) * style;
+                for (int y = -1; y <= height; ++y)
                 {
-                    int const index = std::clamp(y, 0, height - 1) * width + std::clamp(x, 0, width - 1);
-                    std::array<Vector, 4> luxels;
-                    for (int direction = 0; direction < directions; ++direction)
-                        luxels[direction] = DecodeLightmapLuxel(samples[index + luxel_count * direction]);
-                    if (pack_ldr)
-                        ConvertLdrLightmapLuxels(luxels, directions);
-                    for (int direction = 0; direction < directions; ++direction)
+                    for (int x = -1; x <= width; ++x)
                     {
-                        int const base_x = rect.x + (width + 2) * direction;
-                        uint16_t* pixel = atlas.pixels.data() + (size_t(base_y + y + 1) * atlas.width + base_x + x + 1) * 4;
-                        for (int channel = 0; channel < 3; ++channel)
-                            pixel[channel] = EncodeLightmapComponent(luxels[direction][channel]);
+                        int const index = std::clamp(y, 0, height - 1) * width + std::clamp(x, 0, width - 1);
+                        std::array<Vector, 4> luxels;
+                        for (int direction = 0; direction < directions; ++direction)
+                            luxels[direction] = DecodeLightmapLuxel(samples[index + luxel_count * direction]);
+                        if (pack_ldr)
+                            ConvertLdrLightmapLuxels(luxels, directions);
+                        for (int direction = 0; direction < directions; ++direction)
+                        {
+                            int const base_x = rect.x + (width + 2) * direction;
+                            uint16_t* pixel = pixels.data() + (size_t(base_y + y + 1) * atlas.width + base_x + x + 1) * 4;
+                            for (int channel = 0; channel < 3; ++channel)
+                                pixel[channel] = EncodeLightmapComponent(luxels[direction][channel]);
+                        }
                     }
                 }
+                samples += luxel_count * directions;
             }
-            samples += luxel_count * directions;
-        }
+        };
+        pack(bsp.lighting, atlas.pixels);
+        if (!atlas.no_sun_pixels.empty())
+            pack(bsp.no_sun_lighting, atlas.no_sun_pixels);
     }
 
     return rects;
+}
+
+bool RefreshLightmapAtlas(LightmapAtlas& atlas)
+{
+    int requested = RequestedLightmaps();
+    if (atlas.requested_mode == requested || atlas.pixels.empty() || atlas.source_path.empty())
+        return false;
+    // Retry only on the next change, never once per frame on an I/O failure.
+    atlas.requested_mode = requested;
+    CUtlBuffer file(0, 0, CUtlBuffer::READ_ONLY);
+    if (!g_pFullFileSystem->ReadFile(atlas.source_path.c_str(), "GAME", file)
+        || rtlight::Hash(file.Base(), file.TellPut()) != atlas.source_hash)
+    {
+        Warning("RenderNext lightmaps: BSP unavailable or changed, reload the map.\n");
+        return false;
+    }
+    auto bytes = static_cast<uint8_t const*>(file.Base());
+    size_t size = file.TellPut();
+    dheader_t header;
+    BspLoadData bsp;
+    LightmapAtlas next;
+    next.source_path = atlas.source_path;
+    next.source_hash = atlas.source_hash;
+    if (!LoadBspHeader(bytes, size, header)
+        || !ReadLump(bytes, size, header.lumps[LUMP_FACES], bsp.faces)
+        || !ReadLump(bytes, size, header.lumps[LUMP_TEXINFO], bsp.texinfo)
+        || !LoadBspLightingLumps(bytes, size, header, bsp, next) || next.hdr != atlas.hdr)
+        return false;
+    // Same BSP hash and same face lump guarantee identical UVs and descriptors.
+    MirroredBuffer<FaceLightmap> temp;
+    BuildLightmapAtlas(bsp, next, temp);
+    if (next.width != atlas.width || next.height != atlas.height || next.pixels.size() != atlas.pixels.size())
+        return false;
+    atlas.pixels.swap(next.pixels);
+    atlas.no_sun_pixels.swap(next.no_sun_pixels);
+    return true;
+}
+
+// VBSP removes invisible sides from the face lump. Reconstruct only solid
+// world blockers for the depth pass. Never upload their editor materials.
+void AppendInvisibleCasters(uint8_t const* data, size_t size, dheader_t const& header, BspLoadData const& bsp,
+    std::vector<Vertex>& vertices, std::vector<uint32_t>& indices)
+{
+    std::vector<dnode_t> nodes;
+    std::vector<dbrush_t> brushes;
+    std::vector<dbrushside_t> sides;
+    std::vector<uint16_t> references;
+    std::vector<uint8_t> leaves;
+    if (!ReadLump(data,size,header.lumps[LUMP_BRUSHES],brushes) || brushes.empty()
+        || !ReadLump(data,size,header.lumps[LUMP_BRUSHSIDES],sides)
+        || !ReadLump(data,size,header.lumps[LUMP_LEAFBRUSHES],references)
+        || !ReadLump(data,size,header.lumps[LUMP_NODES],nodes)
+        || !ReadLump(data,size,header.lumps[LUMP_LEAFS],leaves))
+        return;
+
+    size_t stride = header.lumps[LUMP_LEAFS].version ? sizeof(dleaf_t) : sizeof(dleaf_version_0_t);
+    std::vector<bool> used(brushes.size()), visited(nodes.size());
+    std::vector<int> stack{bsp.models[0].headnode};
+    while (!stack.empty())
+    {
+        int n = stack.back();
+        stack.pop_back();
+        if (n >= 0)
+        {
+            if (size_t(n) >= nodes.size() || visited[n]) continue;
+            visited[n] = true;
+            for (int child : nodes[n].children) stack.push_back(child);
+            continue;
+        }
+        if (size_t(~n) >= leaves.size()/stride) continue;
+        uint16_t range[2];
+        std::memcpy(range, leaves.data()+size_t(~n)*stride+offsetof(dleaf_t, firstleafbrush), sizeof(range));
+        if (size_t(range[0])+range[1] > references.size()) continue;
+        for (int j = 0; j < range[1]; ++j)
+        {
+            auto index = references[range[0]+j];
+            if (index < used.size()) used[index] = true;
+        }
+    }
+
+    std::vector<Vector> poly, clipped;
+    for (size_t id = 0; id < brushes.size(); ++id)
+    {
+        auto const& brush = brushes[id];
+        if (!used[id] || !(brush.contents & MASK_OPAQUE) || brush.firstside < 0 || brush.numsides < 4
+            || size_t(brush.firstside)+brush.numsides > sides.size()) continue;
+        int end = brush.firstside+brush.numsides;
+        for (int i = brush.firstside; i < end; ++i)
+        {
+            auto const& side = sides[i];
+            if (side.bevel || side.dispinfo > 0 || side.planenum >= bsp.planes.size()) continue;
+            if (side.texinfo >= 0)
+            {
+                if (size_t(side.texinfo) >= bsp.texinfo.size()) continue;
+                int flags = bsp.texinfo[side.texinfo].flags;
+                if (!(flags & SURF_NODRAW) || (flags & (SURF_SKY | SURF_SKY2D | SURF_HINT | SURF_SKIP | SURF_TRIGGER)))
+                    continue;
+            }
+
+            auto const& plane = bsp.planes[side.planenum];
+            Vector n = plane.normal, c = n * plane.dist;
+            Vector u = n.Cross(fabsf(n.z) < .9f ? Vector(0,0,1) : Vector(1,0,0)).Normalized() * 65536.f;
+            Vector v = n.Cross(u);
+            poly = {c-u-v,c+u-v,c+u+v,c-u+v};
+            for (int j = brush.firstside; j < end && poly.size() >= 3; ++j)
+            {
+                if (j == i || sides[j].bevel) continue;
+                if (sides[j].planenum >= bsp.planes.size()) { poly.clear(); break; }
+                auto const& p = bsp.planes[sides[j].planenum];
+                clipped.clear();
+                Vector a = poly.back();
+                float da = DotProduct(a,p.normal)-p.dist;
+                for (Vector const& b : poly)
+                {
+                    float db = DotProduct(b,p.normal)-p.dist;
+                    if ((da > 0) != (db > 0)) clipped.push_back(a+(b-a)*(da/(da-db)));
+                    if (db <= 0) clipped.push_back(b);
+                    a = b;
+                    da = db;
+                }
+                poly.swap(clipped);
+            }
+            if (poly.size() < 3) continue;
+            uint32_t first = uint32_t(vertices.size());
+            for (auto const& p : poly) vertices.push_back({p,n,{0,0},{0,0}});
+            for (uint32_t j = 2; j < poly.size(); ++j)
+                indices.insert(indices.end(), {first,first+j-1,first+j});
+        }
+    }
 }
 
 struct BspGeometryBuilder
@@ -1015,12 +1200,31 @@ struct BspGeometryBuilder
         }
     }
 
-    void BuildWorldGeometry()
+    void BuildWorldGeometry(uint8_t const* data, size_t size, dheader_t const& header)
     {
+        // Opaque world faces share a transform and need no material reads in
+        // the depth pass. Submit one indexed batch per cascade, not one per face.
+        std::vector<uint32_t> opaque;
+        uint32_t opaque_material = UINT32_MAX;
         BuildModelGeometry(bsp.models[0], true, [&](uint32_t first_vertex, uint32_t first_index, uint32_t index_count, uint32_t material_index, uint32_t lightmap_index)
         {
-            AddRenderInstance(scene.instances, first_vertex, first_index, index_count, material_index, 0, lightmap_index);
+            uint32_t id = AddRenderInstance(scene.instances, first_vertex, first_index, index_count, material_index, 0, lightmap_index);
+            if (scene.materials[material_index].alpha_test) return;
+            scene.instances.Data()[id].is_visible = RenderInstance::kColorOnly;
+            opaque_material = material_index;
+            for (uint32_t j = 0; j < index_count; ++j)
+                opaque.push_back(first_vertex + out_indices[first_index+j]);
         });
+        AppendInvisibleCasters(data, size, header, bsp, out_vertices, opaque);
+        if (!opaque.empty())
+        {
+            if (opaque_material == UINT32_MAX)
+                opaque_material = scene.materials.Append(Material{}).offset;
+            uint32_t id = AddRenderInstance(scene.instances, 0, uint32_t(out_indices.size()),
+                uint32_t(opaque.size()), opaque_material, 0, 0);
+            scene.instances.Data()[id].is_visible = RenderInstance::kShadowOnly;
+            out_indices.insert(out_indices.end(),opaque.begin(),opaque.end());
+        }
     }
 
     // Port of the engine's overlay fragments: each listed face is projected into the overlay plane,
@@ -1452,7 +1656,7 @@ void LoadBsp(char const* filename, RenderScene& io_scene, gpu::DevicePtr const& 
     out_static_props.clear();
     out_lightmap_atlas = {};
 
-    if (!ReadBspFileBytes(filename, bsp_file_data))
+    if (!ReadBspFileBytes(filename, bsp_file_data, out_lightmap_atlas.source_path))
         return;
 
     uint8_t const* bsp_bytes = static_cast<uint8_t const*>(bsp_file_data.Base());
@@ -1470,7 +1674,8 @@ void LoadBsp(char const* filename, RenderScene& io_scene, gpu::DevicePtr const& 
     if (!LoadBspGeometryLumps(bsp_bytes, bsp_size, hdr, bsp)) return;
     if (!LoadBspMaterialLumps(bsp_bytes, bsp_size, hdr, bsp)) return;
     if (!LoadBspDisplacementLumps(bsp_bytes, bsp_size, hdr, bsp)) return;
-    if (!LoadBspLightingLumps(bsp_bytes, bsp_size, hdr, bsp)) return;
+    out_lightmap_atlas.source_hash = rtlight::Hash(bsp_bytes, bsp_size);
+    if (!LoadBspLightingLumps(bsp_bytes, bsp_size, hdr, bsp, out_lightmap_atlas)) return;
 
     // Keep only the metadata here. Studio models request the nearest baked probe on demand.
     std::vector<dcubemapsample_t> probes;
@@ -1516,7 +1721,7 @@ void LoadBsp(char const* filename, RenderScene& io_scene, gpu::DevicePtr const& 
         {}
     };
 
-    geometry_builder.BuildWorldGeometry();
+    geometry_builder.BuildWorldGeometry(bsp_bytes, bsp_size, hdr);
     for (int submodel_index = 1; submodel_index < static_cast<int>(bsp.models.size()); ++submodel_index)
     {
         geometry_builder.BuildBrushModelGeometry(submodel_index, out_brush_model_ranges);

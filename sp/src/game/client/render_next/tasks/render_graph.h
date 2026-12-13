@@ -12,7 +12,7 @@ struct RenderTaskContext
     RenderBackendContext& backend;
     RenderBackendResources& backend_resources;
     RenderScene& scene;
-    std::array<Vector, 8> const& camera_frustum_corners;
+    Vector2D tan_half_fov;
     uint32_t viewport_width = 0;
     uint32_t viewport_height = 0;
     bool shadowmaps_enabled = false;

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "bsp_loader.h"
+#include "sun_cascades.h"
 #include "mirrored_buffer.h"
 #include "source_adapter/source_material_manager.h"
 
@@ -119,7 +120,9 @@ static_assert(sizeof(RuntimeLight) == 52, "RuntimeLight must match HLSL");
 struct ShadowMatrix
 {
     float m[4][4] = {};
+    float split = 0, fade_start = 0, texel_size = 0, inv_resolution = 0;
 };
+static_assert(sizeof(ShadowMatrix) == 80, "CSM buffer layout");
 
 inline ShadowMatrix MakeIdentityShadowMatrix()
 {
@@ -167,8 +170,8 @@ struct ReflectionProbe
 
 struct RenderScene
 {
-    static constexpr uint32_t kMaxShadowmaps = 4;
-    static constexpr uint32_t kShadowmapResolution = 2048;
+    static constexpr uint32_t kMaxShadowmaps = sun_csm::count;
+    static constexpr uint32_t kShadowmapResolution = sun_csm::resolution;
 
     MirroredBuffer<Vertex> vertices;
     MirroredBuffer<uint32_t> indices;
@@ -190,7 +193,14 @@ struct RenderScene
     gpu::ImagePtr fallback_lightmap_texture;
     gpu::ImagePtr fallback_shadowmap_texture;
     gpu::ImagePtr lightmap_texture;
+    gpu::ImagePtr no_sun_texture;
     std::vector<gpu::ImagePtr> shadowmap_textures;
+    struct CasterBounds
+    {
+        Vector center{0,0,0};
+        Vector extent{0,0,0};
+    };
+    std::vector<CasterBounds> static_casters;
     std::vector<ReflectionProbe> reflection_probes;
     std::string default_cubemap;
     std::array<uint32_t, 6> skybox_texture_ids = {};
@@ -216,7 +226,9 @@ struct RenderScene
         fallback_lightmap_texture.reset();
         fallback_shadowmap_texture.reset();
         lightmap_texture.reset();
+        no_sun_texture.reset();
         shadowmap_textures.clear();
+        static_casters.clear();
         reflection_probes.clear();
         default_cubemap.clear();
         skybox_texture_ids.fill(0);

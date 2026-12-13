@@ -288,6 +288,7 @@ uint32_t AppendAmbientCube(Vector const& world_position, bool ambient_boost, Ren
     for (Vector& color : cube)
         color.Init(1.0f, 1.0f, 1.0f);
     std::vector<LocalLightCandidate> selected;
+    bool sun_visible = false;
     if (engine)
     {
         // ComputeLighting with a normal returns the cube plus the engine's own local lights.
@@ -349,6 +350,7 @@ uint32_t AppendAmbientCube(Vector const& world_position, bool ambient_boost, Ren
                 : WorldLightVisible(world_position, light.origin);
             if (!visible)
                 continue;
+            sun_visible |= sky;
 
             // The engine's sample at the origin already contains this light (as one of its local
             // lights or folded into the cube, with the same N.L weights); take it out before it is
@@ -372,17 +374,17 @@ uint32_t AppendAmbientCube(Vector const& world_position, bool ambient_boost, Ren
         colors[count] = candidate.color;
         ++count;
     }
-    return AppendLightingBlock(cube, lights, colors, count, io_scene);
+    return AppendLightingBlock(cube, lights, colors, count, io_scene, sun_visible);
 }
 
 uint32_t AppendLightingBlock(Vector const (&cube)[6], dworldlight_t const* const* lights, Vector const* colors,
-    int count, RenderScene& io_scene)
+    int count, RenderScene& io_scene, bool sun_visible)
 {
     // Layout: 6 cube faces (w of the first = local light count), then 4 float4 per local light.
     MirroredBuffer<AmbientCubeColorData>& out = io_scene.ambient_cubes;
     uint32_t ambient_cube_offset = out.Size();
     for (int i = 0; i < 6; ++i)
-        AppendFloat4(out, cube[i].x, cube[i].y, cube[i].z, i == 0 ? float(count) : 0.0f);
+        AppendFloat4(out, cube[i].x, cube[i].y, cube[i].z, i == 0 ? float(count) : float(i == 1 && sun_visible));
     for (int light_index = 0; light_index < count; ++light_index)
     {
         dworldlight_t const& light = *lights[light_index];

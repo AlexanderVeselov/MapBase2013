@@ -1,0 +1,80 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1100" height="920" viewBox="0 0 1100 920">
+<title>ГЭС 04 · Схема станции и точки измерения</title>
+<defs>
+ <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse"><path d="M32 0H0V32" fill="none" stroke="#38434b" opacity=".34"/></pattern>
+ <pattern id="steps" width="14" height="14" patternUnits="userSpaceOnUse"><path d="M0 0H14" stroke="#fec88c" stroke-width="5"/></pattern>
+ <g id="dot"><circle r="12" fill="#ffd28c" stroke="#152029" stroke-width="2"/></g>
+ <style>
+ text{font-family:Segoe UI,Arial,sans-serif;fill:#edf3f3;font-size:16px}
+ .title{font-size:35px;font-weight:650}.sub{fill:#9eb4be;font-size:15px}
+ .cap{fill:#f4cc92;font-size:13px;font-weight:bold;letter-spacing:2px}
+ .tag{font-weight:bold;font-size:13px;text-anchor:middle;fill:#101c24}
+ .plan{font-size:14px;text-anchor:middle;fill:#e2edef}
+ .code{fill:#a7ced1;font:15px Consolas,monospace}
+ </style>
+</defs>
+<rect width="1100" height="920" fill="#121d25"/>
+<text x="50" y="58" class="title">ГЭС 04  /  Закат</text>
+<text x="50" y="88" class="sub">VRAD RT    ·    rt_hydro_sunset    /    Наземный уровень и галерея</text>
+<text x="1032" y="59" text-anchor="end" class="cap">SOURCE SDK 2013</text>
+<path d="M50 110H1050" stroke="#48585f"/>
+<rect x="50" y="134" width="636" height="697" fill="#23323a"/>
+<rect x="50" y="134" width="636" height="697" fill="url(#grid)"/>
+<!-- World X/Y to plan coordinates. -->
+<g transform="translate(368 493) scale(.33 -.33)">
+ <path d="M-960 704H960V944H-960Z" fill="#225c70"/>
+ <path d="M-64 704H64V944H-64Z" fill="#c2afa0"/>
+ <path d="M-768 -288V576H768V-288Z" fill="#43505a" stroke="#b8bdbd" stroke-width="18"/>
+ <path d="M-112 -288H112M-112 576H112" stroke="#43505a" stroke-width="28"/>
+ <path d="M-704 352H416V460H-704Z" fill="#7b7569"/>
+ <path d="M416 144H752V552H416Z" fill="#316461" stroke="#91bab3" stroke-width="8"/>
+ <path d="M-638 -32H-526V352H-638ZM792 -228H904V156H792ZM-416 -624H-288V-336H-416ZM528 -160H656V128H528Z" fill="url(#steps)" stroke="#d4b28a" stroke-width="5"/>
+ <path d="M768 156H928V270H768Z" fill="#7b7569"/>
+ <path d="M438 -914H878V-506H438Z" fill="#4a4948" stroke="#87817b" stroke-width="5"/>
+ <path d="M-952 -960H-536V-384H-952Z" fill="#3c5447"/>
+ <circle cx="-271" cy="76" r="118" fill="#a95240" stroke="#d0a892" stroke-width="10"/>
+ <circle cx="271" cy="76" r="118" fill="#336c56" stroke="#a4bd9b" stroke-width="10"/>
+ <path d="M-352 -606V-245H592V110M274 -245V-40" fill="none" stroke="#f8a560" stroke-width="14" stroke-dasharray="27 17"/>
+ <path d="M146 -918L0 -400V264L0 628V1008" fill="none" stroke="#b9f4f3" stroke-width="8" stroke-dasharray="16 14"/>
+ <path d="M146 -887L117 -943L146 -932L175 -943Z" fill="#b9f4f3"/>
+</g>
+<g class="plan">
+ <text x="199" y="226">Водосброс</text><text x="495" y="167">Дальний берег</text>
+ <text x="270" y="363">Мостик</text><text x="280" y="474">01</text><text x="457" y="474">02</text>
+ <text x="560" y="338">Пульт</text><text x="288" y="411">Машинный зал</text>
+ <text x="368" y="615">Ворота</text><text x="368" y="681">Двор</text>
+ <text x="415" y="821">Старт</text><text x="585" y="730">Подстанция</text>
+ <text x="122" y="723">Склон</text><text x="244" y="544">Галерея</text>
+</g>
+<g>
+ <g transform="translate(386 732)"><use href="#dot"/><text y="5" class="tag">1</text></g>
+ <g transform="translate(389 535)"><use href="#dot"/><text y="5" class="tag">2</text></g>
+ <g transform="translate(379 409)"><use href="#dot"/><text y="5" class="tag">3</text></g>
+ <g transform="translate(368 365)"><use href="#dot"/><text y="5" class="tag">4</text></g>
+ <g transform="translate(555 375)"><use href="#dot"/><text y="5" class="tag">5</text></g>
+ <g transform="translate(457 506)"><use href="#dot"/><text y="5" class="tag">6</text></g>
+ <g transform="translate(221 284)"><use href="#dot"/><text y="5" class="tag">7</text></g>
+ <g transform="translate(496 282)"><use href="#dot"/><text y="5" class="tag">8</text></g>
+</g>
+<g transform="translate(730 160)">
+ <text class="cap">КОНТРОЛЬНЫЕ ТОЧКИ</text>
+ <g transform="translate(0 41)">
+ <text>01    Двор под солнцем</text><text y="34">02    Свет из ворот</text>
+ <text y="68">03    Между агрегатами</text><text y="102">04    Верхний мостик</text>
+ <text y="136">05    Диспетчерская</text><text y="170">06    Тёмная ниша внизу</text>
+ <text y="204">07    У водосброса</text><text y="238">08    Восточная набережная</text>
+ </g>
+ <text y="332" class="cap">МАРШРУТЫ</text>
+ <path d="M0 367H52" stroke="#b9f4f3" stroke-width="3" stroke-dasharray="7 5"/>
+ <text x="72" y="372">Через зал к воде</text>
+ <path d="M0 404H52" stroke="#f8a560" stroke-width="4" stroke-dasharray="8 5"/>
+ <text x="72" y="409">Под станцией</text>
+ <text y="472" class="cap">ЗАГРУЗКА В ИГРЕ</text>
+ <text y="511" class="code">map rt_hydro_sunset_rt</text>
+ <text y="553" class="sub">Для перехода к ракурсам</text>
+ <text y="583" class="code">sv_cheats 1</text>
+ <text y="610" class="code">exec rt_hydro_views</text>
+ <text y="637" class="code">hydro_gantry</text>
+</g>
+<text x="50" y="876" class="sub">Номера соответствуют порядку строк в probes.csv. Верх схемы — север (+Y).</text>
+</svg>

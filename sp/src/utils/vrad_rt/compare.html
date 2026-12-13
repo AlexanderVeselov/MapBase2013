@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VRAD / VRAD RT</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#11171d;color:#eef3f6;font:15px system-ui}
+main{max-width:1800px;margin:auto;padding:clamp(14px,3vw,48px)}
+header,nav,footer{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+h1{font-size:clamp(22px,3vw,38px);letter-spacing:-.03em;margin:4px 0}
+small,footer,p{color:#abc0cd}small{letter-spacing:.13em;font-weight:650}
+nav{margin:18px 0}button,select{font:inherit;background:#1a2530;color:inherit;border:1px solid #485867;border-radius:6px;padding:8px 14px;cursor:pointer}
+button[aria-pressed=true]{background:#adead7;color:#132723;border-color:#adead7}
+#stats{margin-left:auto;font-variant-numeric:tabular-nums}
+#frame{overflow:auto;max-height:68vh;border:1px solid #344858;background:black}
+#stage{position:relative;width:100%;touch-action:pan-y;cursor:ew-resize}
+img{display:block;width:100%;image-rendering:pixelated;user-select:none;pointer-events:none}
+#left,#delta{position:absolute;inset:0}
+#bar{position:absolute;top:0;bottom:0;background:#b9ffea;width:2px;box-shadow:0 0 4px #071211}
+[hidden]{display:none!important}
+#slider{width:100%;accent-color:#adead7;margin:12px 0}
+footer{justify-content:space-between;font-size:14px}
+p{max-width:860px;line-height:1.55}
+</style>
+<main>
+<small>LIGHTMAP ATLAS  /  RENDERNEXT</small>
+<header><h1 id="title"></h1></header>
+<nav>
+<select id="mode" aria-label="Режим освещения"></select>
+<button id="split" aria-pressed="true">Сравнение</button>
+<button id="diff" aria-pressed="false">Разница</button>
+<select id="zoom" aria-label="Масштаб">
+<option value="0">Вписать</option><option value="1">100%</option><option value="2">200%</option><option value="4">400%</option>
+</select>
+<span id="stats"></span>
+</nav>
+<div id="frame"><div id="stage">
+<img id="right" alt="VRAD RT"><img id="left" alt="VRAD из BSP"><img id="delta" hidden alt="Абсолютная разница RGB"><div id="bar"></div>
+</div></div>
+<input id="slider" aria-label="Граница сравнения" type="range" min="0" max="1000" value="500">
+<footer><span id="label">Слева VRAD из BSP</span><span id="coords"></span><span id="other">Справа VRAD RT</span></footer>
+<p>Перетащите границу на атласе или двигайте ползунок. При увеличении используйте полосы прокрутки. Номер грани соответствует строке в faces.csv. У материалов с bump mapping после основной карты идут три направленные карты.</p>
+<p>Обе карты показаны при одинаковой экспозиции. Разницу и среднюю абсолютную ошибку (MAE) считаем по линейным RGB до преобразования для экрана. Метрика вверху относится к базовому слою.</p>
+</main>
+<script>
+const data=/*DATA*/;
+const el=id=>document.getElementById(id);
+const mode=el('mode'), stage=el('stage'), slider=el('slider');
+el('title').textContent=data.map;
+for(const name of Object.keys(data.layers)) mode.add(new Option(name.toUpperCase(),name));
+function update(){
+ const pct=slider.value/10;
+ el('left').style.clipPath='inset(0 '+(100-pct)+'% 0 0)';
+ el('bar').style.left=pct+'%';
+}
+function zoom(){
+ stage.style.width=+el('zoom').value ? data.layers[mode.value].width*el('zoom').value+'px':'100%';
+}
+function change(){
+ const v=data.layers[mode.value];
+ for(const id of ['left','right','delta']) el(id).src='data:image/png;base64,'+v[id];
+ el('stats').textContent=v.width+' × '+v.height+'   ·   MAE '+v.mae.toFixed(2);
+ el('coords').textContent='';
+ zoom();update();
+}
+function difference(show){
+ el('delta').hidden=!show;
+ el('bar').hidden=slider.hidden=el('other').hidden=show;
+ el('label').textContent=show?'Абсолютная разница RGB':'Слева VRAD из BSP';
+ el('split').setAttribute('aria-pressed',!show);
+ el('diff').setAttribute('aria-pressed',show);
+}
+el('split').onclick=()=>difference(false);
+el('diff').onclick=()=>difference(true);
+mode.onchange=change;
+el('zoom').onchange=zoom;
+slider.oninput=update;
+stage.onpointerdown=e=>{stage.setPointerCapture(e.pointerId);move(e)};
+stage.onpointermove=move;
+function move(e){
+ const r=stage.getBoundingClientRect(),v=data.layers[mode.value],u=(e.clientX-r.left)/r.width;
+ if(e.buttons===1&&!slider.hidden){slider.value=u*1000;update()}
+ const x=Math.floor(u*v.width),y=Math.floor((e.clientY-r.top)*v.height/r.height);
+ const face=v.faces.find(([id,a,b,w,h,n])=>x>=a&&x<a+(w+2)*n&&y>=b&&y<b+h+2);
+ el('coords').textContent=x+', '+y+(face?'   ·   Грань '+face[0]:'');
+}
+change();
+</script>
+</html>

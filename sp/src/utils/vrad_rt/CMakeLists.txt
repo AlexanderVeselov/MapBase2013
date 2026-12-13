@@ -1,0 +1,50 @@
+cmake_minimum_required(VERSION 3.22)
+project(vrad_rt LANGUAGES CXX)
+
+if(NOT WIN32 OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
+    message(FATAL_ERROR "Configure vrad_rt separately with -A x64")
+endif()
+
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+set(GPU_API_BUILD_VULKAN OFF CACHE BOOL "" FORCE)
+set(GPU_API_BUILD_SAMPLES OFF CACHE BOOL "" FORCE)
+get_filename_component(GPU "${CMAKE_CURRENT_SOURCE_DIR}/../../thirdparty/GpuApi" ABSOLUTE)
+add_subdirectory("${GPU}" gpuapi)
+
+add_executable(vrad_rt main.cpp bsp.cpp scene.cpp materials.cpp vtf.cpp lights.cpp gpu.cpp)
+target_compile_features(vrad_rt PRIVATE cxx_std_20)
+target_compile_definitions(vrad_rt PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
+target_compile_definitions(vrad_rt PRIVATE $<$<CONFIG:Debug>:_HAS_ITERATOR_DEBUGGING=0>)
+target_include_directories(vrad_rt PRIVATE ../../public "${GPU}/src/d3d12")
+target_link_libraries(vrad_rt PRIVATE GpuApi)
+set(DXC "${GPU}/third_party/dxc_2022_12_16/bin/x64")
+add_custom_target(bake_assets
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:vrad_rt>"
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+        "${CMAKE_CURRENT_SOURCE_DIR}/bake.hlsl" "${DXC}/dxcompiler.dll" "${DXC}/dxil.dll"
+        "$<TARGET_FILE_DIR:vrad_rt>" VERBATIM)
+add_dependencies(vrad_rt bake_assets)
+
+include(CTest)
+if(BUILD_TESTING)
+    add_executable(test_lightmaps test_lightmaps.cpp)
+    target_compile_features(test_lightmaps PRIVATE cxx_std_17)
+    target_include_directories(test_lightmaps PRIVATE ../../public)
+    add_test(NAME lightmap_loader COMMAND test_lightmaps)
+    set(RENDER_NEXT "${CMAKE_CURRENT_SOURCE_DIR}/../../game/client/render_next")
+    add_executable(test_cascades test_cascades.cpp)
+    target_compile_features(test_cascades PRIVATE cxx_std_17)
+    target_include_directories(test_cascades PRIVATE "${RENDER_NEXT}")
+    add_test(NAME cascade_stability COMMAND test_cascades)
+    foreach(shader render_shadowmap.vs render_shadowmap.ps render_scene.vs render_scene.ps render_translucent.ps)
+        get_filename_component(stage "${shader}" LAST_EXT)
+        string(SUBSTRING "${stage}" 1 2 stage)
+        add_test(NAME "compile_${shader}" COMMAND "${DXC}/dxc.exe" -T "${stage}_6_5" -E main -Zpr
+            -Fo "${CMAKE_CURRENT_BINARY_DIR}/${shader}.dxil" "${RENDER_NEXT}/shaders/${shader}")
+    endforeach()
+    find_package(Python3 COMPONENTS Interpreter)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME bake_gpu COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_bake.py"
+            "$<TARGET_FILE:vrad_rt>" "${CMAKE_CURRENT_SOURCE_DIR}/../../../game/mod_hl2/maps/sdk_vehicles.bsp")
+    endif()
+endif()

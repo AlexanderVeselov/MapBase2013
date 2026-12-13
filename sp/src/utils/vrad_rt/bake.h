@@ -1,0 +1,147 @@
+#pragma once
+#include "rt_lightmaps.h"
+
+#include <algorithm>
+#include <cmath>
+#include <filesystem>
+#include <span>
+#include <stdexcept>
+#include <vector>
+
+namespace bake
+{
+using rtlight::Mode;
+namespace fs = std::filesystem;
+inline void Check(bool condition, const char* message)
+{
+    if (!condition)
+        throw std::runtime_error(message);
+}
+
+struct Vec
+{
+    float x, y, z;
+    Vec operator+(Vec b) const { return {x + b.x, y + b.y, z + b.z}; }
+    Vec operator-(Vec b) const { return {x - b.x, y - b.y, z - b.z}; }
+    Vec operator*(float s) const { return {x * s, y * s, z * s}; }
+};
+inline float Dot(Vec a, Vec b)
+{
+    return a.x * b.x + a.y * b.y + a.z * b.z;
+}
+inline Vec Cross(Vec a, Vec b)
+{
+    return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
+}
+inline Vec Normal(Vec a)
+{
+    float len = std::sqrt(Dot(a, a));
+    Check(std::isfinite(len) && len > 1e-8f, "Invalid direction or surface normal");
+    return a * (1.0f / len);
+}
+
+struct Sample
+{
+    Vec position;
+    uint32_t seed;
+    Vec normal;
+    uint32_t flags;
+    Vec basis;
+    float padding;
+};
+struct Surface
+{
+    Vec normal;
+    uint32_t sky;
+    Vec uv0, uv1, uv2; // xy = normalized base UV, z = displacement blend
+    uint32_t material;
+    float uvDensity;
+};
+struct Layer
+{
+    Vec u{1,0,0}, v{0,1,0};
+    uint32_t texture = 0;
+};
+struct ShadingMaterial
+{
+    Vec tint{1,1,1};
+    float cutoff = -1;
+    Layer base, second;
+    uint32_t blendMask = 0;
+};
+enum class SurfaceRole { Diffuse, Blocker, Sky, Ignore };
+struct SurfaceBinding
+{
+    SurfaceRole role = SurfaceRole::Blocker;
+    uint32_t material = 0;
+};
+struct MaterialLibrary
+{
+    // Per texinfo, since two sides sharing one texdata can have different flags.
+    std::vector<SurfaceBinding> bindings;
+    // Index zero is an opaque black occluder with no texture.
+    std::vector<ShadingMaterial> entries{ShadingMaterial{Vec{}}};
+    std::vector<uint32_t> pixels{0};
+};
+enum LightType : int
+{
+    Emitter = 0,
+    Point = 1,
+    Spot = 2,
+    Sun = 3,
+    Sky = 5
+};
+struct Light
+{
+    Vec origin;
+    LightType type;
+    Vec intensity;
+    float radius;
+    Vec direction;
+    float inner;
+    Vec attenuation;
+    float outer;
+    float exponent;
+    float padding[3];
+};
+struct Lighting
+{
+    Vec local, environment, indirect, sky;
+    Vec Resolve(Mode mode) const
+    {
+        if (mode == Mode::Indirect)
+            return indirect;
+        if (mode == Mode::NoEnvironmentDirect)
+            return indirect + local;
+        if (mode == Mode::NoSun)
+            return indirect + local + sky;
+        return indirect + local + environment;
+    }
+};
+static_assert(sizeof(Sample) == 48 && sizeof(Surface) == 60 && sizeof(Light) == 80 && sizeof(Lighting) == 48);
+static_assert(sizeof(ShadingMaterial) == 76);
+
+struct Scene
+{
+    MaterialLibrary const& materials;
+    Vec skyOrigin{};
+    float skyScale = 0;
+    std::vector<Vec> vertices;  // three consecutive vertices per Surface
+    std::vector<Surface> surfaces;
+    std::vector<Light> lights;
+    std::vector<Sample> samples;
+};
+
+struct Options
+{
+    fs::path input, output;
+    fs::path directory, game;
+    bool external = false;
+    Mode bspMode = Mode::Full;
+    bool indirectFile = true, noEnvFile = true;
+    unsigned bounces = 1, rays = 16, skyRays = 32;
+};
+std::vector<Lighting> Trace(Scene const& scene, Options const& options);
+std::vector<Light> ParseLights(std::string const& entities);
+void FindSkyCamera(std::string const& entities, Scene& scene);
+}  // namespace bake

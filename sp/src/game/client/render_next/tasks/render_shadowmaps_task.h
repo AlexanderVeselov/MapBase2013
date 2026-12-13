@@ -18,13 +18,7 @@ public:
     void Execute(RenderTaskContext& context) override;
 
 private:
-    bool BuildDirectionalShadowMatrix(std::array<Vector, 8> const& frustum_corners, SceneLight const& light,
-        VMatrix& out_world_to_shadow) const;
-
-private:
     gpu::GraphicsPipelinePtr pipeline_;
     gpu::DescriptorSetPtr descriptor_set_;
     gpu::SamplerPtr texture_sampler_;
-    gpu::BufferPtr shadow_camera_buffer_;
-    std::array<gpu::BufferPtr, RenderScene::kMaxShadowmaps> shadow_camera_staging_buffers_;
 };

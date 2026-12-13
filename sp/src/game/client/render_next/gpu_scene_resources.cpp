@@ -71,6 +71,24 @@ void UploadSkyboxTexturesToGpu(gpu::DevicePtr const& device, gpu::CommandBuffer&
 
 }
 
+void UploadLightmapPair(gpu::DevicePtr const& device, gpu::CommandBuffer& cmd_buffer,
+    std::unordered_map<gpu::Image*, gpu::ImageLayout>& image_layouts, RenderScene& scene)
+{
+    auto& atlas = scene.lightmap_atlas;
+    auto upload = [&](gpu::ImagePtr& texture, std::vector<uint16_t> const& pixels)
+    {
+        if (texture && texture != scene.fallback_lightmap_texture)
+            image_layouts.erase(texture.get());
+        texture.reset();
+        if (!pixels.empty())
+            texture = CreateTextureImage(device, cmd_buffer, image_layouts, atlas.width, atlas.height,
+                gpu::ImageFormat::kRGBA16_Float, pixels.data(), pixels.size()*sizeof(uint16_t));
+    };
+    upload(scene.lightmap_texture, atlas.pixels);
+    upload(scene.no_sun_texture, atlas.no_sun_pixels);
+    std::vector<uint16_t>().swap(atlas.no_sun_pixels);
+}
+
 void SyncRenderSceneToGpu(gpu::DevicePtr const& device, gpu::CommandBuffer& cmd_buffer,
     std::unordered_map<gpu::Image*, gpu::ImageLayout>& image_layouts, RenderScene& scene,
     SourceTextureManager& texture_manager, SourceMaterialManager& material_manager)
@@ -80,17 +98,7 @@ void SyncRenderSceneToGpu(gpu::DevicePtr const& device, gpu::CommandBuffer& cmd_
 
     scene.EnsureFallbackTextures(device, cmd_buffer, image_layouts);
 
-    if (!scene.lightmap_atlas.pixels.empty() && scene.lightmap_atlas.width > 0 && scene.lightmap_atlas.height > 0)
-    {
-        scene.lightmap_texture = CreateTextureImage(device, cmd_buffer, image_layouts,
-            static_cast<uint32_t>(scene.lightmap_atlas.width), static_cast<uint32_t>(scene.lightmap_atlas.height),
-            gpu::ImageFormat::kRGBA16_Float, scene.lightmap_atlas.pixels.data(),
-            scene.lightmap_atlas.pixels.size() * sizeof(uint16_t));
-    }
-    else
-    {
-        scene.lightmap_texture = scene.fallback_lightmap_texture;
-    }
+    UploadLightmapPair(device, cmd_buffer, image_layouts, scene);
 
     if (scene.materials.Empty())
     {
@@ -117,12 +125,13 @@ void ConfigureShadowmaps(gpu::DevicePtr const& device, gpu::CommandBuffer& cmd_b
     {
         SceneLight& light = lights[light_index];
         light.shadowmap_index = SceneLight::kInvalidShadowmapIndex;
-        if (!enabled || assigned_shadowmap_count >= RenderScene::kMaxShadowmaps)
+        if (!enabled || light_index != 0)
         {
             continue;
         }
 
-        light.shadowmap_index = assigned_shadowmap_count++;
+        light.shadowmap_index = 0;
+        assigned_shadowmap_count = RenderScene::kMaxShadowmaps;
     }
 
     for (size_t i = assigned_shadowmap_count; i < scene.shadowmap_textures.size(); ++i)

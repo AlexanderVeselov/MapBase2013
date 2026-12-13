@@ -12,10 +12,10 @@ uint32_t AppendAmbientCube(Vector const& world_position, bool ambient_boost, Ren
 
 struct dworldlight_t;
 
-// Appends a model lighting block: six ambient cube faces (w of the first = local light count),
+// Six ambient cube faces (first w = local light count, second w = baked sun visibility),
 // then four float4 per local light; returns its offset.
 uint32_t AppendLightingBlock(Vector const (&cube)[6], dworldlight_t const* const* lights, Vector const* colors,
-    int count, RenderScene& io_scene);
+    int count, RenderScene& io_scene, bool sun_visible);
 
 class SourceModelManager
 {

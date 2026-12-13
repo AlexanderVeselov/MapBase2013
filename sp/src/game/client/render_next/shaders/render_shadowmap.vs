@@ -1,11 +1,9 @@
-cbuffer ShadowCameraCB : register(b0)
-{
-    float4x4 g_shadow_view_projection;
-};
+#include "sun_cascades.hlsli"
 
 cbuffer g_RootConstants : register(b1)
 {
     uint g_draw_instance_id;
+    uint g_cascade_index;
 };
 
 StructuredBuffer<float4x4> g_scene_transforms : register(t1);
@@ -39,6 +37,7 @@ struct VSInput
     float4 bone_weights : BLENDWEIGHT;
     uint4 bone_indices : BLENDINDICES;
     float blend_weight : TEXCOORD2;
+    float4 tangent : TANGENT; // same input stride as render_scene.vs
 };
 
 struct VSOutput
@@ -82,7 +81,7 @@ VSOutput main(VSInput input)
         world_position = mul(float4(input.position, 1.0f), model).xyz;
     }
 
-    output.position = mul(float4(world_position, 1.0f), g_shadow_view_projection);
+    output.position = mul(float4(world_position, 1.0f), g_cascades[g_cascade_index].world_to_shadow);
     output.texcoord = input.texcoord;
     output.material_index = instance_data.material_index;
     output.blend_weight = input.blend_weight;

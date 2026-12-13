@@ -52,12 +52,19 @@ struct FaceLightmap
 
 struct LightmapAtlas
 {
+    std::string source_path;
+    uint64_t source_hash = 0;
+    int requested_mode = 0;
+    bool hdr = false;
     static constexpr uint32_t kStyleCount = 255;
     int width = 1;
     int height = 1;
     std::vector<uint16_t> pixels;
+    std::vector<uint16_t> no_sun_pixels;
     std::bitset<kStyleCount> styles;
 };
+
+bool RefreshLightmapAtlas(LightmapAtlas& atlas);
 
 struct StaticPropInstance
 {

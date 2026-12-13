@@ -160,7 +160,7 @@ void SourceLightAdapter::LoadWorldLights(char const* level_name, RenderScene& io
 
     // Source reads the lump matching the HDR mode; the LDR lump has different intensities.
     std::vector<dworldlight_t> world_lights;
-    bool hdr = g_pMaterialSystemHardwareConfig->GetHDRType() != HDR_TYPE_NONE;
+    bool hdr = io_scene.lightmap_atlas.hdr;
     int lump = hdr ? LUMP_WORLDLIGHTS_HDR : LUMP_WORLDLIGHTS;
     if (!ReadLump(file_data, file_size, header.lumps[lump], world_lights) || world_lights.empty())
     {
@@ -174,7 +174,7 @@ void SourceLightAdapter::LoadWorldLights(char const* level_name, RenderScene& io
     LoadStaticPropLightingWorld(file_data, file_size, header, hdr);
     for (dworldlight_t const& world_light : world_lights)
     {
-        if (world_light.type != emit_skylight)
+        if (world_light.type != emit_skylight || world_light.normal.LengthSqr() < 1e-10f)
             continue;
         io_scene.lights.Append(ConvertWorldLight(world_light));
         if (io_scene.lights.Size() == RenderScene::kMaxShadowmaps)
