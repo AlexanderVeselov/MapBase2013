@@ -270,6 +270,24 @@ void ResolveMaterialProperties(IMaterial* material, Material& out_material)
     ReadTextureTransform(material, "$bumptransform2", out_material.bump2_transform);
     if (auto* value = DefinedMaterialVar(material, "$bumptransform2"); !value)
         ReadTextureTransform(material, "$bumptransform", out_material.bump2_transform);
+    // lightmappedgeneric_ps2_3_x.h (no $bumpmask, which RenderNext does not support) samples
+    // $bumpmap with the base coordinates; $bumpmap2 uses $bumptransform, or the base coordinates
+    // when a $detail texture takes over that vertex shader constant.
+    char const* shader_name = material->GetShaderName();
+    if (!vertex_lit && shader_name
+        && (Q_stristr(shader_name, "LightmappedGeneric") || Q_stristr(shader_name, "WorldVertexTransition")))
+    {
+        std::copy(&out_material.base_transform[0][0], &out_material.base_transform[0][0] + 8, &out_material.bump_transform[0][0]);
+        IMaterialVar* detail = DefinedMaterialVar(material, "$detail");
+        if (detail && detail->IsTexture())
+            std::copy(&out_material.base_transform[0][0], &out_material.base_transform[0][0] + 8, &out_material.bump2_transform[0][0]);
+        else
+        {
+            float identity[2][4] = {{1, 0, 0, 0}, {0, 1, 0, 0}};
+            std::copy(&identity[0][0], &identity[0][0] + 8, &out_material.bump2_transform[0][0]);
+            ReadTextureTransform(material, "$bumptransform", out_material.bump2_transform);
+        }
+    }
     // The LightmappedGeneric pixel shader samples $blendmodulatetexture with the base coordinates.
     std::copy(&out_material.base_transform[0][0], &out_material.base_transform[0][0] + 8, &out_material.blend_mask_transform[0][0]);
     // VertexLitGeneric samples $envmapmask with the base coordinates too.

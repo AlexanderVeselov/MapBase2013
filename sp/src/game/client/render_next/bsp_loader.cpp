@@ -8,6 +8,8 @@
 #include "filesystem.h"
 #include "tier1/utlbuffer.h"
 #include "materialsystem/imaterialsystemhardwareconfig.h"
+#include "materialsystem/imaterialsystem.h"
+#include "materialsystem/imaterial.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -529,6 +531,34 @@ struct BspGeometryBuilder
     };
     std::vector<FaceRange> face_ranges;
 
+    // The engine divides surface texture coordinates by the material's mapping size
+    // (gl_matsysiface.cpp, disp_mapload.cpp), not by the texdata size VBSP stored: materials
+    // swapped since the map was compiled keep their own scale.
+    std::unordered_map<int, std::pair<float, float>> uv_scales;
+    void GetTextureUVScale(texinfo_t const& tex, float& out_u, float& out_v)
+    {
+        auto [it, inserted] = uv_scales.emplace(tex.texdata, std::pair<float, float>(1.0f, 1.0f));
+        if (inserted)
+        {
+            dtexdata_t const& texdata = bsp.texdata[tex.texdata];
+            int width = texdata.view_width;
+            int height = texdata.view_height;
+            char const* name = GetTexdataString(bsp.texdata_string_table, bsp.texdata_string_data, texdata.nameStringTableID);
+            IMaterial* material = materials && name && name[0]
+                ? materials->FindMaterial(name, TEXTURE_GROUP_WORLD, false) : nullptr;
+            if (material && !material->IsErrorMaterial() && material->GetMappingWidth() > 0
+                && material->GetMappingHeight() > 0)
+            {
+                width = material->GetMappingWidth();
+                height = material->GetMappingHeight();
+            }
+            it->second.first = width > 0 ? 1.0f / static_cast<float>(width) : 1.0f;
+            it->second.second = height > 0 ? 1.0f / static_cast<float>(height) : 1.0f;
+        }
+        out_u = it->second.first;
+        out_v = it->second.second;
+    }
+
     uint32_t GetTextureIndex(std::string const& material_name, dtexdata_t const& face_texdata)
     {
         (void)face_texdata;
@@ -584,9 +614,8 @@ struct BspGeometryBuilder
             face_points[(start_corner + 2) % 4],
         };
 
-        dtexdata_t const& face_texdata = bsp.texdata[tex.texdata];
-        float uv_scale_u = face_texdata.view_width > 0 ? 1.0f / static_cast<float>(face_texdata.view_width) : 1.0f;
-        float uv_scale_v = face_texdata.view_height > 0 ? 1.0f / static_cast<float>(face_texdata.view_height) : 1.0f;
+        float uv_scale_u, uv_scale_v;
+        GetTextureUVScale(tex, uv_scale_u, uv_scale_v);
 
         float disp_uv_corners[4][2];
         for (int point_index = 0; point_index < 4; ++point_index)
@@ -792,9 +821,8 @@ struct BspGeometryBuilder
 
     void BuildPolygonFaceGeometry(int fi, dface_t const& face, texinfo_t const& tex, uint32_t face_first_vertex)
     {
-        dtexdata_t const& face_texdata = bsp.texdata[tex.texdata];
-        float uv_scale_u = face_texdata.view_width > 0 ? 1.0f / static_cast<float>(face_texdata.view_width) : 1.0f;
-        float uv_scale_v = face_texdata.view_height > 0 ? 1.0f / static_cast<float>(face_texdata.view_height) : 1.0f;
+        float uv_scale_u, uv_scale_v;
+        GetTextureUVScale(tex, uv_scale_u, uv_scale_v);
 
         const int first = face.firstedge;
         const int count = face.numedges;

@@ -551,7 +551,9 @@ void RenderImpl::PrepareFrame(CViewSetup const& view_setup, float fog_max_densit
         uint32_t coverage_samples;
         Vector2D jitter_ndc;
         uint32_t fullbright;
-        float padding;
+        float fog_depth_bias;
+        Vector camera_forward;
+        float fog_depth_scale;
     };
 
     viewport_width_ = backend_resources_.color_texture->GetWidth();
@@ -607,6 +609,12 @@ void RenderImpl::PrepareFrame(CViewSetup const& view_setup, float fog_max_densit
         camera_frame_data.fog_color[i] = fog_color[i] / 255.0f;
     camera_frame_data.camera_origin = camera_origin_;
     camera_frame_data.fog_max_density = fog_max_density;
+    // DX9 range fog uses the clip-space z of the D3D projection: (depth - near) * far / (far - near).
+    camera_frame_data.camera_forward = camera_forward_;
+    float const z_near = view_setup.zNear;
+    float const z_far = (std::max)(view_setup.zFar, z_near + 1.0f);
+    camera_frame_data.fog_depth_scale = z_far / (z_far - z_near);
+    camera_frame_data.fog_depth_bias = -z_near * camera_frame_data.fog_depth_scale;
     camera_frame_data.dynamic_light_count = dynamic_light_count_;
     camera_frame_data.directional_light_count = scene_.lights.Size();
     static ConVarRef alpha_coverage("mat_alphacoverage", true);

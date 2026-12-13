@@ -236,6 +236,11 @@ void SourceRenderableEntityAdapter::UpdateRenderableEntities(RenderScene& scene,
 
         IClientUnknown* client_unknown = renderable->GetIClientUnknown();
         C_BaseEntity* base_entity = client_unknown ? client_unknown->GetBaseEntity() : nullptr;
+        // func_areaportalwindow reports full FX blend but fades itself by view distance in
+        // DrawModel (render->SetBlend); leave it to the engine, like other blended entities.
+        ClientClass const* client_class = entity->GetClientClass();
+        if (client_class && !V_strcmp(client_class->m_pNetworkName, "CFuncAreaPortalWindow"))
+            continue;
         C_BaseAnimating* base_animating = base_entity ? base_entity->GetBaseAnimating() : nullptr;
         if (base_animating && base_animating->IsViewModel())
         {

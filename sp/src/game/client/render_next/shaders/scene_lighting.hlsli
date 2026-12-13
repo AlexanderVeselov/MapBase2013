@@ -18,6 +18,9 @@ cbuffer CameraCB : register(b0)
     uint g_coverage_samples;
     float2 g_jitter_ndc;
     uint g_fullbright; // mat_fullbright: 1 = no lighting, 2 = lighting only (grey albedo)
+    float g_fog_depth_bias;
+    float3 g_camera_forward;
+    float g_fog_depth_scale;
 };
 
 StructuredBuffer<MaterialData> g_scene_materials : register(t8);

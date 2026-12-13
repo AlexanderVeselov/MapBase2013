@@ -348,7 +348,9 @@ float ComputeFogFactor(float3 world_position)
     if (g_fog_mode == 2)
         return saturate((g_fog_z - world_position.z - 2.0f) * inv_range);
     // Source's BlendPixelFog squares only the density-limited range fog.
-    float range = (distance(g_camera_origin, world_position) - g_fog_start) * inv_range;
+    // Source's shaders feed range fog the clip-space z (projPos.z), not the radial distance.
+    float clip_z = dot(world_position - g_camera_origin, g_camera_forward) * g_fog_depth_scale + g_fog_depth_bias;
+    float range = (clip_z - g_fog_start) * inv_range;
     float fog = saturate(min(g_fog_max_density, range));
     return fog * fog;
 }
