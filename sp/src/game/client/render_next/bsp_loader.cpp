@@ -265,6 +265,11 @@ struct BspLoadData
     std::vector<dedge_t> edges;
     std::vector<int32_t> surfedges;
     std::vector<dface_t> faces;
+    // Smoothed vertex normals (LUMP_VERTNORMALS), indexed per face vertex from the face's
+    // first entry in LUMP_VERTNORMALINDICES, as the engine's MSurf_FirstVertNormal.
+    std::vector<Vector> vertnormals;
+    std::vector<uint16_t> vertnormalindices;
+    std::vector<uint32_t> face_first_vertnormal;
     std::vector<dmodel_t> models;
     std::vector<texinfo_t> texinfo;
     std::vector<dtexdata_t> texdata;
@@ -354,6 +359,19 @@ bool LoadBspGeometryLumps(uint8_t const* file_data, size_t file_size, dheader_t 
     if (!ReadLump(file_data, file_size, header.lumps[LUMP_EDGES], out_data.edges)) return false;
     if (!ReadLump(file_data, file_size, header.lumps[LUMP_SURFEDGES], out_data.surfedges)) return false;
     if (!ReadLump(file_data, file_size, header.lumps[LUMP_FACES], out_data.faces)) return false;
+    if (!ReadLump(file_data, file_size, header.lumps[LUMP_VERTNORMALS], out_data.vertnormals)
+        || !ReadLump(file_data, file_size, header.lumps[LUMP_VERTNORMALINDICES], out_data.vertnormalindices))
+    {
+        out_data.vertnormals.clear();
+        out_data.vertnormalindices.clear();
+    }
+    out_data.face_first_vertnormal.resize(out_data.faces.size());
+    uint32_t first_vertnormal = 0;
+    for (size_t i = 0; i < out_data.faces.size(); ++i)
+    {
+        out_data.face_first_vertnormal[i] = first_vertnormal;
+        first_vertnormal += static_cast<uint32_t>((std::max)(out_data.faces[i].numedges, short(0)));
+    }
     if (!ReadLump(file_data, file_size, header.lumps[LUMP_MODELS], out_data.models)) return false;
     if (!ReadLump(file_data, file_size, header.lumps[LUMP_PLANES], out_data.planes)) return false;
     // Overlays are optional: a failed read only drops them.
@@ -835,6 +853,17 @@ struct BspGeometryBuilder
         int32_t first_surfedge = bsp.surfedges[first];
         uint16_t first_index = bsp.edges[std::abs(first_surfedge)].v[(first_surfedge < 0)];
 
+        // LightmappedGeneric and friends shade with the smoothed vertex normals vbsp wrote for the
+        // face's smoothing groups; fall back to the flat normal where they are missing.
+        auto vertex_normal = [&](int vertex, Vector const& fallback)
+        {
+            size_t const slot = static_cast<size_t>(bsp.face_first_vertnormal[fi]) + (vertex % count);
+            if (slot >= bsp.vertnormalindices.size() || bsp.vertnormalindices[slot] >= bsp.vertnormals.size())
+                return fallback;
+            Vector normal = bsp.vertnormals[bsp.vertnormalindices[slot]];
+            return normal.LengthSqr() > 0.0f ? normal : fallback;
+        };
+
         for (int se_idx = 1; se_idx < count; ++se_idx)
         {
             int32_t surfedge = bsp.surfedges[first + se_idx];
@@ -891,9 +920,10 @@ struct BspGeometryBuilder
             Vector normal = (v2 - v0).Cross(v1 - v0).Normalized();
 
             uint32_t local_base_index = static_cast<uint32_t>(out_vertices.size() - face_first_vertex);
-            out_vertices.push_back({v0, normal, {uv0[0], uv0[1]}, {lightmap_uv0[0], lightmap_uv0[1]}});
-            out_vertices.push_back({v1, normal, {uv1[0], uv1[1]}, {lightmap_uv1[0], lightmap_uv1[1]}});
-            out_vertices.push_back({v2, normal, {uv2[0], uv2[1]}, {lightmap_uv2[0], lightmap_uv2[1]}});
+            out_vertices.push_back({v0, vertex_normal(0, normal), {uv0[0], uv0[1]}, {lightmap_uv0[0], lightmap_uv0[1]}});
+            out_vertices.push_back({v1, vertex_normal(se_idx, normal), {uv1[0], uv1[1]}, {lightmap_uv1[0], lightmap_uv1[1]}});
+            out_vertices.push_back({v2, vertex_normal(se_idx + 1, normal), {uv2[0], uv2[1]},
+                {lightmap_uv2[0], lightmap_uv2[1]}});
             out_indices.push_back(local_base_index + 0);
             out_indices.push_back(local_base_index + 1);
             out_indices.push_back(local_base_index + 2);
