@@ -97,6 +97,8 @@ void DrawSceneTask::UpdateSceneBindings(gpu::BufferPtr const& camera_buffer, Ren
 {
     std::vector<gpu::ImageDescriptor> image_descriptors(kMaxMaterialTextures);
     texture_manager.BuildDescriptorArray(kMaxMaterialTextures, image_descriptors);
+    std::vector<gpu::ImageDescriptor> cubemap_descriptors(kMaxMaterialTextures);
+    texture_manager.BuildDescriptorArray(kMaxMaterialTextures, cubemap_descriptors, true);
     std::vector<gpu::ImageDescriptor> shadowmap_descriptors(kMaxShadowmaps);
     for (uint32_t shadowmap_index = 0; shadowmap_index < kMaxShadowmaps; ++shadowmap_index)
     {
@@ -131,6 +133,7 @@ void DrawSceneTask::UpdateSceneBindings(gpu::BufferPtr const& camera_buffer, Ren
     descriptor_set_->BindSampler(*shadowmap_sampler_, 2, 2);
     descriptor_set_->BindImage(*(scene.lightmap_texture ? scene.lightmap_texture : scene.fallback_lightmap_texture), 0, 3);
     descriptor_set_->BindImageArray(shadowmap_descriptors, 0, 4);
+    descriptor_set_->BindImageArray(cubemap_descriptors, 0, 5);
 }
 
 char const* DrawSceneTask::GetName() const

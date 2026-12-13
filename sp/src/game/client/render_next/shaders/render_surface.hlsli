@@ -44,6 +44,7 @@ StructuredBuffer<float> g_light_styles : register(t11);
 Texture2D g_textures[RENDER_NEW_MAX_TEXTURES] : register(t0, space1);
 Texture2D g_lightmap : register(t0, space3);
 Texture2D<float> g_shadowmaps[RENDER_NEXT_MAX_SHADOWMAPS] : register(t0, space4);
+TextureCube g_cubemaps[RENDER_NEW_MAX_TEXTURES] : register(t0, space5);
 StructuredBuffer<Light> g_scene_lights : register(t7);
 StructuredBuffer<float4x4> g_shadow_matrices : register(t9);
 SamplerState g_sampler : register(s0, space2);
@@ -249,21 +250,27 @@ float3 ReadBakedLight(float2 uv, FaceLightmap face, float3 weights, bool use_bum
     return sums[0];
 }
 
-float3 ApplyTangentNormal(float3 normal, float3 tangent_normal, float3 position_x, float3 position_y,
-    float2 uv_x, float2 uv_y)
+// Unit tangent and bitangent orthogonal to the unit normal, oriented along the texture's u and v.
+bool BuildTangentFrame(float3 normal, float3 position_x, float3 position_y, float2 uv_x, float2 uv_y,
+    out float3 tangent, out float3 bitangent)
 {
     float determinant = uv_x.x * uv_y.y - uv_x.y * uv_y.x;
-    float3 tangent = position_x * uv_y.y - position_y * uv_x.y;
+    tangent = position_x * uv_y.y - position_y * uv_x.y;
     tangent -= normal * dot(normal, tangent);
     float tangent_length = dot(tangent, tangent);
-    if (abs(determinant) < 1e-10f || tangent_length < 1e-10f)
-        return normal;
+    bitangent = 0.0f;
+    // Per-pixel derivatives shrink as the camera nears the surface, so the degeneracy tests are
+    // relative to their scale: absolute epsilons dropped the bump on scattered pixels up close.
+    float uv_scale = dot(uv_x, uv_x) * dot(uv_y, uv_y);
+    float tangent_scale = dot(position_x, position_x) * dot(uv_y, uv_y) + dot(position_y, position_y) * dot(uv_x, uv_x);
+    if (determinant * determinant <= 1e-12f * uv_scale || tangent_length <= 1e-8f * tangent_scale)
+        return false;
 
-    float3 bitangent = (position_y * uv_x.x - position_x * uv_y.x) * sign(determinant);
+    float3 uv_bitangent = (position_y * uv_x.x - position_x * uv_y.x) * sign(determinant);
     tangent *= sign(determinant) * rsqrt(tangent_length);
-    float3 ortho_bitangent = cross(normal, tangent);
-    ortho_bitangent *= sign(dot(ortho_bitangent, bitangent));
-    return normalize(tangent * tangent_normal.x + ortho_bitangent * tangent_normal.y + normal * tangent_normal.z);
+    bitangent = cross(normal, tangent);
+    bitangent *= sign(dot(bitangent, uv_bitangent));
+    return true;
 }
 
 float3 SampleAmbientCube(uint offset, float3 normal)
@@ -277,36 +284,9 @@ float3 SampleAmbientCube(uint offset, float3 normal)
 
 float3 SampleReflection(uint texture_id, float3 direction)
 {
-    float3 axis = abs(direction);
-    uint face;
-    float2 face_uv;
-    if (axis.x >= axis.y && axis.x >= axis.z)
-    {
-        face = direction.x >= 0.0f ? 0u : 1u;
-        face_uv = float2(face == 0 ? -direction.z : direction.z, -direction.y) / axis.x;
-    }
-    else if (axis.y >= axis.z)
-    {
-        face = direction.y >= 0.0f ? 2u : 3u;
-        face_uv = float2(direction.x, face == 2 ? direction.z : -direction.z) / axis.y;
-    }
-    else
-    {
-        face = direction.z >= 0.0f ? 4u : 5u;
-        face_uv = float2(face == 4 ? direction.x : -direction.x, -direction.y) / axis.z;
-    }
-
-    uint width, height, mip_count;
-    uint index = NonUniformResourceIndex(texture_id);
-    g_textures[index].GetDimensions(0, width, height, mip_count);
-    float2 uv = face_uv * 0.5f + 0.5f;
-    float footprint = 0.5f * height * max(length(ddx(direction)), length(ddy(direction)));
-    float mip = clamp(log2(max(footprint, 1.0f)), 0.0f, mip_count - 1.0f);
-    // Clamp to the face footprint so adjacent faces in the strip cannot bleed into the sample.
-    float inset = 0.5f * exp2(ceil(mip)) / height;
-    uv = clamp(uv, inset, 1.0f - inset);
-    uv.x = (uv.x + face) / 8.0f;
-    return SrgbToLinear(g_textures[index].SampleLevel(g_sampler, uv, mip).rgb);
+    // texCUBE: the hardware picks the face and filters across face edges, as in Source.
+    return SrgbToLinear(g_cubemaps[NonUniformResourceIndex(texture_id)].SampleGrad(g_sampler, direction,
+        ddx(direction), ddy(direction)).rgb);
 }
 
 float3 CorrectReflectionParallax(float3 reflection, float3 position, MaterialData material)
@@ -321,7 +301,7 @@ float3 CorrectReflectionParallax(float3 reflection, float3 position, MaterialDat
     // Mapbase's OBB maps the probe volume to [0, 1] (lightmappedgeneric_ps2_3_x.h PARALLAXCORRECT).
     float3 exit = max((1.0f - box_position) * reciprocals, -box_position * reciprocals);
     float distance_to_exit = min(exit.x, min(exit.y, exit.z));
-    return normalize(position + reflection * distance_to_exit - material.envmap_origin);
+    return position + reflection * distance_to_exit - material.envmap_origin;
 }
 
 float3 EvaluateDirectionalPhong(float3 position, float3 normal, float3 eye_reflection, float exponent)
@@ -428,6 +408,9 @@ float4 ShadeSurface(PSInput input, bool translucent_pass, bool front_face)
 
     float3 lighting = 1.0f;
     float3 normal = normalize(input.normal);
+    // LightmappedGeneric reflects off the normal map texel moved to world space without
+    // normalizing it or the interpolated basis.
+    float3 envmap_normal = input.normal;
     float normal_alpha = 1.0f;
     float3 phong_color = 0.0f;
     [branch]
@@ -448,14 +431,17 @@ float4 ShadeSurface(PSInput input, bool translucent_pass, bool front_face)
             normal_alpha = bump_sample.a;
 
             float3 tangent_normal;
+            float3 raw_tangent_normal;
             if ((material.flags & MATERIAL_SSBUMP) != 0)
             {
                 bump_weights = bump;
                 tangent_normal = normalize(bump.x * kBumpBasis[0] + bump.y * kBumpBasis[1] + bump.z * kBumpBasis[2]);
+                raw_tangent_normal = tangent_normal;
             }
             else
             {
-                tangent_normal = normalize(bump * 2.0f - 1.0f);
+                raw_tangent_normal = bump * 2.0f - 1.0f;
+                tangent_normal = normalize(raw_tangent_normal);
                 bump_weights = saturate(float3(dot(tangent_normal, kBumpBasis[0]), dot(tangent_normal, kBumpBasis[1]),
                     dot(tangent_normal, kBumpBasis[2])));
                 bump_weights *= bump_weights;
@@ -466,7 +452,14 @@ float4 ShadeSurface(PSInput input, bool translucent_pass, bool front_face)
 
             float2 bump_x = float2(dot(material.bump_transform[0].xy, uv_x), dot(material.bump_transform[1].xy, uv_x));
             float2 bump_y = float2(dot(material.bump_transform[0].xy, uv_y), dot(material.bump_transform[1].xy, uv_y));
-            normal = ApplyTangentNormal(normal, tangent_normal, position_x, position_y, bump_x, bump_y);
+            float3 tangent;
+            float3 bitangent;
+            if (BuildTangentFrame(normal, position_x, position_y, bump_x, bump_y, tangent, bitangent))
+            {
+                envmap_normal = tangent * raw_tangent_normal.x + bitangent * raw_tangent_normal.y
+                    + input.normal * raw_tangent_normal.z;
+                normal = normalize(tangent * tangent_normal.x + bitangent * tangent_normal.y + normal * tangent_normal.z);
+            }
         }
 
         [branch]
@@ -549,8 +542,18 @@ float4 ShadeSurface(PSInput input, bool translucent_pass, bool front_face)
     [branch]
     if ((material.envmap_id != 0 || input.local_cubemap != 0) && g_fullbright != 2)
     {
-        float3 to_eye = normalize(g_camera_origin - input.world_position);
+        float3 vertex_to_eye = g_camera_origin - input.world_position;
+        float3 to_eye = normalize(vertex_to_eye);
         float3 direction = reflect(-to_eye, normal);
+        float fresnel_cosine = dot(normal, to_eye);
+        if (input.lighting_kind == 0)
+        {
+            // CalcReflectionVectorUnnormalized(worldSpaceNormal, worldVertToEyeVector) as in
+            // lightmappedgeneric_ps2_3_x.h, which also takes its Fresnel term from that normal.
+            direction = 2.0f * envmap_normal * dot(envmap_normal, vertex_to_eye)
+                - vertex_to_eye * dot(envmap_normal, envmap_normal);
+            fresnel_cosine = dot(envmap_normal, to_eye);
+        }
         if ((material.flags & MATERIAL_ENVMAP_PARALLAX) != 0)
             direction = CorrectReflectionParallax(direction, input.world_position, material);
         float3 reflected = SampleReflection(input.local_cubemap != 0 ? input.local_cubemap : material.envmap_id, direction);
@@ -567,7 +570,7 @@ float4 ShadeSurface(PSInput input, bool translucent_pass, bool front_face)
         reflected = lerp(reflected, reflected * reflected, material.envmap_contrast);
         float grey = dot(reflected, float3(0.299f, 0.587f, 0.114f));
         reflected = lerp(grey, reflected, material.envmap_saturation);
-        float fresnel = lerp(material.fresnel_reflection, 1.0f, pow(1.0f - saturate(dot(normal, to_eye)), 5.0f));
+        float fresnel = lerp(material.fresnel_reflection, 1.0f, pow(1.0f - saturate(fresnel_cosine), 5.0f));
         color += reflected * fresnel;
     }
     if (material.detail_texture_id != 0)

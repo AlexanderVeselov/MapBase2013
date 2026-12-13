@@ -22,7 +22,10 @@ public:
 
     uint32_t GetTextureCount() const;
     gpu::ImagePtr const& GetTexture(uint32_t texture_id) const;
-    void BuildDescriptorArray(uint32_t count, std::vector<gpu::ImageDescriptor>& out_descriptors) const;
+    // Cube maps live in the same id space as 2D textures but need TextureCube views: the 2D array
+    // gets the fallback texture in cube slots and the cube array the fallback cube in 2D slots.
+    void BuildDescriptorArray(uint32_t count, std::vector<gpu::ImageDescriptor>& out_descriptors,
+        bool cubemaps = false) const;
 
 private:
     void EnsureFallbackTexture(gpu::DevicePtr const& device, gpu::CommandBuffer& cmd_buffer,
@@ -31,5 +34,6 @@ private:
 private:
     std::unordered_map<std::string, uint32_t> texture_ids_by_name_;
     std::vector<gpu::ImagePtr> textures_;
+    gpu::ImagePtr fallback_cubemap_;
     bool reported_texture_limit_ = false;
 };

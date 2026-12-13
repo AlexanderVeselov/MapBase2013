@@ -16,6 +16,8 @@ struct LoadedTextureData
 {
     uint32_t width = 0;
     uint32_t height = 0;
+    uint32_t layer_count = 1;
+    // Layer-major: mip_pixels[layer * mip_count + mip].
     std::vector<std::vector<uint8_t>> mip_pixels;
 };
 
@@ -55,7 +57,7 @@ void TransitionImage(gpu::CommandBuffer& cmd_buffer, std::unordered_map<gpu::Ima
 
 gpu::ImagePtr CreateTextureImage(gpu::DevicePtr const& device, gpu::CommandBuffer& cmd_buffer,
     std::unordered_map<gpu::Image*, gpu::ImageLayout>& image_layouts, uint32_t width, uint32_t height,
-    gpu::ImageFormat format, std::vector<std::vector<uint8_t>> const& mip_pixels)
+    gpu::ImageFormat format, std::vector<std::vector<uint8_t>> const& mip_pixels, uint32_t layer_count = 1)
 {
     if (!device)
     {
@@ -75,9 +77,19 @@ gpu::ImagePtr CreateTextureImage(gpu::DevicePtr const& device, gpu::CommandBuffe
         return {};
     }
 
-    uint32_t mip_count = static_cast<uint32_t>(mip_pixels.size());
+    bool const cubemap = layer_count == 6;
+    if (layer_count == 0 || mip_pixels.size() % layer_count != 0)
+    {
+        Warning("render_next: texture %ux%u has %zu subresources for %u layers\n", width, height, mip_pixels.size(),
+            layer_count);
+        return {};
+    }
+
+    uint32_t mip_count = static_cast<uint32_t>(mip_pixels.size()) / layer_count;
     gpu::ImageFlags flags = gpu::ImageFlags::kShaderResource;
-    gpu::ImagePtr image = device->CreateImage(width, height, format, flags, mip_count);
+    if (cubemap)
+        flags |= gpu::ImageFlags::kCubemap;
+    gpu::ImagePtr image = device->CreateImage(width, height, format, flags, mip_count, layer_count);
     if (!image)
     {
         Warning("render_next: CreateImage failed for texture %ux%u\n", width, height);
@@ -85,16 +97,19 @@ gpu::ImagePtr CreateTextureImage(gpu::DevicePtr const& device, gpu::CommandBuffe
     }
 
     TransitionImage(cmd_buffer, image_layouts, image, gpu::ImageLayout::kCopyDst);
-    for (uint32_t mip_level = 0; mip_level < mip_count; ++mip_level)
+    for (uint32_t layer = 0; layer < layer_count; ++layer)
     {
-        std::vector<uint8_t> const& mip_data = mip_pixels[mip_level];
-        if (mip_data.empty())
+        for (uint32_t mip_level = 0; mip_level < mip_count; ++mip_level)
         {
-            Warning("render_next: texture mip %u for %ux%u is empty\n", mip_level, width, height);
-            return {};
-        }
+            std::vector<uint8_t> const& mip_data = mip_pixels[layer * mip_count + mip_level];
+            if (mip_data.empty())
+            {
+                Warning("render_next: texture mip %u for %ux%u is empty\n", mip_level, width, height);
+                return {};
+            }
 
-        cmd_buffer.UploadImage(image, mip_data.data(), mip_data.size(), mip_level);
+            cmd_buffer.UploadImage(image, mip_data.data(), mip_data.size(), mip_level, layer);
+        }
     }
 
     TransitionImage(cmd_buffer, image_layouts, image, gpu::ImageLayout::kShaderRead);
@@ -280,9 +295,8 @@ bool LoadTextureRgba(char const* texture_name, LoadedTextureData& out_texture, b
 
         int width = vtf_texture->Width();
         int height = vtf_texture->Height();
-        // Pack six cube faces into one mipmapped strip. The power-of-two pitch keeps
-        // every mip level aligned and uses one descriptor per reflection probe.
-        constexpr int kCubeFacePitch = 8;
+        // Cube maps keep their six faces as array layers in VTF face order, which matches the
+        // D3D cube face order (+X, -X, +Y, -Y, +Z, -Z) Source's texCUBE samples.
         if (width <= 0 || height <= 0 || (cubemap
             && (!vtf_texture->IsCubeMap() || vtf_texture->FaceCount() < 6 || width != height || width > 2048)))
         {
@@ -290,7 +304,7 @@ bool LoadTextureRgba(char const* texture_name, LoadedTextureData& out_texture, b
         }
 
         constexpr ::ImageFormat kDstFormat = IMAGE_FORMAT_RGBA8888;
-        out_texture.width = static_cast<uint32_t>(width * (cubemap ? kCubeFacePitch : 1));
+        out_texture.width = static_cast<uint32_t>(width);
         out_texture.height = static_cast<uint32_t>(height);
         int mip_count = vtf_texture->MipCount();
         if (mip_count <= 0)
@@ -298,10 +312,12 @@ bool LoadTextureRgba(char const* texture_name, LoadedTextureData& out_texture, b
             break;
         }
 
+        int const layer_count = cubemap ? 6 : 1;
+        out_texture.layer_count = static_cast<uint32_t>(layer_count);
         out_texture.mip_pixels.clear();
-        out_texture.mip_pixels.resize(mip_count);
+        out_texture.mip_pixels.resize(size_t(mip_count) * layer_count);
 
-        for (int mip_level = 0; mip_level < mip_count; ++mip_level)
+        for (int mip_level = 0; mip_level < mip_count && !out_texture.mip_pixels.empty(); ++mip_level)
         {
             int mip_width = 0;
             int mip_height = 0;
@@ -314,36 +330,16 @@ bool LoadTextureRgba(char const* texture_name, LoadedTextureData& out_texture, b
             }
 
             size_t image_size = static_cast<size_t>(ImageLoader::GetMemRequired(mip_width, mip_height, 1, kDstFormat, false));
-            std::vector<uint8_t>& mip_pixels = out_texture.mip_pixels[mip_level];
-            mip_pixels.resize(image_size * (cubemap ? kCubeFacePitch : 1));
-
-            bool converted = true;
-            if (cubemap)
+            for (int face = 0; face < layer_count; ++face)
             {
-                std::vector<uint8_t> face_pixels(image_size);
-                size_t const row_bytes = static_cast<size_t>(mip_width) * 4;
-                for (int face = 0; face < 6; ++face)
+                std::vector<uint8_t>& mip_pixels = out_texture.mip_pixels[size_t(face) * mip_count + mip_level];
+                mip_pixels.resize(image_size);
+                if (!ConvertTexturePixels(vtf_texture->ImageData(0, face, mip_level), vtf_texture->Format(),
+                    mip_pixels.data(), mip_width, mip_height))
                 {
-                    if (!ConvertTexturePixels(vtf_texture->ImageData(0, face, mip_level), vtf_texture->Format(),
-                        face_pixels.data(), mip_width, mip_height))
-                    {
-                        converted = false;
-                        break;
-                    }
-                    for (int y = 0; y < mip_height; ++y)
-                        std::memcpy(mip_pixels.data() + (size_t(y) * kCubeFacePitch + face) * row_bytes,
-                            face_pixels.data() + size_t(y) * row_bytes, row_bytes);
+                    out_texture.mip_pixels.clear();
+                    break;
                 }
-            }
-            else
-            {
-                converted = ConvertTexturePixels(vtf_texture->ImageData(0, 0, mip_level), vtf_texture->Format(),
-                    mip_pixels.data(), mip_width, mip_height);
-            }
-            if (!converted)
-            {
-                out_texture.mip_pixels.clear();
-                break;
             }
         }
 
@@ -365,6 +361,7 @@ void SourceTextureManager::Reset()
     texture_ids_by_name_.clear();
     reported_texture_limit_ = false;
     textures_.clear();
+    fallback_cubemap_.reset();
 }
 
 void SourceTextureManager::EnsureFallbackTexture(gpu::DevicePtr const& device, gpu::CommandBuffer& cmd_buffer,
@@ -392,6 +389,13 @@ void SourceTextureManager::EnsureFallbackTexture(gpu::DevicePtr const& device, g
     {
         textures_[0] = std::move(fallback_texture);
     }
+
+    // Black cube for the cube descriptor slots that hold 2D textures.
+    std::vector<std::vector<uint8_t>> black_faces(6, std::vector<uint8_t>{0, 0, 0, 255});
+    fallback_cubemap_ = CreateTextureImage(device, cmd_buffer, image_layouts, 1, 1, gpu::ImageFormat::kRGBA8_UNorm,
+        black_faces, 6);
+    if (!fallback_cubemap_)
+        Warning("render_next: failed to create fallback cube map\n");
 }
 
 uint32_t SourceTextureManager::LoadTexture(gpu::DevicePtr const& device, gpu::CommandBuffer& cmd_buffer,
@@ -435,7 +439,8 @@ uint32_t SourceTextureManager::LoadTexture(gpu::DevicePtr const& device, gpu::Co
     try
     {
         texture = CreateTextureImage(device, cmd_buffer, image_layouts, texture_data.width, texture_data.height,
-            srgb ? gpu::ImageFormat::kRGBA8_SRGB : gpu::ImageFormat::kRGBA8_UNorm, texture_data.mip_pixels);
+            srgb ? gpu::ImageFormat::kRGBA8_SRGB : gpu::ImageFormat::kRGBA8_UNorm, texture_data.mip_pixels,
+            texture_data.layer_count);
     }
     catch (std::exception const& error)
     {
@@ -490,12 +495,17 @@ gpu::ImagePtr const& SourceTextureManager::GetTexture(uint32_t texture_id) const
     return textures_[texture_id];
 }
 
-void SourceTextureManager::BuildDescriptorArray(uint32_t count, std::vector<gpu::ImageDescriptor>& out_descriptors) const
+void SourceTextureManager::BuildDescriptorArray(uint32_t count, std::vector<gpu::ImageDescriptor>& out_descriptors,
+    bool cubemaps) const
 {
     out_descriptors.resize(count);
     for (uint32_t texture_index = 0; texture_index < count; ++texture_index)
     {
-        gpu::ImagePtr const& image = GetTexture(texture_index);
+        gpu::ImagePtr const* texture = &GetTexture(texture_index);
+        bool const is_cubemap = *texture && gpu::HasFlag((*texture)->GetFlags(), gpu::ImageFlags::kCubemap);
+        if (is_cubemap != cubemaps)
+            texture = cubemaps ? &fallback_cubemap_ : &GetTexture(0);
+        gpu::ImagePtr const& image = *texture;
         gpu::ImageView full_view = {};
         if (image)
         {
