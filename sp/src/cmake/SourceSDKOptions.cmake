@@ -18,6 +18,8 @@ option(SOURCE_SDK_COPY_GAME_DLLS "Copy built game DLLs to SOURCE_SDK_GAME_DLL_OU
 
 set(SOURCE_SDK_GAME_DLL_OUTPUT_DIR "" CACHE PATH "Directory where built game DLLs are copied when SOURCE_SDK_COPY_GAME_DLLS is ON.")
 
+include(SourceSDKMod)
+
 if(SOURCE_SDK_BUILD_TOOLS)
     set(SOURCE_SDK_BUILD_MAPTOOLS ON CACHE BOOL "Build SDK map compilers and related launcher tools." FORCE)
     set(SOURCE_SDK_BUILD_MISC_TOOLS ON CACHE BOOL "Build standalone SDK utility tools." FORCE)

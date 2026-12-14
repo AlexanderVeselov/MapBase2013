@@ -1,0 +1,35 @@
+"GameInfo"
+{
+    game    "MapBase 2013"
+    title   "MapBase 2013"
+    type    singleplayer_only
+
+    FileSystem
+    {
+        SteamAppId 243730
+        SearchPaths
+        {
+            gamebin "|gameinfo_path|bin"
+            game+mod+game_write+mod_write+default_write_path "|gameinfo_path|."
+            game "|gameinfo_path|custom/*"
+
+            // Compiled shaders and the materials written for them must match the SDK
+            // engine; the retail hl2_misc ships 20th Anniversary shader combos.
+            game "|all_source_engine_paths|hl2/hl2_misc.vpk"
+
+            // Retail assets. Keep the episode overrides ahead of shared HL2 data.
+            game "@SOURCE_SDK_HL2_DIR@/ep2/ep2_pak.vpk"
+            game "@SOURCE_SDK_HL2_DIR@/episodic/ep1_pak.vpk"
+            game "@SOURCE_SDK_HL2_DIR@/hl2/hl2_sound_vo_english.vpk"
+            game "@SOURCE_SDK_HL2_DIR@/hl2/hl2_pak.vpk"
+            game "@SOURCE_SDK_HL2_DIR@/hl2/hl2_textures.vpk"
+            game "@SOURCE_SDK_HL2_DIR@/hl2/hl2_sound_misc.vpk"
+            game "@SOURCE_SDK_HL2_DIR@/hl2/hl2_misc.vpk"
+            game "@SOURCE_SDK_HL2_DIR@/ep2"
+            game "@SOURCE_SDK_HL2_DIR@/episodic"
+            game "@SOURCE_SDK_HL2_DIR@/hl2"
+            platform "|all_source_engine_paths|platform/platform_misc.vpk"
+            platform "|all_source_engine_paths|platform"
+        }
+    }
+}
