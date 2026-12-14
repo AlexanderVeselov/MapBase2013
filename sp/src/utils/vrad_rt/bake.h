@@ -140,7 +140,8 @@ struct Options
     bool external = false;
     Mode bspMode = Mode::Full;
     bool indirectFile = true, noEnvFile = true;
-    unsigned bounces = 1, rays = 16, skyRays = 32;
+    unsigned bounces = 8, rays = 16, skyRays = 32;
+    float cacheCell = 16;  // light cache cell for path vertices, 0 traces every light there
 };
 std::vector<Lighting> Trace(Scene const& scene, Options const& options);
 std::vector<Light> ParseLights(std::string const& entities);

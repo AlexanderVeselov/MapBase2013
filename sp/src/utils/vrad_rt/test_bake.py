@@ -198,13 +198,17 @@ def test_materials(root, src, dest):
     assert shadow(.5, .6) == [True, False]
     assert shadow(0, .4) == [False, False]
 
-    def reflect(vmt, alpha=None):
+    # One bounce keeps the reflected light linear in the albedo of the reflecting surface.
+    def reflect(vmt, alpha=None, bounces="1"):
         src.write_bytes(material_room(room(), vmt, alpha))
-        run(src, dest, "--rays", "1024")
+        run(src, dest, "--rays", "1024", "--bounces", bounces)
         return sidecar(dest, 1)
 
     base = 'LightmappedGeneric { "$basetexture" "test/white" '
     reference = rgb(reflect(base+'}'), 12)
+    # Further bounces between white walls only add light.
+    multiple = rgb(reflect(base+'}', bounces="8"), 12)
+    assert multiple[1] > reference[1] * 1.05, (multiple, reference)
     tinted = rgb(reflect(base+'"$color" "[0.5 1 1]" "$color2" "{255 64 0}" }'), 12)
     assert abs(tinted[0]/reference[0]-.5) < .02
     assert abs(tinted[1]/reference[1]-.25) < .02 and tinted[2] == 0
@@ -364,7 +368,7 @@ with tempfile.TemporaryDirectory() as temp:
     assert indirect == sidecar(dest, 2) and any(indirect)
     assert indirect != lump(vehicle, 8)
     run(src, src, fails=True)
-    run(src, dest, "--bounces", "2", fails=True)
+    run(src, dest, "--bounces", "65", fails=True)
     struct.pack_into("<i", original, 8+7*16, 0x7FFFFFF0)
     src.write_bytes(original)
     run(src, dest, fails=True)

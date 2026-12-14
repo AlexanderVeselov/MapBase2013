@@ -1,6 +1,8 @@
 #include "gpu_readback.h"
 #include <chrono>
+#include <cmath>
 #include <cstdio>
+#include <unordered_map>
 
 namespace bake
 {
@@ -29,6 +31,65 @@ struct Uploads
         return dst;
     }
 };
+
+// Average the direct irradiance (lights and sun, without the sky that escaping paths bring) of
+// the unbumped samples in world-space cells, one per dominant normal axis. The keys and the
+// open-addressing table must match LightCacheKey and CachedDirect in bake.hlsl.
+struct CacheEntry
+{
+    uint32_t key[2];
+    Vec irradiance;
+};
+static_assert(sizeof(CacheEntry) == 20);
+
+uint32_t LightCacheHash(uint32_t a, uint32_t b)
+{
+    uint32_t h = a * 0x9e3779b1u ^ b * 0x85ebca77u;
+    h ^= h >> 15;
+    h *= 0x2c1b3c6du;
+    h ^= h >> 12;
+    return h;
+}
+
+std::vector<CacheEntry> BuildLightCache(Scene const& scene, std::vector<Lighting> const& direct, float cell)
+{
+    struct Sum { Vec irradiance; float count = 0; };
+    std::unordered_map<uint64_t, Sum> cells;
+    for (size_t i = 0; i < scene.samples.size(); ++i)
+    {
+        auto const& s = scene.samples[i];
+        // Skip uncovered and unshadowed samples, and the bump planes of bumped faces.
+        if ((s.flags & 9) || s.basis.x != s.normal.x || s.basis.y != s.normal.y || s.basis.z != s.normal.z)
+            continue;
+        // Offset along the normal like path vertices, so a surface on a cell boundary is consistent.
+        Vec p = s.position + s.normal * 0.125f;
+        Vec a{std::abs(s.normal.x), std::abs(s.normal.y), std::abs(s.normal.z)};
+        uint32_t axis = a.x >= a.y && a.x >= a.z ? 0 : (a.y >= a.z ? 1 : 2);
+        float component = axis == 0 ? s.normal.x : (axis == 1 ? s.normal.y : s.normal.z);
+        axis = axis * 2 + (component < 0 ? 1 : 0);
+        auto c = [cell](float v) { return uint32_t(int32_t(std::floor(v / cell))); };
+        uint32_t k0 = (c(p.x) & 0xffff) | (c(p.y) << 16);
+        uint32_t k1 = (c(p.z) & 0xffff) | (axis << 16) | (1u << 24);
+        auto& sum = cells[uint64_t(k1) << 32 | k0];
+        Lighting const& l = direct[i];
+        sum.irradiance = sum.irradiance + l.local + l.environment - l.sky;
+        sum.count += 1;
+    }
+    size_t size = 1024;
+    while (size < cells.size() * 2)
+        size *= 2;
+    std::vector<CacheEntry> table(size);
+    for (auto const& [key, sum] : cells)
+    {
+        uint32_t k0 = uint32_t(key), k1 = uint32_t(key >> 32);
+        size_t slot = LightCacheHash(k0, k1) & (size - 1);
+        while (table[slot].key[1])
+            slot = (slot + 1) & (size - 1);
+        table[slot] = {{k0, k1}, sum.irradiance * (1.f / sum.count)};
+    }
+    std::fprintf(stderr, "Light cache: %zu cells of %g units in %zu slots\n", cells.size(), cell, size);
+    return table;
+}
 }  // namespace
 
 std::vector<Lighting> Trace(Scene const& scene, Options const& options)
@@ -96,64 +157,110 @@ std::vector<Lighting> Trace(Scene const& scene, Options const& options)
     // scale by measured dispatch + readback time. Keep a hard ceiling in case
     // the next region is much more expensive (e.g. moving from sky to indoors).
     using Clock = std::chrono::steady_clock;
-    size_t work = options.skyRays + scene.lights.size() * (1 + options.bounces * options.rays);
-    auto limit = [work](size_t budget) {
-        return std::clamp<size_t>(budget / work / 64, 1, 1024) * 64;
-    };
-    size_t batch = limit(1u << 28);
-    // At very low occupancy a single wave can already exceed the timing
-    // target. Do not keep shrinking the dispatch in response to that latency.
-    size_t const minBatch = limit(1u << 26);
-    size_t const maxBatch = limit(1u << 30);
+    Vec skyIrradiance{};
+    for (auto const& l : scene.lights)
+        if (l.type == Sky) skyIrradiance = skyIrradiance + l.intensity;
+    bool const indirect = options.bounces && options.rays;
+    size_t const total = result.size() * (indirect ? 2 : 1);
+    size_t done = 0;
     auto lastReport = Clock::now();
-    std::fprintf(stderr, "DXR: 0%% (0/%zu samples, %zu lights)\n", result.size(), scene.lights.size());
-    for (size_t first = 0; first < result.size();)
-    {
-        auto start = Clock::now();
-        size_t count = std::min(batch, result.size() - first);
+    std::fprintf(stderr, "DXR: 0%% (0/%zu samples, %zu lights)\n", total, scene.lights.size());
+
+    // Pass 0 writes the direct light of every sample. Pass 1 path traces the indirect light,
+    // reading the direct light of path vertices from the cache built out of pass 0.
+    auto run = [&](uint32_t pass, BufferPtr const& cache, uint32_t cacheMask, std::vector<Lighting>& out) {
+        // Cached vertices cost a lookup. Russian roulette ends most paths after two or three.
+        size_t work = pass == 0 ? options.skyRays + scene.lights.size()
+            : options.rays * std::min(options.bounces, 3u) * (options.cacheCell > 0 ? 8 : scene.lights.size());
+        auto limit = [work](size_t budget) {
+            return std::clamp<size_t>(budget / std::max<size_t>(work, 1) / 64, 1, 1024) * 64;
+        };
+        size_t batch = limit(1u << 28);
+        // At very low occupancy a single wave can already exceed the timing
+        // target. Do not keep shrinking the dispatch in response to that latency.
+        size_t const minBatch = limit(1u << 26);
+        size_t const maxBatch = limit(1u << 30);
+        for (size_t first = 0; first < out.size();)
+        {
+            auto start = Clock::now();
+            size_t count = std::min(batch, out.size() - first);
+            auto cmd = queue.CreateCommandBuffer();
+            Uploads upload{*device, *cmd};
+            auto samples = upload.Copy<Sample>(std::span(scene.samples).subspan(first, count));
+            auto output = device->CreateBuffer(count * sizeof(Lighting), sizeof(Lighting), BufferFlags::kStorage);
+            Transition(*cmd, *output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            auto bindings = pipeline->CreateDescriptorSet();
+            bindings->BindAccelerationStructure(*tlas, 0);
+            bindings->BindBuffer(*surfaces, 1);
+            bindings->BindBuffer(*lights, 2);
+            bindings->BindBuffer(*samples, 3);
+            bindings->BindBuffer(*output, 4);
+            bindings->BindBuffer(*materials, 6);
+            bindings->BindBuffer(*pixels, 7);
+            bindings->BindBuffer(*cache, 8);
+            struct Constants
+            {
+                uint32_t count, lights, rays, skyRays;
+                Vec skyOrigin;
+                float skyScale;
+                uint32_t opaqueCount, maxBounces, pass, cacheMask;
+                Vec skyIrradiance;
+                float cacheCell;
+            } constants{uint32_t(count), uint32_t(scene.lights.size()), options.rays, options.skyRays,
+                scene.skyOrigin, scene.skyScale, opaqueCount, options.bounces, pass, cacheMask, skyIrradiance,
+                options.cacheCell};
+            static_assert(sizeof(Constants) == 64);
+            cmd->BindPipeline(pipeline);
+            cmd->BindDescriptorSet(bindings);
+            cmd->SetRootConstants(&constants, sizeof(constants));
+            cmd->Dispatch(uint32_t((count + 63) / 64), 1, 1);
+            SubmitAndRead(*device, queue, std::move(cmd), *output, std::span(out).subspan(first, count));
+            first += count;
+            done += count;
+            auto now = Clock::now();
+            if (now - lastReport >= std::chrono::seconds(2) || done == total)
+            {
+                std::fprintf(stderr, "DXR: %zu%% (%zu/%zu samples, batch %zu)\n",
+                    done * 100 / total, done, total, batch);
+                lastReport = now;
+            }
+            // Grow at most twofold towards 50 ms. Leave room for contention
+            // before backing off so a single slow submission does not starve DXR.
+            auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - start).count();
+            if (ms < 35 || ms > 250)
+            {
+                size_t target = ms > 250 ? batch / 2 : batch * 50 / std::max<size_t>(1, ms);
+                batch = std::clamp<size_t>(target / 64 * 64, minBatch, std::min(maxBatch, batch * 2));
+            }
+        }
+    };
+
+    auto upload = [&](std::vector<CacheEntry> const& entries) {
         auto cmd = queue.CreateCommandBuffer();
-        Uploads upload{*device, *cmd};
-        auto samples = upload.Copy<Sample>(std::span(scene.samples).subspan(first, count));
-        auto output = device->CreateBuffer(count * sizeof(Lighting), sizeof(Lighting), BufferFlags::kStorage);
-        Transition(*cmd, *output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        auto bindings = pipeline->CreateDescriptorSet();
-        bindings->BindAccelerationStructure(*tlas, 0);
-        bindings->BindBuffer(*surfaces, 1);
-        bindings->BindBuffer(*lights, 2);
-        bindings->BindBuffer(*samples, 3);
-        bindings->BindBuffer(*output, 4);
-        bindings->BindBuffer(*materials, 6);
-        bindings->BindBuffer(*pixels, 7);
-        struct Constants
-        {
-            uint32_t count, lights, rays, skyRays;
-            Vec skyOrigin;
-            float skyScale;
-            uint32_t opaqueCount;
-        } constants{uint32_t(count), uint32_t(scene.lights.size()), options.bounces * options.rays,
-            options.skyRays, scene.skyOrigin, scene.skyScale, opaqueCount};
-        cmd->BindPipeline(pipeline);
-        cmd->BindDescriptorSet(bindings);
-        cmd->SetRootConstants(&constants, sizeof(constants));
-        cmd->Dispatch(uint32_t((count + 63) / 64), 1, 1);
-        SubmitAndRead(*device, queue, std::move(cmd), *output, std::span(result).subspan(first, count));
-        first += count;
-        auto now = Clock::now();
-        if (now - lastReport >= std::chrono::seconds(2) || first == result.size())
-        {
-            std::fprintf(stderr, "DXR: %zu%% (%zu/%zu samples, batch %zu)\n",
-                first * 100 / result.size(), first, result.size(), batch);
-            lastReport = now;
-        }
-        // Grow at most twofold towards 50 ms. Leave room for contention
-        // before backing off so a single slow submission does not starve DXR.
-        auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - start).count();
-        if (ms < 35 || ms > 250)
-        {
-            size_t target = ms > 250 ? batch / 2 : batch * 50 / std::max<size_t>(1, ms);
-            batch = std::clamp<size_t>(target / 64 * 64, minBatch, std::min(maxBatch, batch * 2));
-        }
+        Uploads copy{*device, *cmd};
+        auto buffer = copy.Copy<CacheEntry>(entries);
+        queue.Submit(std::move(cmd));
+        queue.WaitIdle();
+        return buffer;
+    };
+    std::vector<CacheEntry> empty(1);
+    auto none = upload(empty);
+    run(0, none, 0, result);
+    if (!indirect)
+        return result;
+
+    uint32_t mask = 0;
+    BufferPtr cache = none;
+    if (options.cacheCell > 0)
+    {
+        auto entries = BuildLightCache(scene, result, options.cacheCell);
+        mask = uint32_t(entries.size() - 1);
+        cache = upload(entries);
     }
+    std::vector<Lighting> paths(result.size());
+    run(1, cache, mask, paths);
+    for (size_t i = 0; i < result.size(); ++i)
+        result[i].indirect = paths[i].indirect;
     return result;
 }
 }  // namespace bake

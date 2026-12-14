@@ -44,9 +44,11 @@ Options Parse(int argc, char** argv)
             Check(fs::is_directory(opts.game), "Expected a directory for --game");
         }
         else if (key == "--bounces")
-            opts.bounces = Integer(value, 0, 1);
+            opts.bounces = Integer(value, 0, 64);
         else if (key == "--rays")
             opts.rays = Integer(value, 1, 1024);
+        else if (key == "--cache-cell")
+            opts.cacheCell = float(Integer(value, 0, 256));
         else if (key == "--sky-rays")
             opts.skyRays = Integer(value, 1, 1024);
         else if (key == "--bsp-mode")
@@ -151,7 +153,7 @@ try
     using namespace bake;
     if (argc == 1 || std::string(argv[1]) == "--help")
     {
-        std::cout << "vrad_rt bake map.bsp [--dir folder | --out new.bsp] [--bounces 0|1] [--rays 1..1024] [--sky-rays 1..1024]\n"
+        std::cout << "vrad_rt bake map.bsp [--dir folder | --out new.bsp] [--bounces 0..64] [--rays 1..1024] [--sky-rays 1..1024] [--cache-cell 0..256]\n"
                   << "             Default: external RTLM files for each existing LDR/HDR layout. --out creates a new LDR BSP.\n"
                   << "             [--game mod-folder] [--layout ldr|hdr] [--log errors.log] [--bsp-mode full|indirect|noenv] [--sidecar both|indirect|noenv|none]\n";
         return argc == 1 ? 1 : 0;

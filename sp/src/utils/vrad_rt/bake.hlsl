@@ -65,7 +65,19 @@ cbuffer g_RootConstants : register(b5)
     float3 skyOrigin;
     float skyScale;
     uint opaqueCount;
+    uint maxBounces;
+    uint passMode;          // 0: direct light only, 1: indirect light only, from the cache
+    uint cacheMask;         // light cache slots - 1
+    float3 skyIrradiance;   // uniform sky: irradiance of an unoccluded plane, pi times its radiance
+    float cacheCell;        // light cache cell size in world units
 };
+
+struct CacheEntry
+{
+    uint2 key;
+    float3 irradiance;
+};
+StructuredBuffer<CacheEntry> lightCache : register(t8);
 
 static const uint miss = 0xffffffff;
 static const float farDistance = 65536.0;
@@ -162,6 +174,15 @@ uint Trace(float3 origin, float3 direction, float distance, out float t)
     return Trace(origin,direction,distance,t,bary);
 }
 
+// After a ray reached a sky face: the 3D skybox can still block it.
+bool PassesSkybox(float3 origin, float3 direction, uint flags)
+{
+    if (skyScale <= 0 || (flags & 4)) return true;
+    float t;
+    uint hit = Trace(skyOrigin + origin * skyScale, direction, farDistance, t);
+    return hit == miss || surfaces[hit].sky != 0;
+}
+
 bool SeesSky(float3 origin, float3 direction, uint flags)
 {
     float t;
@@ -169,10 +190,7 @@ bool SeesSky(float3 origin, float3 direction, uint flags)
     uint hit = Trace(origin, direction, farDistance, t);
     if (hit != miss)
         if (surfaces[hit].sky == 0) return false;
-    if (skyScale <= 0 || (flags & 4)) return true;
-    hit = Trace(skyOrigin + origin * skyScale, direction, farDistance, t);
-    if (hit == miss) return true;
-    return surfaces[hit].sky != 0;
+    return PassesSkybox(origin, direction, flags);
 }
 
 float Random(uint seed)
@@ -252,6 +270,51 @@ Lighting Direct(float3 p, float3 normal, float3 basis, uint seed, uint skyCount,
     return result;
 }
 
+// Direct irradiance (lights and sun, no sky) of the lightmap samples, averaged in world-space
+// cells by dominant normal axis. Must match LightCacheKey and LightCacheHash in gpu.cpp.
+uint2 LightCacheKey(int3 cell, float3 n)
+{
+    float3 a = abs(n);
+    uint axis = a.x >= a.y && a.x >= a.z ? 0 : (a.y >= a.z ? 1 : 2);
+    axis = axis * 2 + (n[axis] < 0 ? 1 : 0);
+    return uint2((uint(cell.x) & 0xffff) | (uint(cell.y) << 16), (uint(cell.z) & 0xffff) | (axis << 16) | (1u << 24));
+}
+
+uint LightCacheHash(uint2 key)
+{
+    uint h = key.x * 0x9e3779b1u ^ key.y * 0x85ebca77u;
+    h ^= h >> 15;
+    h *= 0x2c1b3c6du;
+    h ^= h >> 12;
+    return h;
+}
+
+bool CachedDirect(float3 position, float3 n, uint seed, out float3 irradiance)
+{
+    irradiance = 0;
+    if (cacheCell <= 0) return false;
+    // Jitter within the surface plane: a stochastic bilinear filter across cells. Near the edge
+    // of a surface the jittered cell can be empty, then fall back to the cell of the hit itself.
+    float3 jitter = (float3(Random(seed), Random(seed ^ 0x68bc21eb), Random(seed ^ 0x02e5be93)) - 0.5) * cacheCell;
+    jitter -= n * dot(jitter, n);
+    for (uint attempt = 0; attempt < 2; ++attempt)
+    {
+        uint2 key = LightCacheKey(int3(floor((position + jitter * (1 - attempt)) / cacheCell)), n);
+        uint slot = LightCacheHash(key) & cacheMask;
+        for (uint probe = 0; probe < 32; ++probe, slot = (slot + 1) & cacheMask)
+        {
+            CacheEntry e = lightCache[slot];
+            if (all(e.key == key))
+            {
+                irradiance = e.irradiance;
+                return true;
+            }
+            if (e.key.y == 0) break;
+        }
+    }
+    return false;
+}
+
 [numthreads(64,1,1)]
 void main(uint3 id : SV_DispatchThreadID)
 {
@@ -263,30 +326,73 @@ void main(uint3 id : SV_DispatchThreadID)
         return;
     }
     float3 p = s.position + s.normal * bias;
-    Lighting result = Direct(p, s.normal, s.basis, s.seed, skyRays, s.flags);
+    Lighting result = (Lighting)0;
+    if (passMode == 0)
+    {
+        outputLight[id.x] = Direct(p, s.normal, s.basis, s.seed, skyRays, s.flags);
+        return;
+    }
+
+    // Diffuse path tracing. All quantities are irradiance in VRAD units: a surface reflects
+    // albedo times the irradiance it receives, and a cosine-distributed ray estimates the
+    // irradiance at its origin by the radiance it finds times pi. Each vertex adds its direct
+    // light from the cache (shadow rays to every light where the cache has no samples) and
+    // continues with one cosine ray. Rays that escape to the sky bring its
+    // radiance, except from the first vertex, whose sky is the explicit primary estimate.
     float total = 0;
     for (uint i = 0; i < bounceRays; ++i)
     {
+        uint seed = s.seed * 1664525u + i * 0x9e3779b9u;
         float3 d = Hemisphere(s.normal, i, bounceRays, s.seed ^ 0xa53b1f37);
         float weight = saturate(dot(s.basis, d)) / max(0.0001, dot(s.normal, d));
         total += weight;
-        float t;
-        float2 bary;
-        uint hit = Trace(p, d, farDistance, t, bary);
-        if (hit == miss) continue;
-        Surface surface = surfaces[hit];
-        // A solid nodraw hit absorbs this ray. Keep its weight in the denominator
-        // and never evaluate a light or a texture there. Sky is in primary direct.
-        if (surface.material == 0) continue;
-        float3 n = surface.normal;
-        if (dot(n, d) >= 0) continue;
-        float3 b = p + d * t + n * bias;
-        Lighting incident = Direct(b, n, n, s.seed * 1664525u + i, 1, s.flags & 4);
-        // Never mask secondary illumination. Even a realtime sun contributes GI.
-        // Approximate a diffuse ray cone by the angular spacing of the rays.
-        float footprint = t*surface.uvDensity*rsqrt(bounceRays*max(0.1,-dot(n,d)));
-        float3 albedo = BaseColor(surface,materials[surface.material],bary,footprint).rgb;
-        result.indirect += weight * saturate(albedo) * (incident.local + incident.environment);
+        float3 origin = p;
+        float3 throughput = weight;
+        float3 reflectance = 1;
+        for (uint bounce = 0; bounce < maxBounces; ++bounce)
+        {
+            float t;
+            float2 bary;
+            uint hit = Trace(origin, d, farDistance, t, bary);
+            if (hit == miss) break;
+            Surface surface = surfaces[hit];
+            if (surface.sky)
+            {
+                if (bounce > 0 && PassesSkybox(origin, d, s.flags & 4))
+                    result.indirect += throughput * skyIrradiance;
+                break;
+            }
+            // A solid nodraw hit absorbs the path and never evaluates a light or a texture.
+            if (surface.material == 0) break;
+            float3 n = surface.normal;
+            if (dot(n, d) >= 0) break;
+            // Approximate a diffuse ray cone by the angular spacing of the primary rays.
+            float footprint = t*surface.uvDensity*rsqrt(bounceRays*max(0.1,-dot(n,d)));
+            float3 albedo = saturate(BaseColor(surface,materials[surface.material],bary,footprint).rgb);
+            throughput *= albedo;
+            reflectance *= albedo;
+            float3 b = origin + d * t + n * bias;
+            // Never mask secondary illumination. Even a realtime sun contributes GI.
+            float3 incident;
+            if (!CachedDirect(b, n, seed, incident))
+            {
+                Lighting direct = Direct(b, n, n, seed, 0, s.flags & 4);
+                incident = direct.local + direct.environment;
+            }
+            result.indirect += throughput * incident;
+            // Russian roulette after the second bounce, by the path's remaining reflectance.
+            seed = seed * 1664525u + 1013904223u;
+            if (bounce >= 1)
+            {
+                float survive = clamp(max(reflectance.r, max(reflectance.g, reflectance.b)), 0.05, 0.95);
+                if (Random(seed) >= survive) break;
+                throughput /= survive;
+                reflectance /= survive;
+            }
+            seed = seed * 1664525u + 1013904223u;
+            d = Hemisphere(n, 0, 1, seed);
+            origin = b;
+        }
     }
     result.indirect /= max(total, 0.0001);
     outputLight[id.x] = result;
