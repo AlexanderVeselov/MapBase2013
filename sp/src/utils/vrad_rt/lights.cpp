@@ -1,5 +1,6 @@
 #include "bake.h"
 #include <cctype>
+#include <cstdlib>
 #include <map>
 #include <numbers>
 #include <sstream>
@@ -104,6 +105,23 @@ void FindSkyCamera(std::string const& entities, Scene& scene)
             scene.skyScale = 1.f / Number(e["scale"]);
             return;
         }
+}
+
+// VRAD's MakePatches offsets each brush model's faces by its entity origin
+// (face_offset): BSP stores them around the model's origin brush.
+std::vector<Vec> SubmodelOrigins(std::string const& entities, size_t models)
+{
+    std::vector<Vec> origins(models);
+    for (auto& e : Parse(entities))
+    {
+        auto const& model = e["model"];
+        if (model.size() < 2 || model[0] != '*' || e["origin"].empty()) continue;
+        char* end = nullptr;
+        unsigned long index = std::strtoul(model.c_str() + 1, &end, 10);
+        if (*end == 0 && index > 0 && index < models)
+            origins[index] = Vector(e["origin"]);
+    }
+    return origins;
 }
 
 // VRAD exports the polynomial to WORLDLIGHTS, but not its optional fade

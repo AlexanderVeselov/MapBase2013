@@ -363,7 +363,7 @@ Vec LuxelCenter(Mesh const& mesh, Vec uv)
 }
 
 void AddChart(Layout& layout, Scene& scene, Mesh const& mesh, Face& f, size_t index, Texture const& tex, Vec flat,
-    bool external, Smoothing const& smoothing)
+    bool external, Smoothing const& smoothing, Vec offset)
 {
     Check(f.size[0] >= 0 && f.size[1] >= 0 && f.size[0] < 4096 && f.size[1] < 4096, "Invalid lightmap size");
     unsigned directions = (tex.flags & SURF_BUMPLIGHT) ? 4 : 1;
@@ -397,7 +397,7 @@ void AddChart(Layout& layout, Scene& scene, Mesh const& mesh, Face& f, size_t in
                 hit.n = PhongNormal(smoothing, index, hit.p);
             size_t id = first + y * (f.size[0] + 1) + x;
             auto& base = scene.samples[id];
-            base = {hit.p, uint32_t(id), hit.n, uint32_t((tex.flags & SURF_NOSHADOWS) != 0), hit.n, 0};
+            base = {hit.p + offset, uint32_t(id), hit.n, uint32_t((tex.flags & SURF_NOSHADOWS) != 0), hit.n, 0};
             if (center.z < 0) base.flags |= 8; // No coverage. Gather adjacent valid samples only.
             if (directions == 1)
                 continue;
@@ -433,7 +433,7 @@ Layout BuildScene(Bsp& bsp, Scene& scene, bool external)
     Check(!models.empty() && models[0].first == 0 && size_t(models[0].count) <= bsp.faces.size(),
         "Invalid world model");
     if (models.size() > 1)
-        std::cerr << "Warning: brush submodels receive light in BSP coordinates but do not cast shadows.\n";
+        std::cerr << "Warning: brush submodels receive light at their entity origin but do not cast shadows.\n";
     if (external)
     {
         // WORLDLIGHTS preserves VRAD's .rad emitters, attenuation and HDR intensity.
@@ -450,6 +450,14 @@ Layout BuildScene(Bsp& bsp, Scene& scene, bool external)
     auto entities = bsp.Read<char>(Entities);
     std::string text(entities.begin(), entities.end());
     FindSkyCamera(text, scene);
+    std::vector<Vec> faceOffsets(bsp.faces.size());
+    {
+        auto origins = SubmodelOrigins(text, models.size());
+        for (size_t m = 1; m < models.size(); ++m)
+            if (models[m].first >= 0 && models[m].count > 0)
+                for (size_t i = size_t(models[m].first); i < size_t(models[m].first) + models[m].count && i < faceOffsets.size(); ++i)
+                    faceOffsets[i] = origins[m];
+    }
     if (scene.lights.empty())
     {
         Check(!bsp.hdr, "HDR lighting requires HDR world lights");
@@ -508,7 +516,7 @@ Layout BuildScene(Bsp& bsp, Scene& scene, bool external)
             }
         }
         if (role == SurfaceRole::Diffuse && (external ? f.lightOffset >= 0 : !(tex.flags & SURF_NOLIGHT)))
-            AddChart(layout, scene, mesh, f, i, tex, flat, external, smoothing);
+            AddChart(layout, scene, mesh, f, i, tex, flat, external, smoothing, faceOffsets[i]);
     }
     Check(!scene.surfaces.empty() && !scene.samples.empty(), "No bakeable world geometry");
     // On compiled maps the leaf flags encode sky visibility in the PVS.

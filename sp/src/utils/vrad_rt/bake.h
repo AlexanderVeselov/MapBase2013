@@ -151,4 +151,5 @@ std::vector<Lighting> Trace(Scene const& scene, Options const& options, std::vec
 void RestoreFades(std::string const& entities, std::vector<Light>& lights);
 std::vector<Light> ParseLights(std::string const& entities);
 void FindSkyCamera(std::string const& entities, Scene& scene);
+std::vector<Vec> SubmodelOrigins(std::string const& entities, size_t models);
 }  // namespace bake
