@@ -1,4 +1,4 @@
-#include "rt_sun_common.hlsli"
+#include "rt_common.hlsli"
 
 // r_dynamic_shadows 2: one shadow ray per pixel toward a point on the sun's disk (VRAD's SunSpreadAngle),
 // for RadeonRays to intersect. Called once for each ray of the pixel.

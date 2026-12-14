@@ -1,11 +1,12 @@
 #include "cbase.h"
-#include "rt_sun_shadows_task.h"
+#include "rt_task.h"
 
 #include "rt_radeonrays_interop.h"
 #include "../render_backend.h"
 #include "gpu_device.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <functional>
@@ -17,27 +18,58 @@ static ConVar r_dynamic_shadows_rt_rays("r_dynamic_shadows_rt_rays", "4", FCVAR_
     "r_dynamic_shadows 2: rays per pixel across the sun's disk (one when the sun is a point).", true, 1.0f, true, 64.0f);
 static ConVar r_dynamic_shadows_rt_alphatest("r_dynamic_shadows_rt_alphatest", "1", FCVAR_ARCHIVE,
     "r_dynamic_shadows 2: test alpha-tested casters against their texture alpha.", true, 0.0f, true, 1.0f);
+static ConVar r_rendernext_rt_reflections_debug("r_rendernext_rt_reflections_debug", "0", 0,
+    "r_rendernext_rt_reflections: trace rays from the camera instead. 1 = show their shaded hits, "
+    "2 = compare their hits with the rasterizer (green: same instance, yellow: same material only, "
+    "red: other material, blue: miss). 3 = check the reflection hits' triangles against the instance table "
+    "(green: consistent, yellow: instance not drawn, red: triangle outside its instance, purple: no such "
+    "instance, blue: miss). 4 = the reflection hits' lighting (red: lightmap, green: vertex colors, "
+    "blue: ambient cube, white: lighting data out of range).", true, 0.0f, true, 4.0f);
 static ConVar r_dynamic_shadows_rt_alpha_layers("r_dynamic_shadows_rt_alpha_layers", "4", FCVAR_ARCHIVE,
-    "r_dynamic_shadows 2: transparent alpha-tested texels a ray may pass before it counts as shadowed.",
+    "Ray traced shadows and reflections: transparent texels and surfaces not counted this frame a ray may "
+    "pass (shadow rays still pending then count as shadowed, reflection rays keep the cubemap).",
     true, 1.0f, true, 16.0f);
 
 namespace
 {
 constexpr uint32_t kMaxMaterialTextures = SourceTextureManager::kTextureLimit;
-// RtTriangle material markers, as in rt_sun_common.hlsli.
-constexpr uint32_t kNoMaterial = 0xFFFFFFFFu;
-constexpr uint32_t kSkyMaterial = 0xFFFFFFFEu;
+constexpr uint32_t kMaxShadowmaps = 4;
+// RtTriangle flags and markers, as in rt_common.hlsli.
+constexpr uint32_t kTriangleAlphaTest = 1;
+constexpr uint32_t kTriangleSky = 2;
+constexpr uint32_t kTriangleWorldCaster = 4;
+constexpr uint32_t kNoInstance = 0xFFFFFFFFu;
 constexpr uint32_t kRrRaySize = 32;
 constexpr uint32_t kRrHitSize = 16;
+constexpr uint32_t kHitRecordSize = 16;
+// rt_resolve.cs g_mode
+constexpr uint32_t kResolveShadow = 0;
+constexpr uint32_t kResolveReflection = 1;
 
-// The same casters as the cascaded shadow maps (RenderShadowmapsTask).
-bool CastsSunShadow(RenderScene const& scene, RenderInstance const& instance)
+// Opaque surfaces the rays may reach, whatever this frame's visibility: static props switch between
+// drawn and shadow-only as they enter and leave the view, so rt_resolve.cs decides per frame from the
+// instance table which hits count. The world's faces draw as kColorOnly instances and cast through one
+// merged kShadowOnly batch with a single material; CollectStatic keeps the faces, marked as casters,
+// and only the batch's invisible casters.
+bool IsTraced(RenderScene const& scene, RenderInstance const& instance)
 {
     if (instance.index_count < 3 || instance.material_index >= scene.materials.Size())
         return false;
-    if (instance.is_visible != RenderInstance::kVisible && instance.is_visible != RenderInstance::kShadowOnly)
+    if (instance.is_visible == RenderInstance::kDecal)
         return false;
     return scene.materials[instance.material_index].blend == Material::kOpaque;
+}
+
+// A triangle by its vertices in the scene's vertex buffer, independent of the instance it is drawn in.
+using TriangleKey = std::array<uint32_t, 3>;
+
+TriangleKey MakeTriangleKey(RenderScene const& scene, RenderInstance const& instance, uint32_t first_index)
+{
+    TriangleKey key;
+    for (int corner = 0; corner < 3; ++corner)
+        key[corner] = instance.vertex_offset + scene.indices[instance.index_offset + first_index + corner];
+    std::sort(key.begin(), key.end());
+    return key;
 }
 
 bool IsSkinned(RenderInstance const& instance)
@@ -84,12 +116,12 @@ size_t AlignUp(size_t value, size_t alignment)
 }
 }
 
-RtSunShadowsTask::~RtSunShadowsTask()
+RayTracingTask::~RayTracingTask()
 {
     DestroyRadeonRays();
 }
 
-void RtSunShadowsTask::Initialize(gpu::DevicePtr const& device)
+void RayTracingTask::Initialize(gpu::DevicePtr const& device)
 {
     device_ = device.get();
 
@@ -97,7 +129,8 @@ void RtSunShadowsTask::Initialize(gpu::DevicePtr const& device)
     prepass_desc.vs_filename = "render_scene.vs";
     prepass_desc.ps_filename = "rt_prepass.ps";
     prepass_desc.cull_mode = gpu::CullMode::kBack;
-    prepass_desc.color_attachment_formats = {gpu::ImageFormat::kRGBA32_Float, gpu::ImageFormat::kRGBA16_Float};
+    prepass_desc.color_attachment_formats = {gpu::ImageFormat::kRGBA32_Float, gpu::ImageFormat::kRGBA16_Float,
+        gpu::ImageFormat::kRGBA16_Float, gpu::ImageFormat::kRG32_UInt};
     prepass_desc.depth_enabled = true;
     prepass_desc.depth_write_enabled = true;
     prepass_desc.depth_attachment_format = gpu::ImageFormat::kR32_Typeless;
@@ -108,10 +141,14 @@ void RtSunShadowsTask::Initialize(gpu::DevicePtr const& device)
 
     rays_pipeline_ = device->CreateComputePipeline("rt_sun_rays.cs");
     rays_set_ = rays_pipeline_->CreateDescriptorSet();
-    resolve_pipeline_ = device->CreateComputePipeline("rt_sun_resolve.cs");
+    resolve_pipeline_ = device->CreateComputePipeline("rt_resolve.cs");
     resolve_set_ = resolve_pipeline_->CreateDescriptorSet();
     finalize_pipeline_ = device->CreateComputePipeline("rt_sun_finalize.cs");
     finalize_set_ = finalize_pipeline_->CreateDescriptorSet();
+    reflect_rays_pipeline_ = device->CreateComputePipeline("rt_reflect_rays.cs");
+    reflect_rays_set_ = reflect_rays_pipeline_->CreateDescriptorSet();
+    reflect_shade_pipeline_ = device->CreateComputePipeline("rt_reflect_shade.cs");
+    reflect_shade_set_ = reflect_shade_pipeline_->CreateDescriptorSet();
 
     gpu::SamplerDesc sampler_desc;
     sampler_desc.min_filter = gpu::SamplerFilter::kLinear;
@@ -120,9 +157,26 @@ void RtSunShadowsTask::Initialize(gpu::DevicePtr const& device)
     sampler_desc.address_v = gpu::SamplerAddressMode::kRepeat;
     sampler_desc.max_anisotropy = 8;
     texture_sampler_ = device->GetSampler(sampler_desc);
+
+    // DrawSceneTask's samplers, for ShadeSurface at the reflection hits.
+    gpu::SamplerDesc lightmap_sampler_desc;
+    lightmap_sampler_desc.min_filter = gpu::SamplerFilter::kLinear;
+    lightmap_sampler_desc.mag_filter = gpu::SamplerFilter::kLinear;
+    lightmap_sampler_desc.address_u = gpu::SamplerAddressMode::kClampToEdge;
+    lightmap_sampler_desc.address_v = gpu::SamplerAddressMode::kClampToEdge;
+    lightmap_sampler_ = device->GetSampler(lightmap_sampler_desc);
+
+    gpu::SamplerDesc shadowmap_sampler_desc;
+    shadowmap_sampler_desc.min_filter = gpu::SamplerFilter::kNearest;
+    shadowmap_sampler_desc.mag_filter = gpu::SamplerFilter::kNearest;
+    shadowmap_sampler_desc.address_u = gpu::SamplerAddressMode::kClampToEdge;
+    shadowmap_sampler_desc.address_v = gpu::SamplerAddressMode::kClampToEdge;
+    shadowmap_sampler_desc.address_w = gpu::SamplerAddressMode::kClampToEdge;
+    shadowmap_sampler_desc.comparison_func = gpu::SamplerComparisonFunc::kLessEqual;
+    shadowmap_sampler_ = device->GetSampler(shadowmap_sampler_desc);
 }
 
-void RtSunShadowsTask::UpdateSceneBindings(gpu::BufferPtr const& camera_buffer, RenderScene const& scene,
+void RayTracingTask::UpdateSceneBindings(gpu::BufferPtr const& camera_buffer, RenderScene const& scene,
     SourceTextureManager const& texture_manager)
 {
     if (!prepass_set_ || !scene.instances.GpuBuffer() || !scene.vertices.GpuBuffer())
@@ -151,12 +205,52 @@ void RtSunShadowsTask::UpdateSceneBindings(gpu::BufferPtr const& camera_buffer, 
     resolve.BindBuffer(*scene.vertices.GpuBuffer(), 7);
     resolve.BindBuffer(*scene.indices.GpuBuffer(), 8);
     resolve.BindBuffer(*scene.materials.GpuBuffer(), 9);
+    resolve.BindBuffer(*scene.instances.GpuBuffer(), 10);
     resolve.BindImageArray(textures, 0, 1);
     resolve.BindSampler(*texture_sampler_, 0, 2);
+
+    // ShadeSurface at the reflection hits takes the opaque pass's bindings (DrawSceneTask).
+    std::vector<gpu::ImageDescriptor> cubemaps(kMaxMaterialTextures);
+    texture_manager.BuildDescriptorArray(kMaxMaterialTextures, cubemaps, true);
+    std::vector<gpu::ImageDescriptor> shadowmaps(kMaxShadowmaps);
+    for (uint32_t i = 0; i < kMaxShadowmaps; ++i)
+    {
+        gpu::ImagePtr const& image = i < scene.shadowmap_textures.size() ? scene.shadowmap_textures[i]
+            : scene.fallback_shadowmap_texture;
+        if (image)
+            shadowmaps[i].image = image.get();
+    }
+    gpu::ImagePtr const& placeholder = scene.fallback_lightmap_texture;
+    gpu::DescriptorSet& shade = *reflect_shade_set_;
+    shade.Clear();
+    TryBind([&] { shade.BindBuffer(*camera_buffer, 0); });
+    TryBind([&] { shade.BindBuffer(*scene.transforms.GpuBuffer(), 1); });
+    TryBind([&] { shade.BindBuffer(*scene.instances.GpuBuffer(), 2); });
+    TryBind([&] { shade.BindBuffer(*scene.static_colors.GpuBuffer(), 3); });
+    TryBind([&] { shade.BindBuffer(*scene.ambient_cubes.GpuBuffer(), 5); });
+    TryBind([&] { shade.BindBuffer(*scene.lights.GpuBuffer(), 7); });
+    TryBind([&] { shade.BindBuffer(*scene.materials.GpuBuffer(), 8); });
+    TryBind([&] { shade.BindBuffer(*scene.shadow_matrices.GpuBuffer(), 9); });
+    TryBind([&] { shade.BindBuffer(*scene.face_lightmaps.GpuBuffer(), 10); });
+    TryBind([&] { shade.BindBuffer(*scene.light_styles, 11); });
+    TryBind([&] { shade.BindBuffer(*scene.runtime_lights, 12); });
+    TryBind([&] { shade.BindBuffer(*scene.vertices.GpuBuffer(), 13); });
+    TryBind([&] { shade.BindBuffer(*scene.indices.GpuBuffer(), 14); });
+    TryBind([&] { shade.BindImageArray(textures, 0, 1); });
+    TryBind([&] { shade.BindSampler(*texture_sampler_, 0, 2); });
+    TryBind([&] { shade.BindSampler(*lightmap_sampler_, 1, 2); });
+    TryBind([&] { shade.BindSampler(*shadowmap_sampler_, 2, 2); });
+    TryBind([&] { shade.BindImage(*(scene.lightmap_texture ? scene.lightmap_texture : placeholder), 0, 3); });
+    TryBind([&] { shade.BindImage(*(scene.no_sun_texture ? scene.no_sun_texture : placeholder), 1, 3); });
+    // Hits read neither ray traced image (s_opaque_pixel is false there).
+    TryBind([&] { shade.BindImage(*placeholder, 2, 3); });
+    TryBind([&] { shade.BindImage(*placeholder, 3, 3); });
+    TryBind([&] { shade.BindImageArray(shadowmaps, 0, 4); });
+    TryBind([&] { shade.BindImageArray(cubemaps, 0, 5); });
     bindings_ready_ = true;
 }
 
-bool RtSunShadowsTask::EnsureContext()
+bool RayTracingTask::EnsureContext()
 {
     if (rr_context_)
         return true;
@@ -169,14 +263,14 @@ bool RtSunShadowsTask::EnsureContext()
     {
         rr_context_ = nullptr;
         rr_failed_ = true;
-        Warning("RenderNext RT shadows: RadeonRays context creation failed (%d).\n", static_cast<int>(error));
+        Warning("RenderNext ray tracing: RadeonRays context creation failed (%d).\n", static_cast<int>(error));
         return false;
     }
-    DevMsg("RenderNext RT shadows: RadeonRays DX12 context created.\n");
+    DevMsg("RenderNext ray tracing: RadeonRays DX12 context created.\n");
     return true;
 }
 
-void RtSunShadowsTask::ReleaseBuffer(RrBuffer& buffer)
+void RayTracingTask::ReleaseBuffer(RrBuffer& buffer)
 {
     if (buffer.ptr && rr_context_)
         rrReleaseDevicePtr(rr_context_, buffer.ptr);
@@ -184,7 +278,7 @@ void RtSunShadowsTask::ReleaseBuffer(RrBuffer& buffer)
     buffer.buffer.reset();
 }
 
-void RtSunShadowsTask::DestroyRadeonRays()
+void RayTracingTask::DestroyRadeonRays()
 {
     for (RrBuffer* buffer : {&rays_, &static_hits_, &dynamic_hits_, &trace_scratch_, &build_scratch_, &identity_indices_,
              &static_.triangle_buffer, &static_.bvh, &dynamic_.triangle_buffer, &dynamic_.bvh})
@@ -200,7 +294,7 @@ void RtSunShadowsTask::DestroyRadeonRays()
     rr_context_ = nullptr;
 }
 
-void RtSunShadowsTask::EnsureBuffer(RrBuffer& buffer, size_t size, uint32_t stride)
+void RayTracingTask::EnsureBuffer(RrBuffer& buffer, size_t size, uint32_t stride)
 {
     size = AlignUp((std::max)(size, size_t(stride)), stride);
     if (buffer.buffer && buffer.buffer->GetSize() >= size)
@@ -211,7 +305,7 @@ void RtSunShadowsTask::EnsureBuffer(RrBuffer& buffer, size_t size, uint32_t stri
         throw std::runtime_error("RadeonRays: rrGetDevicePtrFromD3D12Resource failed");
 }
 
-void RtSunShadowsTask::Reset()
+void RayTracingTask::Reset()
 {
     static_casters_.clear();
     static_collected_ = false;
@@ -224,12 +318,12 @@ void RtSunShadowsTask::Reset()
     uploads_.clear();
 }
 
-char const* RtSunShadowsTask::GetName() const
+char const* RayTracingTask::GetName() const
 {
-    return "RtSunShadows";
+    return "RayTracing";
 }
 
-void RtSunShadowsTask::EnsureTargets(RenderTaskContext& context)
+void RayTracingTask::EnsureTargets(RenderTaskContext& context)
 {
     uint32_t const width = context.viewport_width;
     uint32_t const height = context.viewport_height;
@@ -245,16 +339,23 @@ void RtSunShadowsTask::EnsureTargets(RenderTaskContext& context)
         gpu::BufferFlags const flags = gpu::BufferFlags::kShaderResource | gpu::BufferFlags::kStorage;
         ray_state_ = device_->CreateBuffer(pixels * 4, 4, flags);
         lit_count_ = device_->CreateBuffer(pixels * 4, 4, flags);
+        hit_records_ = device_->CreateBuffer(pixels * kHitRecordSize, kHitRecordSize, flags);
     }
 
     if (visibility_ && visibility_->GetWidth() == width && visibility_->GetHeight() == height)
         return;
-    for (gpu::ImagePtr const* image : {&positions_, &normals_, &depth_, &visibility_})
+    for (gpu::ImagePtr const* image : {&positions_, &normals_, &reflection_directions_, &raster_ids_, &depth_, &visibility_, &reflection_})
         context.backend.image_layouts.erase(image->get());
     positions_ = device_->CreateImage(width, height, gpu::ImageFormat::kRGBA32_Float,
         gpu::ImageFlags::kRenderTarget | gpu::ImageFlags::kShaderResource);
     normals_ = device_->CreateImage(width, height, gpu::ImageFormat::kRGBA16_Float,
         gpu::ImageFlags::kRenderTarget | gpu::ImageFlags::kShaderResource);
+    reflection_directions_ = device_->CreateImage(width, height, gpu::ImageFormat::kRGBA16_Float,
+        gpu::ImageFlags::kRenderTarget | gpu::ImageFlags::kShaderResource);
+    raster_ids_ = device_->CreateImage(width, height, gpu::ImageFormat::kRG32_UInt,
+        gpu::ImageFlags::kRenderTarget | gpu::ImageFlags::kShaderResource);
+    reflection_ = device_->CreateImage(width, height, gpu::ImageFormat::kRGBA16_Float,
+        gpu::ImageFlags::kStorage | gpu::ImageFlags::kShaderResource);
     depth_ = device_->CreateImage(width, height, gpu::ImageFormat::kR32_Typeless,
         gpu::ImageFlags::kDepthStencil | gpu::ImageFlags::kShaderResource);
     visibility_ = device_->CreateImage(width, height, gpu::ImageFormat::kR16_Float,
@@ -262,9 +363,11 @@ void RtSunShadowsTask::EnsureTargets(RenderTaskContext& context)
 }
 
 // World space triangles of an instance: through its transform, or positions when skinned.
-void RtSunShadowsTask::AppendTriangles(RenderScene const& scene, RenderInstance const& instance,
-    std::vector<Vector> const* positions, std::vector<Triangle>& out)
+void RayTracingTask::AppendTriangles(RenderScene const& scene, uint32_t instance_index,
+    std::vector<Vector> const* positions, std::vector<Triangle>& out, std::vector<TriangleKey> const* skip,
+    std::vector<TriangleKey> const* casters)
 {
+    RenderInstance const& instance = scene.instances[instance_index];
     SceneTransform const& transform = scene.transforms[instance.transform_index];
     bool const alpha = scene.materials[instance.material_index].alpha_test != 0;
     has_alpha_triangles_ |= alpha;
@@ -280,6 +383,14 @@ void RtSunShadowsTask::AppendTriangles(RenderScene const& scene, RenderInstance 
         }
         if (CrossProduct(p[1] - p[0], p[2] - p[0]).LengthSqr() <= 0.0f)
             continue;
+        bool world_caster = false;
+        if (skip || casters)
+        {
+            TriangleKey const key = MakeTriangleKey(scene, instance, i);
+            if (skip && std::binary_search(skip->begin(), skip->end(), key))
+                continue;
+            world_caster = casters && std::binary_search(casters->begin(), casters->end(), key);
+        }
         Triangle triangle;
         for (int axis = 0; axis < 3; ++axis)
         {
@@ -287,22 +398,44 @@ void RtSunShadowsTask::AppendTriangles(RenderScene const& scene, RenderInstance 
             triangle.v1[axis] = p[1][axis];
             triangle.v2[axis] = p[2][axis];
         }
-        triangle.material_index = alpha ? instance.material_index : kNoMaterial;
-        triangle.vertex_offset = instance.vertex_offset;
+        triangle.instance_index = instance_index;
         triangle.first_index = instance.index_offset + i;
+        triangle.flags = (alpha ? kTriangleAlphaTest : 0u) | (world_caster ? kTriangleWorldCaster : 0u);
         out.push_back(triangle);
     }
 }
 
-void RtSunShadowsTask::CollectStatic(RenderScene const& scene, std::vector<uint32_t> const& casters)
+void RayTracingTask::CollectStatic(RenderScene const& scene, std::vector<uint32_t> const& casters)
 {
     static_casters_ = casters;
     static_collected_ = true;
     has_alpha_triangles_ = false;
     static_.triangles.clear();
     static_.built_count = 0;
+
+    // The world's merged shadow batch (kShadowOnly) repeats the faces it is built from (kColorOnly):
+    // keep the faces, which cast through the batch, and the batch's remaining invisible casters.
+    std::vector<TriangleKey> color_only;
+    std::vector<TriangleKey> shadow_only;
     for (uint32_t index : casters)
-        AppendTriangles(scene, scene.instances[index], nullptr, static_.triangles);
+    {
+        RenderInstance const& instance = scene.instances[index];
+        std::vector<TriangleKey>* keys = instance.is_visible == RenderInstance::kColorOnly ? &color_only
+            : instance.is_visible == RenderInstance::kShadowOnly ? &shadow_only : nullptr;
+        if (!keys)
+            continue;
+        for (uint32_t i = 0; i + 3 <= instance.index_count; i += 3)
+            keys->push_back(MakeTriangleKey(scene, instance, i));
+    }
+    std::sort(color_only.begin(), color_only.end());
+    std::sort(shadow_only.begin(), shadow_only.end());
+    for (uint32_t index : casters)
+    {
+        uint32_t const visibility = scene.instances[index].is_visible;
+        AppendTriangles(scene, index, nullptr, static_.triangles,
+            visibility == RenderInstance::kShadowOnly ? &color_only : nullptr,
+            visibility == RenderInstance::kColorOnly ? &shadow_only : nullptr);
+    }
     size_t const caster_triangles = static_.triangles.size();
 
     // A ray that reaches a sky face first sees the sun.
@@ -316,15 +449,16 @@ void RtSunShadowsTask::CollectStatic(RenderScene const& scene, std::vector<uint3
             triangle.v1[axis] = sky[i + 1][axis];
             triangle.v2[axis] = sky[i + 2][axis];
         }
-        triangle.material_index = kSkyMaterial;
+        triangle.instance_index = kNoInstance;
+        triangle.flags = kTriangleSky;
         static_.triangles.push_back(triangle);
     }
     static_has_alpha_ = has_alpha_triangles_;
-    DevMsg("RenderNext RT shadows: static geometry with %u caster and %u sky triangles.\n",
+    DevMsg("RenderNext ray tracing: static geometry with %u caster and %u sky triangles.\n",
         static_cast<unsigned>(caster_triangles), static_cast<unsigned>(static_.triangles.size() - caster_triangles));
 }
 
-void RtSunShadowsTask::CollectDynamic(RenderScene const& scene, uint32_t static_count)
+void RayTracingTask::CollectDynamic(RenderScene const& scene, uint32_t static_count)
 {
     dynamic_.triangles.clear();
     dynamic_.built_count = 0;
@@ -332,11 +466,11 @@ void RtSunShadowsTask::CollectDynamic(RenderScene const& scene, uint32_t static_
     for (uint32_t i = static_count; i < scene.instances.Size(); ++i)
     {
         RenderInstance const& instance = scene.instances[i];
-        if (!CastsSunShadow(scene, instance))
+        if (!IsTraced(scene, instance))
             continue;
         if (!IsSkinned(instance))
         {
-            AppendTriangles(scene, instance, nullptr, dynamic_.triangles);
+            AppendTriangles(scene, i, nullptr, dynamic_.triangles);
             continue;
         }
         // render_scene.vs skinning.
@@ -358,11 +492,11 @@ void RtSunShadowsTask::CollectDynamic(RenderScene const& scene, uint32_t static_
             }
             skinned[v] = position;
         }
-        AppendTriangles(scene, instance, &skinned, dynamic_.triangles);
+        AppendTriangles(scene, i, &skinned, dynamic_.triangles);
     }
 }
 
-void RtSunShadowsTask::BuildGeometry(RenderTaskContext& context, Geometry& geometry, bool fast)
+void RayTracingTask::BuildGeometry(RenderTaskContext& context, Geometry& geometry, bool fast)
 {
     uint32_t const count = static_cast<uint32_t>(geometry.triangles.size());
     if (count == 0 || geometry.built_count == count)
@@ -423,16 +557,19 @@ void RtSunShadowsTask::BuildGeometry(RenderTaskContext& context, Geometry& geome
     geometry.built_count = count;
 }
 
-void RtSunShadowsTask::DrawPrepass(RenderTaskContext& context)
+void RayTracingTask::DrawPrepass(RenderTaskContext& context)
 {
     RenderScene const& scene = context.scene;
     auto& commands = *context.backend.cmd_buffer;
     TransitionRenderImage(context.backend, positions_, gpu::ImageLayout::kRenderTarget);
     TransitionRenderImage(context.backend, normals_, gpu::ImageLayout::kRenderTarget);
+    TransitionRenderImage(context.backend, reflection_directions_, gpu::ImageLayout::kRenderTarget);
+    TransitionRenderImage(context.backend, raster_ids_, gpu::ImageLayout::kRenderTarget);
     TransitionRenderImage(context.backend, depth_, gpu::ImageLayout::kRenderTarget);
-    commands.SetRenderTargets({positions_, normals_}, depth_);
+    commands.SetRenderTargets({positions_, normals_, reflection_directions_, raster_ids_}, depth_);
     commands.ClearImage(positions_, 0.0f, 0.0f, 0.0f, 0.0f);
     commands.ClearImage(normals_, 0.0f, 0.0f, 1.0f, 0.0f);
+    commands.ClearImage(reflection_directions_, 0.0f, 0.0f, 0.0f, 0.0f);
     commands.ClearDepthImage(depth_, 1.0f);
 
     commands.BindPipeline(prepass_pipeline_);
@@ -463,38 +600,26 @@ void RtSunShadowsTask::DrawPrepass(RenderTaskContext& context)
     }
 }
 
-void RtSunShadowsTask::Trace(RenderTaskContext& context)
+void RayTracingTask::PrepareTrace(RenderTaskContext& context)
 {
-    RenderScene const& scene = context.scene;
-    auto& commands = *context.backend.cmd_buffer;
-    gpu::CommandBuffer& list = *context.backend.cmd_buffer;
-    uint32_t const width = context.viewport_width;
-    uint32_t const height = context.viewport_height;
-    uint32_t const pixels = width * height;
-    uint32_t const groups_x = (width + 7) / 8;
-    uint32_t const groups_y = (height + 7) / 8;
+    gpu::CommandBuffer& commands = *context.backend.cmd_buffer;
     bool const has_static = static_.built_count > 0;
     bool const has_dynamic = dynamic_.built_count > 0;
 
     TransitionRenderImage(context.backend, positions_, gpu::ImageLayout::kShaderRead);
     TransitionRenderImage(context.backend, normals_, gpu::ImageLayout::kShaderRead);
-    TransitionRenderImage(context.backend, visibility_, gpu::ImageLayout::kShaderReadWrite);
+    TransitionRenderImage(context.backend, reflection_directions_, gpu::ImageLayout::kShaderRead);
+    TransitionRenderImage(context.backend, raster_ids_, gpu::ImageLayout::kShaderRead);
     for (gpu::BufferPtr const* buffer : {&rays_.buffer, &static_hits_.buffer, &dynamic_hits_.buffer, &trace_scratch_.buffer,
-             &ray_state_, &lit_count_})
-        ToUnorderedAccess(list, *buffer);
+             &ray_state_, &lit_count_, &hit_records_})
+        ToUnorderedAccess(commands, *buffer);
     for (Geometry const* geometry : {&static_, &dynamic_})
     {
         if (geometry->built_count > 0)
-            ToUnorderedAccess(list, geometry->triangle_buffer.buffer);
+            ToUnorderedAccess(commands, geometry->triangle_buffer.buffer);
     }
 
-    rays_set_->BindImage(*positions_, 0);
-    rays_set_->BindImage(*normals_, 1);
-    rays_set_->BindBuffer(*rays_.buffer, 2);
-    rays_set_->BindBuffer(*ray_state_, 3);
-    rays_set_->BindBuffer(*lit_count_, 4);
-
-    // Slots of a missing geometry get the other one's buffers; the shader does not read them.
+    // Slots of a missing geometry get the other one's buffers; the shaders do not read them.
     Geometry const& static_or_dynamic = has_static ? static_ : dynamic_;
     Geometry const& dynamic_or_static = has_dynamic ? dynamic_ : static_;
     resolve_set_->BindBuffer(*rays_.buffer, 0);
@@ -504,7 +629,84 @@ void RtSunShadowsTask::Trace(RenderTaskContext& context)
     resolve_set_->BindBuffer(*dynamic_hits_.buffer, 4);
     resolve_set_->BindBuffer(*static_or_dynamic.triangle_buffer.buffer, 5);
     resolve_set_->BindBuffer(*dynamic_or_static.triangle_buffer.buffer, 6);
+    resolve_set_->BindBuffer(*hit_records_, 11);
 
+    // The geometry and instance buffers are reallocated as models stream in, without UpdateSceneBindings.
+    RenderScene const& scene = context.scene;
+    resolve_set_->BindBuffer(*scene.vertices.GpuBuffer(), 7);
+    resolve_set_->BindBuffer(*scene.indices.GpuBuffer(), 8);
+    resolve_set_->BindBuffer(*scene.materials.GpuBuffer(), 9);
+    resolve_set_->BindBuffer(*scene.instances.GpuBuffer(), 10);
+    if (context.rt_reflections)
+    {
+        reflect_shade_set_->BindBuffer(*scene.instances.GpuBuffer(), 2);
+        reflect_shade_set_->BindBuffer(*scene.materials.GpuBuffer(), 8);
+        reflect_shade_set_->BindBuffer(*scene.vertices.GpuBuffer(), 13);
+        reflect_shade_set_->BindBuffer(*scene.indices.GpuBuffer(), 14);
+    }
+}
+
+void RayTracingTask::TraceRounds(RenderTaskContext& context, uint32_t mode)
+{
+    gpu::CommandBuffer& commands = *context.backend.cmd_buffer;
+    uint32_t const width = context.viewport_width;
+    uint32_t const height = context.viewport_height;
+    uint32_t const pixels = width * height;
+    bool const has_static = static_.built_count > 0;
+    bool const has_dynamic = dynamic_.built_count > 0;
+
+    struct ResolveConstants
+    {
+        uint32_t width, height;
+        uint32_t alpha_test;
+        uint32_t has_static;
+        uint32_t has_dynamic;
+        uint32_t mode;
+    } resolve = {width, height, r_dynamic_shadows_rt_alphatest.GetBool() ? 1u : 0u, has_static ? 1u : 0u,
+        has_dynamic ? 1u : 0u, mode};
+    // Rays continue past transparent texels and past surfaces that do not count this frame: casters
+    // that are not drawn for reflection rays, drawn surfaces that cast no shadow for shadow rays.
+    uint32_t const rounds = static_cast<uint32_t>(r_dynamic_shadows_rt_alpha_layers.GetInt());
+
+    for (uint32_t round = 0; round < rounds; ++round)
+    {
+        if (has_static
+            && rrCmdIntersect(rr_context_, static_.bvh.ptr, RR_INTERSECT_QUERY_CLOSEST, rays_.ptr, pixels, nullptr,
+                   RR_INTERSECT_QUERY_OUTPUT_FULL_HIT, static_hits_.ptr, trace_scratch_.ptr, rr_stream_) != RR_SUCCESS)
+            throw std::runtime_error("RadeonRays: rrCmdIntersect failed");
+        // Both intersections keep their traversal stacks in the same scratch buffer.
+        if (has_static && has_dynamic)
+            UavBarrier(commands);
+        if (has_dynamic
+            && rrCmdIntersect(rr_context_, dynamic_.bvh.ptr, RR_INTERSECT_QUERY_CLOSEST, rays_.ptr, pixels, nullptr,
+                   RR_INTERSECT_QUERY_OUTPUT_FULL_HIT, dynamic_hits_.ptr, trace_scratch_.ptr, rr_stream_) != RR_SUCCESS)
+            throw std::runtime_error("RadeonRays: rrCmdIntersect failed");
+        UavBarrier(commands);
+
+        // RadeonRays changed the pipeline and root signature; GpuApi's descriptor heaps stay bound.
+        commands.BindPipeline(resolve_pipeline_);
+        commands.BindDescriptorSet(resolve_set_);
+        commands.SetRootConstants(&resolve, sizeof(resolve));
+        commands.Dispatch((width + 7) / 8, (height + 7) / 8, 1);
+        UavBarrier(commands);
+    }
+}
+
+void RayTracingTask::TraceShadows(RenderTaskContext& context)
+{
+    RenderScene const& scene = context.scene;
+    gpu::CommandBuffer& commands = *context.backend.cmd_buffer;
+    uint32_t const width = context.viewport_width;
+    uint32_t const height = context.viewport_height;
+    uint32_t const groups_x = (width + 7) / 8;
+    uint32_t const groups_y = (height + 7) / 8;
+
+    TransitionRenderImage(context.backend, visibility_, gpu::ImageLayout::kShaderReadWrite);
+    rays_set_->BindImage(*positions_, 0);
+    rays_set_->BindImage(*normals_, 1);
+    rays_set_->BindBuffer(*rays_.buffer, 2);
+    rays_set_->BindBuffer(*ray_state_, 3);
+    rays_set_->BindBuffer(*lit_count_, 4);
     finalize_set_->BindBuffer(*lit_count_, 0);
     finalize_set_->BindImage(*visibility_, 1);
 
@@ -543,44 +745,14 @@ void RtSunShadowsTask::Trace(RenderTaskContext& context)
     // Two pixel footprints at the surface's distance.
     rays.normal_offset = 4.0f * context.tan_half_fov.x / (std::max)(width, 1u);
 
-    struct ResolveConstants
-    {
-        uint32_t width, height;
-        uint32_t alpha_test;
-        uint32_t has_static;
-        uint32_t has_dynamic;
-    } resolve = {width, height, r_dynamic_shadows_rt_alphatest.GetBool() ? 1u : 0u, has_static ? 1u : 0u,
-        has_dynamic ? 1u : 0u};
-    uint32_t const rounds = (resolve.alpha_test && has_alpha_triangles_)
-        ? static_cast<uint32_t>(r_dynamic_shadows_rt_alpha_layers.GetInt()) : 1u;
-
     for (rays.ray_index = 0; rays.ray_index < rays.ray_count; ++rays.ray_index)
     {
         commands.BindPipeline(rays_pipeline_);
         commands.BindDescriptorSet(rays_set_);
         commands.SetRootConstants(&rays, sizeof(rays));
         commands.Dispatch(groups_x, groups_y, 1);
-        UavBarrier(list);
-
-        for (uint32_t round = 0; round < rounds; ++round)
-        {
-            if (has_static
-                && rrCmdIntersect(rr_context_, static_.bvh.ptr, RR_INTERSECT_QUERY_CLOSEST, rays_.ptr, pixels, nullptr,
-                       RR_INTERSECT_QUERY_OUTPUT_FULL_HIT, static_hits_.ptr, trace_scratch_.ptr, rr_stream_) != RR_SUCCESS)
-                throw std::runtime_error("RadeonRays: rrCmdIntersect failed");
-            if (has_dynamic
-                && rrCmdIntersect(rr_context_, dynamic_.bvh.ptr, RR_INTERSECT_QUERY_CLOSEST, rays_.ptr, pixels, nullptr,
-                       RR_INTERSECT_QUERY_OUTPUT_FULL_HIT, dynamic_hits_.ptr, trace_scratch_.ptr, rr_stream_) != RR_SUCCESS)
-                throw std::runtime_error("RadeonRays: rrCmdIntersect failed");
-            UavBarrier(list);
-
-            // RadeonRays changed the pipeline and root signature; GpuApi's descriptor heaps stay bound.
-            commands.BindPipeline(resolve_pipeline_);
-            commands.BindDescriptorSet(resolve_set_);
-            commands.SetRootConstants(&resolve, sizeof(resolve));
-            commands.Dispatch(groups_x, groups_y, 1);
-            UavBarrier(list);
-        }
+        UavBarrier(commands);
+        TraceRounds(context, kResolveShadow);
     }
 
     struct FinalizeConstants
@@ -594,11 +766,69 @@ void RtSunShadowsTask::Trace(RenderTaskContext& context)
     commands.Dispatch(groups_x, groups_y, 1);
     commands.StorageBarrier(visibility_);
     TransitionRenderImage(context.backend, visibility_, gpu::ImageLayout::kShaderRead);
+    context.rt_sun_visibility = visibility_;
 }
 
-void RtSunShadowsTask::Execute(RenderTaskContext& context)
+void RayTracingTask::TraceReflections(RenderTaskContext& context)
+{
+    gpu::CommandBuffer& commands = *context.backend.cmd_buffer;
+    uint32_t const width = context.viewport_width;
+    uint32_t const height = context.viewport_height;
+    uint32_t const groups_x = (width + 7) / 8;
+    uint32_t const groups_y = (height + 7) / 8;
+    float const pixel_spread = 2.0f * context.tan_half_fov.x / (std::max)(width, 1u);
+
+    TransitionRenderImage(context.backend, reflection_, gpu::ImageLayout::kShaderReadWrite);
+    reflect_rays_set_->BindImage(*positions_, 0);
+    reflect_rays_set_->BindImage(*normals_, 1);
+    reflect_rays_set_->BindImage(*reflection_directions_, 2);
+    reflect_rays_set_->BindBuffer(*rays_.buffer, 3);
+    reflect_rays_set_->BindBuffer(*ray_state_, 4);
+    reflect_rays_set_->BindBuffer(*hit_records_, 5);
+
+    struct RayConstants
+    {
+        uint32_t width, height;
+        float max_distance;
+        float normal_offset;
+        Vector camera_origin;
+        uint32_t primary;
+    } rays = {width, height, 131072.0f, 2.0f * pixel_spread, context.camera_origin,
+        r_rendernext_rt_reflections_debug.GetInt() == 1 || r_rendernext_rt_reflections_debug.GetInt() == 2 ? 1u : 0u};
+    commands.BindPipeline(reflect_rays_pipeline_);
+    commands.BindDescriptorSet(reflect_rays_set_);
+    commands.SetRootConstants(&rays, sizeof(rays));
+    commands.Dispatch(groups_x, groups_y, 1);
+    UavBarrier(commands);
+    TraceRounds(context, kResolveReflection);
+
+    bool const has_static = static_.built_count > 0;
+    gpu::DescriptorSet& shade = *reflect_shade_set_;
+    shade.BindBuffer(*rays_.buffer, 15);
+    shade.BindBuffer(*hit_records_, 16);
+    shade.BindBuffer(*(has_static ? static_ : dynamic_).triangle_buffer.buffer, 17);
+    shade.BindBuffer(*(dynamic_.built_count > 0 ? dynamic_ : static_).triangle_buffer.buffer, 18);
+    shade.BindImage(*reflection_, 19);
+    shade.BindImage(*raster_ids_, 20);
+    struct ShadeConstants
+    {
+        uint32_t width, height;
+        float pixel_spread;
+        uint32_t debug;
+    } shade_constants = {width, height, pixel_spread, static_cast<uint32_t>(r_rendernext_rt_reflections_debug.GetInt())};
+    commands.BindPipeline(reflect_shade_pipeline_);
+    commands.BindDescriptorSet(reflect_shade_set_);
+    commands.SetRootConstants(&shade_constants, sizeof(shade_constants));
+    commands.Dispatch(groups_x, groups_y, 1);
+    commands.StorageBarrier(reflection_);
+    TransitionRenderImage(context.backend, reflection_, gpu::ImageLayout::kShaderRead);
+    context.rt_reflection = reflection_;
+}
+
+void RayTracingTask::Execute(RenderTaskContext& context)
 {
     context.rt_sun_visibility = nullptr;
+    context.rt_reflection = nullptr;
     uploads_.clear();
     // Last frame's command list has run (RenderNext waits for every frame).
     if (rr_stream_)
@@ -606,7 +836,8 @@ void RtSunShadowsTask::Execute(RenderTaskContext& context)
     rr_stream_ = nullptr;
 
     RenderScene const& scene = context.scene;
-    if (!context.rt_sun_shadows || !bindings_ready_ || scene.lights.Size() == 0 || !scene.vertices.GpuBuffer()
+    bool const shadows = context.rt_sun_shadows && scene.lights.Size() != 0;
+    if ((!shadows && !context.rt_reflections) || !bindings_ready_ || !scene.vertices.GpuBuffer()
         || !scene.indices.GpuBuffer() || !EnsureContext())
         return;
 
@@ -619,7 +850,7 @@ void RtSunShadowsTask::Execute(RenderTaskContext& context)
         std::vector<uint32_t> static_casters;
         for (uint32_t i = 0; i < static_count; ++i)
         {
-            if (CastsSunShadow(scene, scene.instances[i]))
+            if (IsTraced(scene, scene.instances[i]))
                 static_casters.push_back(i);
         }
         if (!static_collected_ || static_casters != static_casters_)
@@ -634,14 +865,19 @@ void RtSunShadowsTask::Execute(RenderTaskContext& context)
         if (static_.built_count == 0 && dynamic_.built_count == 0)
             return;
         DrawPrepass(context);
-        Trace(context);
-        context.rt_sun_visibility = visibility_;
+        PrepareTrace(context);
+        if (shadows)
+            TraceShadows(context);
+        if (context.rt_reflections)
+            TraceReflections(context);
     }
     catch (std::exception const& e)
     {
-        // Leave the opaque pass on its fallback and stop retrying.
-        Warning("RenderNext RT shadows disabled: %s\n", e.what());
+        // Leave the opaque pass on its fallbacks and stop retrying.
+        Warning("RenderNext ray tracing disabled: %s\n", e.what());
         DestroyRadeonRays();
         rr_failed_ = true;
+        context.rt_sun_visibility = nullptr;
+        context.rt_reflection = nullptr;
     }
 }

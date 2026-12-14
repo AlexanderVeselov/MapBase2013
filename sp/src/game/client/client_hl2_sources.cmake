@@ -15,7 +15,7 @@ set(CLIENT_HL2_RENDER_NEW_SOURCES
     "${SOURCE_SDK_ROOT}/game/client/render_next/render_backend.cpp"
     "${SOURCE_SDK_ROOT}/game/client/render_next/tasks/render_shadowmaps_task.cpp"
     "${SOURCE_SDK_ROOT}/game/client/render_next/tasks/rt_radeonrays_interop.cpp"
-    "${SOURCE_SDK_ROOT}/game/client/render_next/tasks/rt_sun_shadows_task.cpp"
+    "${SOURCE_SDK_ROOT}/game/client/render_next/tasks/rt_task.cpp"
     "${SOURCE_SDK_ROOT}/game/client/render_next/source_adapter/source_adapter.cpp"
     "${SOURCE_SDK_ROOT}/game/client/render_next/source_adapter/source_decal_manager.cpp"
     "${SOURCE_SDK_ROOT}/game/client/render_next/source_adapter/source_light_adapter.cpp"

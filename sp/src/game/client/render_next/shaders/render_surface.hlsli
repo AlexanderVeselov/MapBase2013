@@ -49,12 +49,38 @@ TextureCube g_cubemaps[RENDER_NEW_MAX_TEXTURES] : register(t0, space5);
 StructuredBuffer<Light> g_scene_lights : register(t7);
 #include "sun_cascades.hlsli"
 Texture2D g_no_sun : register(t1, space3);
-// r_dynamic_shadows 2: sun visibility traced per pixel of the opaque pass (RtSunShadowsTask).
+// r_dynamic_shadows 2: sun visibility traced per pixel of the opaque pass (RayTracingTask).
 Texture2D<float> g_rt_sun_visibility : register(t2, space3);
+// r_rendernext_rt_reflections: radiance seen along each opaque pixel's envmap reflection, a = 0 where
+// the ray left the map or reached the sky and the cubemap stays.
+Texture2D<float4> g_rt_reflection : register(t3, space3);
 static const uint SUN_SHADOWS_RT = 2;
-// The mask matches only the pixels of the opaque pass; translucents keep the baked sun.
-static bool s_rt_sun_mask = false;
+// The ray traced images match only the pixels of the opaque pass; translucents keep the baked sun
+// and the cubemaps.
+static bool s_opaque_pixel = false;
 static uint2 s_pixel = 0;
+// Set when shading a reflection ray's hit (rt_reflect_shade.cs): static lighting only (lightmaps, vertex
+// lighting, ambient cubes, baked sun visibility), and no tone scale or fog, which the receiver applies.
+static bool s_reflection_hit = false;
+// The envmap reflection direction ShadeSurface computed, before parallax correction (rt_prepass.ps).
+static float3 s_envmap_direction = 0;
+static bool s_envmap_active = false;
+// r_rendernext_rt_reflections 2 shows what the reflection rays saw.
+static float4 s_traced_reflection = 0;
+
+#ifdef RN_SURFACE_COMPUTE
+// Compute shaders have no derivatives or discard: the caller sets the surface footprint, and alpha
+// testing happens while tracing.
+static float2 s_uv_x = 0;
+static float2 s_uv_y = 0;
+static float3 s_position_x = 0;
+static float3 s_position_y = 0;
+#define SURFACE_DISCARD
+#define SURFACE_CLIP(x)
+#else
+#define SURFACE_DISCARD discard
+#define SURFACE_CLIP(x) clip(x)
+#endif
 SamplerState g_sampler : register(s0, space2);
 SamplerState g_lightmap_sampler : register(s1, space2);
 SamplerComparisonState g_shadowmap_sampler : register(s2, space2);
@@ -149,8 +175,9 @@ float RtSunVisibility()
 float ModelSunVisibility(Light light, float3 p, float3 plane_normal, float far_visibility)
 {
     if (light.shadowmap_index >= RENDER_NEXT_MAX_SHADOWMAPS) return 1;
+    if (s_reflection_hit) return far_visibility;
     if (g_sun_shadow_mode == SUN_SHADOWS_RT)
-        return s_rt_sun_mask ? RtSunVisibility() : far_visibility;
+        return s_opaque_pixel ? RtSunVisibility() : far_visibility;
     float depth = SunDepth(p);
     float fade = BakedSunWeight(depth);
     if (fade >= 1) return far_visibility;
@@ -337,8 +364,12 @@ float3 SampleAmbientCube(uint offset, float3 normal)
 float3 SampleReflection(uint texture_id, float3 direction)
 {
     // texCUBE: the hardware picks the face, filters across face edges and decodes sRGB per texel.
+#ifdef RN_SURFACE_COMPUTE
+    return g_cubemaps[NonUniformResourceIndex(texture_id)].SampleLevel(g_sampler, direction, 0).rgb;
+#else
     return g_cubemaps[NonUniformResourceIndex(texture_id)].SampleGrad(g_sampler, direction,
         ddx(direction), ddy(direction)).rgb;
+#endif
 }
 
 float3 CorrectReflectionParallax(float3 reflection, float3 position, MaterialData material)
@@ -391,13 +422,20 @@ float ComputeFogFactor(float3 world_position)
 float4 ShadeSurface(PSInput input, bool translucent_pass, bool front_face)
 {
     MaterialData material = g_scene_materials[input.material_index];
-    s_rt_sun_mask = !translucent_pass;
+    s_opaque_pixel = !translucent_pass;
     s_pixel = uint2(input.position.xy);
     float2 uv = input.texcoord;
+#ifdef RN_SURFACE_COMPUTE
+    float2 uv_x = s_uv_x;
+    float2 uv_y = s_uv_y;
+    float3 position_x = s_position_x;
+    float3 position_y = s_position_y;
+#else
     float2 uv_x = ddx(uv);
     float2 uv_y = ddy(uv);
     float3 position_x = ddx(input.world_position);
     float3 position_y = ddy(input.world_position);
+#endif
 
     float4 base = SampleMaterial(material.albedo_texture_id, material.base_transform, uv, uv_x, uv_y);
     if ((material.flags & MATERIAL_SRGB_ALBEDO) == 0)
@@ -450,14 +488,14 @@ float4 ShadeSurface(PSInput input, bool translucent_pass, bool front_face)
         alpha = round(saturate(alpha) * g_coverage_samples) / g_coverage_samples;
         bool full = alpha == 1.0f && input.modulation.a >= 1.0f;
         if (translucent_pass ? (full || !front_face || alpha == 0.0f) : !full)
-            discard;
+            SURFACE_DISCARD;
     }
     else
     {
         if (material.alpha_test != 0)
         {
             float reference = material.alpha_test_reference > 0.0f ? material.alpha_test_reference : 0.5f;
-            clip(alpha - reference);
+            SURFACE_CLIP(alpha - reference);
         }
         if (material.blend == 0)
             alpha = 1.0f;
@@ -542,8 +580,8 @@ float4 ShadeSurface(PSInput input, bool translucent_pass, bool front_face)
             bool bumped = use_bump && (material.flags & MATERIAL_NO_DIFFUSE_BUMP) == 0;
             float depth = SunDepth(input.world_position);
             float baked = 1;
-            if (g_shadow_light_count && input.lightmap_index != 0)
-                baked = g_sun_shadow_mode == SUN_SHADOWS_RT ? (s_rt_sun_mask ? 0 : 1) : BakedSunWeight(depth);
+            if (g_shadow_light_count && input.lightmap_index != 0 && !s_reflection_hit)
+                baked = g_sun_shadow_mode == SUN_SHADOWS_RT ? (s_opaque_pixel ? 0 : 1) : BakedSunWeight(depth);
             [branch] if (baked < 1)
             {
                 lighting = ReadBakedLight(g_no_sun,input.lightmap_texcoord,face,bump_weights,bumped);
@@ -591,9 +629,12 @@ float4 ShadeSurface(PSInput input, bool translucent_pass, bool front_face)
                 exponent = 1.0f + 149.0f * SampleMaterial(material.phong_exponent_id, material.base_transform, uv, uv_x, uv_y).r;
             }
 
-            float3 specular;
-            lighting += EvaluateDynamicLights(input.world_position, normal, reflection, input.lighting_kind,
-                input.lighting_kind == 1 && (material.flags & MATERIAL_HALF_LAMBERT) != 0, phong, exponent, specular);
+            float3 specular = 0.0f;
+            if (!s_reflection_hit)
+            {
+                lighting += EvaluateDynamicLights(input.world_position, normal, reflection, input.lighting_kind,
+                    input.lighting_kind == 1 && (material.flags & MATERIAL_HALF_LAMBERT) != 0, phong, exponent, specular);
+            }
             if (pixel_model_lighting)
             {
                 lighting += EvaluateModelLocalLights(input.ambient_cube_offset, input.world_position, normal,
@@ -652,9 +693,19 @@ float4 ShadeSurface(PSInput input, bool translucent_pass, bool front_face)
                 - vertex_to_eye * dot(envmap_normal, envmap_normal);
             fresnel_cosine = dot(envmap_normal, to_eye);
         }
-        if ((material.flags & MATERIAL_ENVMAP_PARALLAX) != 0)
-            direction = CorrectReflectionParallax(direction, input.world_position, material);
-        float3 reflected = SampleReflection(input.local_cubemap != 0 ? input.local_cubemap : material.envmap_id, direction);
+        s_envmap_direction = direction;
+        s_envmap_active = true;
+        float4 traced = 0.0f;
+        [branch] if (g_rt_reflections != 0 && s_opaque_pixel)
+            traced = g_rt_reflection.Load(int3(s_pixel, 0));
+        s_traced_reflection = traced;
+        float3 reflected = traced.rgb;
+        [branch] if (traced.a <= 0.0f)
+        {
+            if ((material.flags & MATERIAL_ENVMAP_PARALLAX) != 0)
+                direction = CorrectReflectionParallax(direction, input.world_position, material);
+            reflected = SampleReflection(input.local_cubemap != 0 ? input.local_cubemap : material.envmap_id, direction);
+        }
         float3 mask = 1.0f;
         if (material.envmap_mask_id != 0)
             mask = SampleMaterial(material.envmap_mask_id, material.envmap_mask_transform, uv, uv_x, uv_y).rgb;
@@ -683,6 +734,12 @@ float4 ShadeSurface(PSInput input, bool translucent_pass, bool front_face)
             color += saturate(multiplier * detail.rgb + offset);
         }
     }
+    if (s_reflection_hit)
+        return float4(color, 1.0f);
+    if (g_rt_reflections == 3 && s_opaque_pixel)
+        color = g_rt_reflection.Load(int3(s_pixel, 0)).rgb;
+    else if (g_rt_reflections == 2 && s_opaque_pixel)
+        color = s_envmap_active ? (s_traced_reflection.a > 0.0f ? s_traced_reflection.rgb : float3(0.25f, 0.0f, 0.25f)) : 0.0f;
     color *= g_linear_tone_scale;
     if (g_fog_mode != 0 && (material.flags & MATERIAL_NO_FOG) == 0)
         color = lerp(color, material.blend == 2 ? 0.0f : SrgbToLinear(g_fog_color), ComputeFogFactor(input.world_position));

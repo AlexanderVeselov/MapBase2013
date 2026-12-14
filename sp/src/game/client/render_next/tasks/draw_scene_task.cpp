@@ -141,13 +141,16 @@ void DrawSceneTask::UpdateSceneBindings(gpu::BufferPtr const& camera_buffer, Ren
     descriptor_set_->BindImageArray(cubemap_descriptors, 0, 5);
     // Only the opaque pass reads the ray traced sun visibility; until it exists, bind any texture.
     bound_sun_visibility_ = nullptr;
+    bound_reflection_ = nullptr;
     if (pass_type_ == PassType::kOpaque)
     {
         gpu::ImagePtr const& placeholder = scene.fallback_lightmap_texture;
         if (placeholder)
         {
             descriptor_set_->BindImage(*placeholder, 2, 3);
+            descriptor_set_->BindImage(*placeholder, 3, 3);
             bound_sun_visibility_ = placeholder.get();
+            bound_reflection_ = placeholder.get();
         }
     }
 }
@@ -164,6 +167,11 @@ void DrawSceneTask::Execute(RenderTaskContext& context)
     {
         descriptor_set_->BindImage(*context.rt_sun_visibility, 2, 3);
         bound_sun_visibility_ = context.rt_sun_visibility.get();
+    }
+    if (pass_type_ == PassType::kOpaque && context.rt_reflection && context.rt_reflection.get() != bound_reflection_)
+    {
+        descriptor_set_->BindImage(*context.rt_reflection, 3, 3);
+        bound_reflection_ = context.rt_reflection.get();
     }
     if (pass_type_ == PassType::kOpaque)
     {

@@ -1,11 +1,18 @@
 #include "surface_material.hlsli"
-#include "rt_sun_common.hlsli"
+#include "rt_common.hlsli"
 
-// r_dynamic_shadows 2: classifies the closest RadeonRays hits of the static and the dynamic geometry.
-// A ray that misses or reaches a sky face first sees the sun. One that reaches an alpha-tested caster
-// where its texture is transparent continues behind it in the next round; any other hit is a shadow.
+// Classifies the closest RadeonRays hits of the static and the dynamic geometry after each round.
+// A ray that reaches an alpha-tested caster where its texture is transparent continues behind it in
+// the next round, as does one that reaches a surface which does not count this frame (the instance
+// table's visibility): shadow rays count casters, reflection rays count what the opaque pass draws,
+// whose lighting data is current. Otherwise:
+//   shadow rays (g_mode 0): a miss or a sky face sees the sun; any other hit is a shadow.
+//   reflection rays (g_mode 1): the hit is recorded for rt_reflect_shade.cs; misses and sky faces
+//   record nothing and keep the cubemap.
 
 static const uint RENDER_NEW_MAX_TEXTURES = 2048;
+static const uint kModeShadow = 0;
+static const uint kModeReflection = 1;
 
 cbuffer g_RootConstants : register(b1)
 {
@@ -13,6 +20,7 @@ cbuffer g_RootConstants : register(b1)
     uint g_alpha_test;
     uint g_has_static;
     uint g_has_dynamic;
+    uint g_mode;
 };
 
 RWStructuredBuffer<RrRay> g_rays : register(u0);
@@ -22,38 +30,28 @@ RWStructuredBuffer<RrHit> g_static_hits : register(u3);
 RWStructuredBuffer<RrHit> g_dynamic_hits : register(u4);
 RWStructuredBuffer<RtTriangle> g_static_triangles : register(u5);
 RWStructuredBuffer<RtTriangle> g_dynamic_triangles : register(u6);
-
-// bsp_loader.h Vertex
-struct SceneVertex
-{
-    float3 position;
-    float3 normal;
-    float2 uv;
-    float2 lightmap_uv;
-    float4 bone_weights;
-    uint4 bone_indices;
-    float blend_weight;
-    float4 tangent;
-};
+RWStructuredBuffer<uint4> g_hit_records : register(u11);
 
 StructuredBuffer<SceneVertex> g_vertices : register(t7);
 StructuredBuffer<uint> g_indices : register(t8);
 StructuredBuffer<MaterialData> g_materials : register(t9);
+StructuredBuffer<SceneInstance> g_instances : register(t10);
 Texture2D g_textures[RENDER_NEW_MAX_TEXTURES] : register(t0, space1);
 SamplerState g_sampler : register(s0, space2);
 
 // ShadeSurface's opacity for the alpha test, without detail textures and blend masks.
 bool PassesAlphaTest(RtTriangle tri, float2 barycentrics)
 {
-    MaterialData material = g_materials[tri.material_index];
+    SceneInstance instance = g_instances[tri.instance_index];
+    MaterialData material = g_materials[instance.material_index];
     if (material.albedo_texture_id == 0)
         return true;
     if ((material.flags & (MATERIAL_ENVMAP_BASE_ALPHA | MATERIAL_SELFILLUM | MATERIAL_OPAQUE_ALPHA)) != 0)
         return true;
 
-    SceneVertex v0 = g_vertices[tri.vertex_offset + g_indices[tri.first_index]];
-    SceneVertex v1 = g_vertices[tri.vertex_offset + g_indices[tri.first_index + 1]];
-    SceneVertex v2 = g_vertices[tri.vertex_offset + g_indices[tri.first_index + 2]];
+    SceneVertex v0 = g_vertices[instance.vertex_offset + g_indices[tri.first_index]];
+    SceneVertex v1 = g_vertices[instance.vertex_offset + g_indices[tri.first_index + 1]];
+    SceneVertex v2 = g_vertices[instance.vertex_offset + g_indices[tri.first_index + 2]];
     float3 weights = float3(1 - barycentrics.x - barycentrics.y, barycentrics.x, barycentrics.y);
     float2 uv = v0.uv * weights.x + v1.uv * weights.y + v2.uv * weights.z;
 
@@ -94,6 +92,8 @@ void main(uint3 thread_id : SV_DispatchThreadID)
     float best_t = 0;
     RtTriangle best;
     float2 best_uv = 0;
+    uint best_geometry = kHitNone;
+    uint best_triangle = 0;
     if (g_has_static != 0)
     {
         RrHit h = g_static_hits[index];
@@ -102,6 +102,8 @@ void main(uint3 thread_id : SV_DispatchThreadID)
             best = g_static_triangles[h.prim_id];
             best_uv = h.uv;
             best_t = HitDistance(ray, best, h.uv);
+            best_geometry = 0;
+            best_triangle = h.prim_id;
             hit = true;
         }
     }
@@ -117,17 +119,34 @@ void main(uint3 thread_id : SV_DispatchThreadID)
                 best = tri;
                 best_uv = h.uv;
                 best_t = t;
+                best_geometry = 1;
+                best_triangle = h.prim_id;
                 hit = true;
             }
         }
     }
 
-    bool lit = !hit || best.material_index == kSkyMaterial;
-    bool shadowed = !lit && (best.material_index == kNoMaterial || g_alpha_test == 0 || PassesAlphaTest(best, best_uv));
-    if (lit || shadowed)
+    bool open = !hit || (best.flags & kTriangleSky) != 0;
+    bool surface = false;
+    if (!open)
     {
-        if (lit)
-            g_lit_count[index] += 1;
+        uint visibility = g_instances[best.instance_index].is_visible;
+        bool counts = g_mode == kModeShadow
+            ? (best.flags & kTriangleWorldCaster) != 0 || visibility == kInstanceVisible || visibility == kInstanceShadowOnly
+            : visibility == kInstanceVisible || visibility == kInstanceColorOnly;
+        surface = counts && ((best.flags & kTriangleAlphaTest) == 0 || g_alpha_test == 0 || PassesAlphaTest(best, best_uv));
+    }
+    if (open || surface)
+    {
+        if (g_mode == kModeShadow)
+        {
+            if (open)
+                g_lit_count[index] += 1;
+        }
+        else if (surface)
+        {
+            g_hit_records[index] = uint4(best_triangle, best_geometry, asuint(best_uv));
+        }
         g_ray_state[index] = kRayDone;
         ray.min_t = 1;
         ray.max_t = -1;
