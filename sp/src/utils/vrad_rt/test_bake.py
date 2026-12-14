@@ -311,8 +311,11 @@ with tempfile.TemporaryDirectory() as temp:
     # Game launch profile: just the active layout, never overwrite a shipped pair.
     for kind in ('ldr', 'hdr'):
         cache = root/'cache with spaces'/kind
+        log = root/(kind+'.log')
         subprocess.run([EXE, 'bake', dual_path, '--dir', cache, '--layout', kind,
-                        '--sidecar', 'none', '--bounces', '0'], check=True)
+                        '--sidecar', 'none', '--bounces', '0', '--log', log], check=True)
+        progress = [s for s in log.read_text().splitlines() if s.startswith('DXR:')]
+        assert progress[0].startswith('DXR: 0% (0/') and progress[-1].startswith('DXR: 100% (')
         tag = '.hdr' if kind == 'hdr' else ''
         assert sorted(p.name for p in cache.iterdir()) == [
             f'dual.nosun{tag}.lmp', f'dual.rt{tag}.lmp']

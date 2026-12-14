@@ -5,6 +5,8 @@
 #include "d3d12_buffer.hpp"
 #include "d3d12_command_buffer.hpp"
 #include "d3d12_device.hpp"
+#include <chrono>
+#include <cstdio>
 
 namespace bake
 {
@@ -132,11 +134,25 @@ std::vector<Lighting> Trace(Scene const& scene, Options const& options)
     }
 
     std::vector<Lighting> result(scene.samples.size());
-    // Bound the dispatch duration for large light counts and high ray counts.
+    // A fixed work budget can starve the GPU: d1_trainstation_02 used just
+    // two thread groups per synchronous readback. Start conservatively, then
+    // scale by measured dispatch + readback time. Keep a hard ceiling in case
+    // the next region is much more expensive (e.g. moving from sky to indoors).
+    using Clock = std::chrono::steady_clock;
     size_t work = options.skyRays + scene.lights.size() * (1 + options.bounces * options.rays);
-    size_t batch = std::clamp<size_t>(4194304 / work, 64, 65536);
-    for (size_t first = 0; first < result.size(); first += batch)
+    auto limit = [work](size_t budget) {
+        return std::clamp<size_t>(budget / work / 64, 1, 1024) * 64;
+    };
+    size_t batch = limit(1u << 28);
+    // At very low occupancy a single wave can already exceed the timing
+    // target. Do not keep shrinking the dispatch in response to that latency.
+    size_t const minBatch = limit(1u << 26);
+    size_t const maxBatch = limit(1u << 30);
+    auto lastReport = Clock::now();
+    std::fprintf(stderr, "DXR: 0%% (0/%zu samples, %zu lights)\n", result.size(), scene.lights.size());
+    for (size_t first = 0; first < result.size();)
     {
+        auto start = Clock::now();
         size_t count = std::min(batch, result.size() - first);
         auto cmd = queue.CreateCommandBuffer();
         Uploads upload{*device, *cmd};
@@ -164,6 +180,22 @@ std::vector<Lighting> Trace(Scene const& scene, Options const& options)
         cmd->SetRootConstants(&constants, sizeof(constants));
         cmd->Dispatch(uint32_t((count + 63) / 64), 1, 1);
         SubmitAndRead(*device, queue, std::move(cmd), *output, std::span(result).subspan(first, count));
+        first += count;
+        auto now = Clock::now();
+        if (now - lastReport >= std::chrono::seconds(2) || first == result.size())
+        {
+            std::fprintf(stderr, "DXR: %zu%% (%zu/%zu samples, batch %zu)\n",
+                first * 100 / result.size(), first, result.size(), batch);
+            lastReport = now;
+        }
+        // Grow at most twofold towards 50 ms. Leave room for contention
+        // before backing off so a single slow submission does not starve DXR.
+        auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - start).count();
+        if (ms < 35 || ms > 250)
+        {
+            size_t target = ms > 250 ? batch / 2 : batch * 50 / std::max<size_t>(1, ms);
+            batch = std::clamp<size_t>(target / 64 * 64, minBatch, std::min(maxBatch, batch * 2));
+        }
     }
     return result;
 }

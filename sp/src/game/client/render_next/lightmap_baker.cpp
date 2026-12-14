@@ -4,6 +4,8 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include <share.h>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <stdexcept>
@@ -31,12 +33,44 @@ fs::path BakerPath()
     return fs::path(path).parent_path() / "vrad_rt" / "vrad_rt.exe";
 }
 
+// Only parse the compiler's progress records. Material warnings may precede
+// them and a concurrent write can leave the last record incomplete.
+void ReportBakeProgress(fs::path const& log, unsigned seconds)
+{
+    unsigned percent = 0, done = 0, total = 0;
+    if (auto* file = _wfsopen(log.c_str(), L"rb", _SH_DENYNO))
+    {
+        std::fseek(file, 0, SEEK_END);
+        long length = std::ftell(file);
+        std::fseek(file, length > 1024 ? length - 1024 : 0, SEEK_SET);
+        char line[256];
+        while (std::fgets(line, sizeof(line), file))
+        {
+            unsigned p, n, count;
+            char separator;
+            if (std::sscanf(line, "DXR: %u%% (%u/%u%c", &p, &n, &count, &separator) == 4 &&
+                separator == ' ' && count && n <= count && p <= 100)
+            {
+                percent = p;
+                done = n;
+                total = count;
+            }
+        }
+        std::fclose(file);
+    }
+    if (total)
+        Msg("RenderNext lightmaps: DXR %u%% (%u/%u samples, %u s)\n", percent, done, total, seconds);
+    else
+        Msg("RenderNext lightmaps: waiting for vrad_rt (%u s)...\n", seconds);
+}
+
 void RunBaker(fs::path const& game, fs::path const& input, bool hdr)
 {
     auto exe = BakerPath();
+    auto log = fs::path(input).replace_extension(".log");
     std::wstring args = L"\"" + exe.wstring() + L"\" bake \"" + input.filename().wstring()
         + L"\" --game \"" + game.wstring() + L"\" --layout " + (hdr ? L"hdr" : L"ldr")
-        + L" --sidecar none --log \"" + input.stem().wstring() + L".log\"";
+        + L" --sidecar none --log \"" + log.filename().wstring() + L"\"";
     STARTUPINFOW startup{};
     startup.cb = sizeof(startup);
     PROCESS_INFORMATION process{};
@@ -49,7 +83,7 @@ void RunBaker(fs::path const& game, fs::path const& input, bool hdr)
     // running input, console commands or another engine frame recursively.
     DWORD wait;
     ULONGLONG started = GetTickCount64();
-    ULONGLONG next_notice = 15000;
+    ULONGLONG next_notice = 5000;
     while ((wait = WaitForSingleObjectEx(process.hProcess, 100, FALSE)) == WAIT_TIMEOUT)
     {
         MSG msg;
@@ -65,8 +99,8 @@ void RunBaker(fs::path const& game, fs::path const& input, bool hdr)
         auto elapsed = GetTickCount64() - started;
         if (elapsed >= next_notice)
         {
-            Msg("RenderNext lightmaps: waiting for vrad_rt (%u s)...\n", unsigned(elapsed / 1000));
-            next_notice += 15000;
+            ReportBakeProgress(log, unsigned(elapsed / 1000));
+            next_notice = elapsed + 5000;
         }
         if (elapsed > 30 * 60 * 1000)
             break;
@@ -84,7 +118,7 @@ void RunBaker(fs::path const& game, fs::path const& input, bool hdr)
         throw std::runtime_error("Cancelled, timed out or failed waiting for vrad_rt");
     if (code != 0)
         throw std::runtime_error("vrad_rt failed (" + std::to_string(code) + "), see "
-            + fs::path(input).replace_extension(".log").string());
+            + log.string());
 }
 
 struct BakeFiles
