@@ -27,16 +27,19 @@ void TaaTask::EnsureHistoryTexture(RenderTaskContext& context)
 {
     uint32_t width = context.backend_resources.scene_color_texture->GetWidth();
     uint32_t height = context.backend_resources.scene_color_texture->GetHeight();
+    gpu::ImageFormat const format = context.hdr ? gpu::ImageFormat::kRGBA16_Float : gpu::ImageFormat::kBGRA8_UNorm;
     if (history_texture_
         && history_texture_->GetWidth() == width
-        && history_texture_->GetHeight() == height)
+        && history_texture_->GetHeight() == height
+        && history_texture_->GetFormat() == format)
     {
         return;
     }
 
     context.backend.image_layouts.erase(history_texture_.get());
-    history_texture_ = device_->CreateImage(width, height, gpu::ImageFormat::kBGRA8_UNorm,
-        gpu::ImageFlags::kShaderResource | gpu::ImageFlags::kStorage | gpu::ImageFlags::kSrgbViews);
+    history_texture_ = device_->CreateImage(width, height, format, context.hdr
+        ? gpu::ImageFlags::kShaderResource | gpu::ImageFlags::kStorage
+        : gpu::ImageFlags::kShaderResource | gpu::ImageFlags::kStorage | gpu::ImageFlags::kSrgbViews);
     has_valid_history_ = false;
 }
 
@@ -51,22 +54,26 @@ void TaaTask::Execute(RenderTaskContext& context)
     gpu::ImagePtr const& history_input = has_valid_history_
         ? history_texture_
         : context.backend_resources.scene_color_texture;
+    // HDR: resolve linear color for the post-processing pass. LDR: resolve straight into the shared target.
+    gpu::ImagePtr const& output = context.hdr
+        ? context.backend_resources.hdr_color_texture
+        : context.backend_resources.color_texture;
 
     TransitionRenderImage(context.backend, context.backend_resources.scene_color_texture, gpu::ImageLayout::kShaderRead);
     TransitionRenderImage(context.backend, context.backend_resources.velocity_texture, gpu::ImageLayout::kShaderRead);
     TransitionRenderImage(context.backend, context.backend_resources.depth_texture, gpu::ImageLayout::kShaderRead);
     TransitionRenderImage(context.backend, history_input, gpu::ImageLayout::kShaderRead);
-    TransitionRenderImage(context.backend, context.backend_resources.color_texture, gpu::ImageLayout::kShaderReadWrite);
+    TransitionRenderImage(context.backend, output, gpu::ImageLayout::kShaderReadWrite);
 
     descriptor_set_->Clear();
     // Filter premultiplied history in linear light. A disabled resolve is a byte-for-byte copy.
     gpu::ImageView color_view;
-    color_view.srgb = context.taa_enabled && has_valid_history_;
+    color_view.srgb = !context.hdr && context.taa_enabled && has_valid_history_;
     descriptor_set_->BindImage(*context.backend_resources.scene_color_texture, color_view, 0);
     descriptor_set_->BindImage(*context.backend_resources.velocity_texture, 1);
     descriptor_set_->BindImage(*context.backend_resources.depth_texture, 2);
     descriptor_set_->BindImage(*history_input, color_view, 3);
-    descriptor_set_->BindImage(*context.backend_resources.color_texture, 4);
+    descriptor_set_->BindImage(*output, 4);
     descriptor_set_->BindSampler(*history_sampler_, 5);
 
     context.backend.cmd_buffer->BindPipeline(pipeline_);
@@ -76,6 +83,7 @@ void TaaTask::Execute(RenderTaskContext& context)
         VMatrix clip_reprojection;
         uint32_t taa_enabled;
         uint32_t has_history;
+        uint32_t hdr;
     } constants = {};
     if (context.clip_reprojection)
         constants.clip_reprojection = *context.clip_reprojection;
@@ -83,13 +91,14 @@ void TaaTask::Execute(RenderTaskContext& context)
         constants.clip_reprojection.Identity();
     constants.taa_enabled = context.taa_enabled ? 1u : 0u;
     constants.has_history = has_valid_history_ ? 1u : 0u;
+    constants.hdr = context.hdr ? 1u : 0u;
     context.backend.cmd_buffer->SetRootConstants(&constants, sizeof(constants));
     context.backend.cmd_buffer->Dispatch((context.viewport_width + 15) / 16, (context.viewport_height + 15) / 16, 1);
-    context.backend.cmd_buffer->StorageBarrier(context.backend_resources.color_texture);
+    context.backend.cmd_buffer->StorageBarrier(output);
 
-    TransitionRenderImage(context.backend, context.backend_resources.color_texture, gpu::ImageLayout::kCopySrc);
+    TransitionRenderImage(context.backend, output, gpu::ImageLayout::kCopySrc);
     TransitionRenderImage(context.backend, history_texture_, gpu::ImageLayout::kCopyDst);
-    context.backend.cmd_buffer->CopyImage(history_texture_, context.backend_resources.color_texture);
+    context.backend.cmd_buffer->CopyImage(history_texture_, output);
     TransitionRenderImage(context.backend, history_texture_, gpu::ImageLayout::kShaderRead);
     has_valid_history_ = context.taa_enabled;
 }

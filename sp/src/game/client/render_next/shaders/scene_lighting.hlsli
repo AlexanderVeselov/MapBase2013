@@ -23,6 +23,7 @@ cbuffer CameraCB : register(b0)
     float g_fog_depth_scale;
     uint g_sun_shadow_mode; // 0: baked sun, 1: cascaded shadow maps, 2: ray traced visibility mask
     uint g_rt_reflections;  // 1: the opaque pass reads ray traced reflections instead of the cubemaps
+    uint g_hdr_output;      // r_rendernext_hdr: write linear, unclamped color; the post-processing pass encodes it
 };
 
 StructuredBuffer<MaterialData> g_scene_materials : register(t8);

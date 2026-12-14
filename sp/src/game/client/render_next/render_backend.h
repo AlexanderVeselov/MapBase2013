@@ -30,6 +30,8 @@ struct RenderBackendResources
 {
     gpu::ImagePtr color_texture;
     gpu::ImagePtr scene_color_texture;
+    // r_rendernext_hdr: the temporally resolved linear HDR color, read by the post-processing pass.
+    gpu::ImagePtr hdr_color_texture;
     gpu::ImagePtr velocity_texture;
     gpu::ImagePtr depth_texture;
     gpu::ImagePtr shared_depth_texture;
@@ -41,7 +43,8 @@ struct RenderBackendResources
 
 void InitializeRenderBackend(char const* source_file_path, RenderBackendContext& context,
     RenderBackendResources& resources);
-bool ResizeRenderTargets(RenderBackendContext& context, RenderBackendResources& resources, uint32_t width, uint32_t height);
+bool ResizeRenderTargets(RenderBackendContext& context, RenderBackendResources& resources, uint32_t width, uint32_t height,
+    bool hdr);
 void EnsureRenderCommandBuffer(RenderBackendContext& context);
 void TransitionRenderImage(RenderBackendContext& context, gpu::ImagePtr const& image, gpu::ImageLayout desired_layout);
 void SubmitRenderCommandsAndWait(RenderBackendContext& context);

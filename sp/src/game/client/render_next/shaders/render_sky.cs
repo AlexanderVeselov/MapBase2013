@@ -16,6 +16,7 @@ struct SkyFace
 cbuffer g_RootConstants : register(b1)
 {
     SkyFace g_faces[6];
+    uint g_hdr_output; // r_rendernext_hdr: write linear, unclamped color
 };
 
 static const uint RENDER_NEXT_MAX_TEXTURES = 2048;
@@ -99,6 +100,8 @@ void main(uint3 dispatch_thread_id : SV_DispatchThreadID)
     float3 uvw = float3(ComputeFaceUv(direction, face_index), 1);
     float2 face_uv = float2(dot(face.u, uvw), dot(face.v, uvw));
     float3 rgb = g_textures[NonUniformResourceIndex(face.texture_id)].SampleLevel(g_sky_sampler, face_uv, 0).rgb;
-    rgb = LinearToSrgb(rgb * face.exposure);
+    rgb *= face.exposure;
+    if (g_hdr_output == 0)
+        rgb = LinearToSrgb(rgb);
     g_output_tex[dispatch_thread_id.xy] = float4(rgb, 1);
 }

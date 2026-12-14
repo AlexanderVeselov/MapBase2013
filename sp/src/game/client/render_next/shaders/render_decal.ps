@@ -23,6 +23,10 @@ DecalOutput main(PSInput input, bool front_face : SV_IsFrontFace)
         color = lerp(0.5f, color, saturate(base.a * material.opacity * input.modulation.a));
         if (g_fog_mode != 0 && (material.flags & MATERIAL_NO_FOG) == 0)
             color = lerp(color, 0.5f, ComputeFogFactor(input.world_position));
+        // The blend computes dst * src * 2. On the linear HDR target, scaling by (2 src)^2.2 in
+        // linear light equals the gamma-space modulation for a power-law gamma; grey stays neutral.
+        if (g_hdr_output != 0)
+            color = 0.5f * pow(2.0f * color, 2.2f);
         output.color = float4(color, 1.0f);
     }
     else

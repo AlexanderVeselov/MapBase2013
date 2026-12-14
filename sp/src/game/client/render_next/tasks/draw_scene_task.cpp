@@ -14,60 +14,11 @@ void DrawSceneTask::Initialize(gpu::DevicePtr const& device, gpu::BufferPtr cons
 {
     (void)camera_buffer;
     (void)scene;
+    device_ = device.get();
     pass_type_ = pass_type;
-
-    gpu::GraphicsPipelineDesc pipeline_desc;
-    pipeline_desc.vs_filename = "render_scene.vs";
-    pipeline_desc.ps_filename = pass_type_ == PassType::kOpaque ? "render_scene.ps" : "render_translucent.ps";
-    pipeline_desc.cull_mode = pass_type_ == PassType::kOpaque ? gpu::CullMode::kBack : gpu::CullMode::kNone;
-    pipeline_desc.color_attachment_formats = {gpu::ImageFormat::kBGRA8_UNorm, gpu::ImageFormat::kRG16_Float};
-    pipeline_desc.depth_enabled = true;
-    pipeline_desc.depth_write_enabled = pass_type_ == PassType::kOpaque;
-    pipeline_desc.depth_attachment_format = gpu::ImageFormat::kR32_Typeless;
-    if (pass_type_ == PassType::kTranslucent)
-    {
-        // Blended draws write linear color through the scene's sRGB view.
-        pipeline_desc.color_attachment_formats[0] = gpu::ImageFormat::kBGRA8_SRGB;
-        pipeline_desc.color_blend_attachments.resize(2);
-        pipeline_desc.color_blend_attachments[0].blend_enabled = true;
-        pipeline_desc.color_blend_attachments[0].src_color_blend_factor = gpu::BlendFactor::kSrcAlpha;
-        pipeline_desc.color_blend_attachments[0].dst_color_blend_factor = gpu::BlendFactor::kOneMinusSrcAlpha;
-        pipeline_desc.color_blend_attachments[0].src_alpha_blend_factor = gpu::BlendFactor::kOne;
-        pipeline_desc.color_blend_attachments[0].dst_alpha_blend_factor = gpu::BlendFactor::kOneMinusSrcAlpha;
-        pipeline_desc.color_blend_attachments[1].color_write_mask = gpu::kColorWriteNone;
-    }
-    pipeline_ = device->CreateGraphicsPipeline(pipeline_desc);
-    if (pass_type_ == PassType::kOpaque)
-    {
-        gpu::GraphicsPipelineDesc nocull_desc = pipeline_desc;
-        nocull_desc.cull_mode = gpu::CullMode::kNone;
-        nocull_pipeline_ = device->CreateGraphicsPipeline(nocull_desc);
-    }
-    if (pass_type_ == PassType::kTranslucent)
-    {
-        pipeline_desc.color_blend_attachments[0].dst_color_blend_factor = gpu::BlendFactor::kOne;
-        pipeline_desc.color_blend_attachments[0].color_write_mask = gpu::kColorWriteR | gpu::kColorWriteG | gpu::kColorWriteB;
-        additive_pipeline_ = device->CreateGraphicsPipeline(pipeline_desc);
-
-        // Overlays and decals: depth-tested against the surfaces they lie on, before translucents.
-        gpu::GraphicsPipelineDesc decal_desc = pipeline_desc;
-        decal_desc.ps_filename = "render_decal.ps";
-        decal_desc.depth_func = gpu::DepthFunc::kLessEqual;
-        // Decal fragments keep the winding of the faces they were cut from.
-        decal_desc.cull_mode = gpu::CullMode::kBack;
-        auto& decal_blend = decal_desc.color_blend_attachments[0];
-        decal_blend.src_color_blend_factor = gpu::BlendFactor::kSrcAlpha;
-        decal_blend.dst_color_blend_factor = gpu::BlendFactor::kOneMinusSrcAlpha;
-        decal_blend.color_write_mask = gpu::kColorWriteR | gpu::kColorWriteG | gpu::kColorWriteB;
-        decal_pipeline_ = device->CreateGraphicsPipeline(decal_desc);
-        decal_blend.dst_color_blend_factor = gpu::BlendFactor::kOne;
-        decal_additive_pipeline_ = device->CreateGraphicsPipeline(decal_desc);
-        decal_blend.src_color_blend_factor = gpu::BlendFactor::kDstColor;
-        decal_blend.dst_color_blend_factor = gpu::BlendFactor::kSrcColor;
-        // DecalModulate disables sRGB writes and modulates the gamma-space framebuffer.
-        decal_desc.color_attachment_formats[0] = gpu::ImageFormat::kBGRA8_UNorm;
-        decal_modulate_pipeline_ = device->CreateGraphicsPipeline(decal_desc);
-    }
+    pipelines_[0] = {};
+    pipelines_[1] = {};
+    CreatePipelines(false);
 
     gpu::SamplerDesc sampler_desc;
     sampler_desc.min_filter = gpu::SamplerFilter::kLinear;
@@ -93,7 +44,67 @@ void DrawSceneTask::Initialize(gpu::DevicePtr const& device, gpu::BufferPtr cons
     shadowmap_sampler_desc.comparison_func = gpu::SamplerComparisonFunc::kLessEqual;
     shadowmap_sampler_ = device->GetSampler(shadowmap_sampler_desc);
 
-    descriptor_set_ = pipeline_->CreateDescriptorSet();
+    descriptor_set_ = pipelines_[0].pipeline->CreateDescriptorSet();
+}
+
+void DrawSceneTask::CreatePipelines(bool hdr)
+{
+    Pipelines& pipelines = pipelines_[hdr ? 1 : 0];
+    gpu::ImageFormat const color_format = hdr ? gpu::ImageFormat::kRGBA16_Float : gpu::ImageFormat::kBGRA8_UNorm;
+
+    gpu::GraphicsPipelineDesc pipeline_desc;
+    pipeline_desc.vs_filename = "render_scene.vs";
+    pipeline_desc.ps_filename = pass_type_ == PassType::kOpaque ? "render_scene.ps" : "render_translucent.ps";
+    pipeline_desc.cull_mode = pass_type_ == PassType::kOpaque ? gpu::CullMode::kBack : gpu::CullMode::kNone;
+    pipeline_desc.color_attachment_formats = {color_format, gpu::ImageFormat::kRG16_Float};
+    pipeline_desc.depth_enabled = true;
+    pipeline_desc.depth_write_enabled = pass_type_ == PassType::kOpaque;
+    pipeline_desc.depth_attachment_format = gpu::ImageFormat::kR32_Typeless;
+    if (pass_type_ == PassType::kTranslucent)
+    {
+        // Blended draws write linear color through the scene's sRGB view (the HDR target is linear).
+        pipeline_desc.color_attachment_formats[0] = hdr ? color_format : gpu::ImageFormat::kBGRA8_SRGB;
+        pipeline_desc.color_blend_attachments.resize(2);
+        pipeline_desc.color_blend_attachments[0].blend_enabled = true;
+        pipeline_desc.color_blend_attachments[0].src_color_blend_factor = gpu::BlendFactor::kSrcAlpha;
+        pipeline_desc.color_blend_attachments[0].dst_color_blend_factor = gpu::BlendFactor::kOneMinusSrcAlpha;
+        pipeline_desc.color_blend_attachments[0].src_alpha_blend_factor = gpu::BlendFactor::kOne;
+        pipeline_desc.color_blend_attachments[0].dst_alpha_blend_factor = gpu::BlendFactor::kOneMinusSrcAlpha;
+        pipeline_desc.color_blend_attachments[1].color_write_mask = gpu::kColorWriteNone;
+    }
+    pipelines.pipeline = device_->CreateGraphicsPipeline(pipeline_desc);
+    if (pass_type_ == PassType::kOpaque)
+    {
+        gpu::GraphicsPipelineDesc nocull_desc = pipeline_desc;
+        nocull_desc.cull_mode = gpu::CullMode::kNone;
+        pipelines.nocull = device_->CreateGraphicsPipeline(nocull_desc);
+    }
+    if (pass_type_ == PassType::kTranslucent)
+    {
+        pipeline_desc.color_blend_attachments[0].dst_color_blend_factor = gpu::BlendFactor::kOne;
+        pipeline_desc.color_blend_attachments[0].color_write_mask = gpu::kColorWriteR | gpu::kColorWriteG | gpu::kColorWriteB;
+        pipelines.additive = device_->CreateGraphicsPipeline(pipeline_desc);
+
+        // Overlays and decals: depth-tested against the surfaces they lie on, before translucents.
+        gpu::GraphicsPipelineDesc decal_desc = pipeline_desc;
+        decal_desc.ps_filename = "render_decal.ps";
+        decal_desc.depth_func = gpu::DepthFunc::kLessEqual;
+        // Decal fragments keep the winding of the faces they were cut from.
+        decal_desc.cull_mode = gpu::CullMode::kBack;
+        auto& decal_blend = decal_desc.color_blend_attachments[0];
+        decal_blend.src_color_blend_factor = gpu::BlendFactor::kSrcAlpha;
+        decal_blend.dst_color_blend_factor = gpu::BlendFactor::kOneMinusSrcAlpha;
+        decal_blend.color_write_mask = gpu::kColorWriteR | gpu::kColorWriteG | gpu::kColorWriteB;
+        pipelines.decal = device_->CreateGraphicsPipeline(decal_desc);
+        decal_blend.dst_color_blend_factor = gpu::BlendFactor::kOne;
+        pipelines.decal_additive = device_->CreateGraphicsPipeline(decal_desc);
+        decal_blend.src_color_blend_factor = gpu::BlendFactor::kDstColor;
+        decal_blend.dst_color_blend_factor = gpu::BlendFactor::kSrcColor;
+        // DecalModulate disables sRGB writes and modulates the gamma-space framebuffer. On the
+        // linear HDR target the shader converts the modulation to linear light instead.
+        decal_desc.color_attachment_formats[0] = color_format;
+        pipelines.decal_modulate = device_->CreateGraphicsPipeline(decal_desc);
+    }
 }
 
 void DrawSceneTask::UpdateSceneBindings(gpu::BufferPtr const& camera_buffer, RenderScene const& scene,
@@ -166,6 +177,9 @@ void DrawSceneTask::Execute(RenderTaskContext& context)
 {
     if (context.debug_view && pass_type_ == PassType::kTranslucent)
         return;
+    Pipelines& pipelines = pipelines_[context.hdr ? 1 : 0];
+    if (!pipelines.pipeline)
+        CreatePipelines(context.hdr);
     if (pass_type_ == PassType::kOpaque && context.rt_sun_visibility
         && context.rt_sun_visibility.get() != bound_sun_visibility_)
     {
@@ -189,7 +203,7 @@ void DrawSceneTask::Execute(RenderTaskContext& context)
     {
         context.backend.cmd_buffer->SetRenderTargets(
             {context.backend_resources.scene_color_texture, context.backend_resources.velocity_texture},
-            context.backend_resources.depth_texture, srgb_color ? 1u : 0u);
+            context.backend_resources.depth_texture, srgb_color && !context.hdr ? 1u : 0u);
     };
     bool srgb_color = pass_type_ == PassType::kTranslucent;
     set_render_targets(srgb_color);
@@ -206,7 +220,7 @@ void DrawSceneTask::Execute(RenderTaskContext& context)
     }
 
     auto& commands = *context.backend.cmd_buffer;
-    commands.BindPipeline(pipeline_);
+    commands.BindPipeline(pipelines.pipeline);
     commands.BindDescriptorSet(descriptor_set_);
     commands.SetVertexBuffer(vertex_buffer, sizeof(Vertex));
     commands.SetIndexBuffer(index_buffer);
@@ -248,7 +262,7 @@ void DrawSceneTask::Execute(RenderTaskContext& context)
                 bool const nocull = (material.flags & Material::kNoCull) != 0;
                 if (nocull != nocull_bound)
                 {
-                    commands.BindPipeline(nocull ? nocull_pipeline_ : pipeline_);
+                    commands.BindPipeline(nocull ? pipelines.nocull : pipelines.pipeline);
                     commands.BindDescriptorSet(descriptor_set_);
                     nocull_bound = nocull;
                 }
@@ -286,11 +300,11 @@ void DrawSceneTask::Execute(RenderTaskContext& context)
     for (uint32_t index : decal_draws)
     {
         Material const& material = context.scene.materials[context.scene.instances[index].material_index];
-        gpu::GraphicsPipelinePtr const* wanted = (material.flags & Material::kDecalModulate) ? &decal_modulate_pipeline_
-            : material.blend == Material::kAdditive ? &decal_additive_pipeline_ : &decal_pipeline_;
+        gpu::GraphicsPipelinePtr const* wanted = (material.flags & Material::kDecalModulate) ? &pipelines.decal_modulate
+            : material.blend == Material::kAdditive ? &pipelines.decal_additive : &pipelines.decal;
         if (wanted != bound_decal_pipeline)
         {
-            bool const wants_srgb = wanted != &decal_modulate_pipeline_;
+            bool const wants_srgb = wanted != &pipelines.decal_modulate;
             if (wants_srgb != srgb_color)
             {
                 set_render_targets(wants_srgb);
@@ -309,7 +323,7 @@ void DrawSceneTask::Execute(RenderTaskContext& context)
     }
     if (bound_decal_pipeline)
     {
-        commands.BindPipeline(pipeline_);
+        commands.BindPipeline(pipelines.pipeline);
         commands.BindDescriptorSet(descriptor_set_);
     }
 
@@ -321,7 +335,7 @@ void DrawSceneTask::Execute(RenderTaskContext& context)
         bool wants_additive = context.scene.materials[context.scene.instances[draw.index].material_index].blend == Material::kAdditive;
         if (wants_additive != additive)
         {
-            commands.BindPipeline(wants_additive ? additive_pipeline_ : pipeline_);
+            commands.BindPipeline(wants_additive ? pipelines.additive : pipelines.pipeline);
             commands.BindDescriptorSet(descriptor_set_);
             additive = wants_additive;
         }

@@ -23,13 +23,23 @@ public:
     void Execute(RenderTaskContext& context) override;
 
 private:
+    struct Pipelines
+    {
+        gpu::GraphicsPipelinePtr pipeline;
+        gpu::GraphicsPipelinePtr nocull;
+        gpu::GraphicsPipelinePtr additive;
+        gpu::GraphicsPipelinePtr decal;
+        gpu::GraphicsPipelinePtr decal_additive;
+        gpu::GraphicsPipelinePtr decal_modulate;
+    };
+
+    // hdr: the RGBA16F scene target of r_rendernext_hdr, built on first use.
+    void CreatePipelines(bool hdr);
+
+private:
+    gpu::Device* device_ = nullptr;
     PassType pass_type_ = PassType::kOpaque;
-    gpu::GraphicsPipelinePtr pipeline_;
-    gpu::GraphicsPipelinePtr nocull_pipeline_;
-    gpu::GraphicsPipelinePtr additive_pipeline_;
-    gpu::GraphicsPipelinePtr decal_pipeline_;
-    gpu::GraphicsPipelinePtr decal_additive_pipeline_;
-    gpu::GraphicsPipelinePtr decal_modulate_pipeline_;
+    Pipelines pipelines_[2];
     gpu::DescriptorSetPtr descriptor_set_;
     gpu::SamplerPtr texture_sampler_;
     gpu::SamplerPtr lightmap_sampler_;

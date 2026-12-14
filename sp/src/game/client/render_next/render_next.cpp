@@ -14,6 +14,7 @@
 #include "tasks/rt_task.h"
 #include "tasks/draw_scene_task.h"
 #include "tasks/taa_task.h"
+#include "tasks/post_process_task.h"
 #include "tasks/copy_depth_task.h"
 #include "dx9_interop.h"
 #include "mathlib/vmatrix.h"
@@ -47,6 +48,9 @@ static ConVar r_rendernext_rt_reflections("r_rendernext_rt_reflections", "0", FC
     true, 0.0f, true, 2.0f);
 ConVar r_rendernext("r_rendernext", "1", 0,
     "Use RenderNext for the main view. Set to 0 to compare against the original Source renderer.");
+static ConVar r_rendernext_hdr("r_rendernext_hdr", "0", FCVAR_ARCHIVE,
+    "RenderNext: render into a linear 16-bit float target and encode it in a post-processing pass "
+    "(the new post-processing pipeline). 0 = 8-bit sRGB scene target, as Source.", true, 0.0f, true, 1.0f);
 static ConVar r_rendernext_taa("r_rendernext_taa", "1", FCVAR_ARCHIVE,
     "Enable RenderNext temporal anti-aliasing (sub-pixel projection jitter and history resolve).", true, 0.0f, true, 1.0f);
 
@@ -139,6 +143,7 @@ private:
     DrawSceneTask draw_opaque_scene_task_;
     DrawSceneTask draw_translucent_scene_task_;
     TaaTask taa_task_;
+    PostProcessTask post_process_task_;
     CopyDepthTask copy_depth_task_;
     RenderScene scene_;
     SourceTextureManager texture_manager_;
@@ -160,6 +165,7 @@ private:
     int debug_view_ = 0;
     int debug_frame_ = -1;
     bool taa_enabled_ = false;
+    bool hdr_ = false;
     Vector2D tan_half_fov_;
     Vector camera_origin_;
     Vector camera_forward_;
@@ -255,6 +261,7 @@ void RenderImpl::Initialize()
     draw_opaque_scene_task_.Initialize(backend_.device, backend_resources_.camera_buffer, scene_, DrawSceneTask::PassType::kOpaque);
     draw_translucent_scene_task_.Initialize(backend_.device, backend_resources_.camera_buffer, scene_, DrawSceneTask::PassType::kTranslucent);
     taa_task_.Initialize(backend_.device);
+    post_process_task_.Initialize(backend_.device);
     copy_depth_task_.Initialize(backend_.device);
     UploadSkyboxTextures();
     SubmitRenderCommandsAndWait(backend_);
@@ -270,6 +277,7 @@ void RenderImpl::Initialize()
     render_graph_.AddTask(draw_opaque_scene_task_);
     render_graph_.AddTask(draw_translucent_scene_task_);
     render_graph_.AddTask(taa_task_);
+    render_graph_.AddTask(post_process_task_);
     render_graph_.AddTask(copy_depth_task_);
 }
 
@@ -308,8 +316,9 @@ bool RenderImpl::RenderView(CViewSetup const& view_setup, float fog_max_density,
             return false;
         }
 
+        hdr_ = r_rendernext_hdr.GetBool();
         if (ResizeRenderTargets(backend_, backend_resources_, backend_resources_.color_texture->GetWidth(),
-            backend_resources_.color_texture->GetHeight()))
+            backend_resources_.color_texture->GetHeight(), hdr_))
         {
             has_previous_view_projection_ = false;
             taa_task_.ResetHistory(backend_);
@@ -570,7 +579,8 @@ void RenderImpl::PrepareFrame(CViewSetup const& view_setup, float fog_max_densit
         float fog_depth_scale;
         uint32_t sun_shadow_mode;
         uint32_t rt_reflections;
-        uint32_t padding[2];
+        uint32_t hdr_output;
+        uint32_t padding;
     };
 
     viewport_width_ = backend_resources_.color_texture->GetWidth();
@@ -623,6 +633,7 @@ void RenderImpl::PrepareFrame(CViewSetup const& view_setup, float fog_max_densit
     camera_frame_data.rt_reflections = !rt_reflections_ ? 0u
         : r_rendernext_rt_reflections_debug.GetInt() != 0 ? 3u
         : static_cast<uint32_t>(r_rendernext_rt_reflections.GetInt());
+    camera_frame_data.hdr_output = hdr_ ? 1u : 0u;
     CMatRenderContextPtr render_context(materials);
     camera_frame_data.fog_mode = render_context->GetFogMode();
     render_context->GetFogDistances(&camera_frame_data.fog_start, &camera_frame_data.fog_end, &camera_frame_data.fog_z);
@@ -671,6 +682,7 @@ void RenderImpl::DrawScene(bool preserve_background)
     task_context.debug_view = debug_view_ != 0;
     task_context.rt_sun_shadows = rt_sun_shadows_;
     task_context.rt_reflections = rt_reflections_;
+    task_context.hdr = hdr_;
     render_graph_.Execute(task_context);
 }
 

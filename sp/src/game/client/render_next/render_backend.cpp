@@ -58,18 +58,32 @@ void InitializeRenderBackend(char const* source_file_path, RenderBackendContext&
         gpu::BufferFlags::kConstant);
 }
 
-bool ResizeRenderTargets(RenderBackendContext& context, RenderBackendResources& resources, uint32_t width, uint32_t height)
+bool ResizeRenderTargets(RenderBackendContext& context, RenderBackendResources& resources, uint32_t width, uint32_t height,
+    bool hdr)
 {
     if (resources.scene_color_texture && resources.scene_color_texture->GetWidth() == width
-        && resources.scene_color_texture->GetHeight() == height)
+        && resources.scene_color_texture->GetHeight() == height && (resources.hdr_color_texture != nullptr) == hdr)
         return false;
 
     context.image_layouts.erase(resources.scene_color_texture.get());
+    context.image_layouts.erase(resources.hdr_color_texture.get());
     context.image_layouts.erase(resources.velocity_texture.get());
     context.image_layouts.erase(resources.depth_texture.get());
-    resources.scene_color_texture = context.device->CreateImage(width, height, gpu::ImageFormat::kBGRA8_UNorm,
-        gpu::ImageFlags::kShaderResource | gpu::ImageFlags::kRenderTarget | gpu::ImageFlags::kStorage
-            | gpu::ImageFlags::kSrgbViews);
+    resources.hdr_color_texture.reset();
+    if (hdr)
+    {
+        // Linear, pre-exposed scene color; blending is linear without sRGB views.
+        resources.scene_color_texture = context.device->CreateImage(width, height, gpu::ImageFormat::kRGBA16_Float,
+            gpu::ImageFlags::kShaderResource | gpu::ImageFlags::kRenderTarget | gpu::ImageFlags::kStorage);
+        resources.hdr_color_texture = context.device->CreateImage(width, height, gpu::ImageFormat::kRGBA16_Float,
+            gpu::ImageFlags::kShaderResource | gpu::ImageFlags::kStorage);
+    }
+    else
+    {
+        resources.scene_color_texture = context.device->CreateImage(width, height, gpu::ImageFormat::kBGRA8_UNorm,
+            gpu::ImageFlags::kShaderResource | gpu::ImageFlags::kRenderTarget | gpu::ImageFlags::kStorage
+                | gpu::ImageFlags::kSrgbViews);
+    }
     resources.velocity_texture = context.device->CreateImage(width, height, gpu::ImageFormat::kRG16_Float,
         gpu::ImageFlags::kShaderResource | gpu::ImageFlags::kRenderTarget);
     resources.depth_texture = context.device->CreateImage(width, height, gpu::ImageFormat::kR32_Typeless,

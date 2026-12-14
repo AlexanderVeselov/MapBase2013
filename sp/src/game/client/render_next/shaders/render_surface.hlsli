@@ -409,6 +409,12 @@ float UnderwaterFraction(float eye_z, float surface_z, float water_z)
         : (surface_z < water_z ? 1.0f : 0.0f);
 }
 
+// The 8-bit scene target stores sRGB; the HDR target stores linear, pre-exposed color.
+float3 EncodeSceneColor(float3 color)
+{
+    return g_hdr_output != 0 ? color : LinearToSrgb(color);
+}
+
 float ComputeFogFactor(float3 world_position)
 {
     float inv_range = rcp(max(g_fog_end - g_fog_start, 1e-5f));
@@ -714,9 +720,9 @@ float4 ShadeSurface(PSInput input, bool translucent_pass, bool front_face)
     if (s_reflection_hit)
         return float4(color, 1.0f);
     if (g_rt_reflections == 3 && s_opaque_pixel)
-        return float4(LinearToSrgb(g_rt_reflection.Load(int3(s_pixel, 0)).rgb), 1);
+        return float4(EncodeSceneColor(g_rt_reflection.Load(int3(s_pixel, 0)).rgb), 1);
     if (g_rt_reflections == 2 && s_opaque_pixel)
-        return float4(LinearToSrgb(s_envmap_active ? (s_traced_reflection.a > 0.0f
+        return float4(EncodeSceneColor(s_envmap_active ? (s_traced_reflection.a > 0.0f
             ? s_traced_reflection.rgb : float3(0.25f, 0.0f, 0.25f)) : 0.0f), 1);
     color *= g_linear_tone_scale;
     if (g_fog_mode != 0 && (material.flags & MATERIAL_NO_FOG) == 0)
@@ -724,5 +730,6 @@ float4 ShadeSurface(PSInput input, bool translucent_pass, bool front_face)
     float out_alpha = (material.flags & MATERIAL_OPAQUE_ALPHA) != 0 ? 1.0f : alpha * input.modulation.a;
     // Blended passes render through the sRGB view so blending happens in linear space, as Source's
     // sRGB writes do on DX10-class hardware (CHardwareConfig::UsesSRGBCorrectBlending).
-    return float4(translucent_pass ? color : LinearToSrgb(color), out_alpha);
+    // The HDR target stores linear color for every pass.
+    return float4(translucent_pass ? color : EncodeSceneColor(color), out_alpha);
 }

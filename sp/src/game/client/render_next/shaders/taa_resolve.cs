@@ -13,6 +13,7 @@ cbuffer g_RootConstants : register(b1)
     float4x4 g_clip_reprojection;
     uint g_taa_enabled;
     uint g_has_history;
+    uint g_hdr_output; // 1: linear HDR in and out (r_rendernext_hdr)
 };
 
 static const float kHistoryWeight = 0.9f;
@@ -123,5 +124,5 @@ void main(uint3 dispatch_thread_id : SV_DispatchThreadID)
             kHistoryWeight));
     }
 
-    g_output_color[dispatch_thread_id.xy] = float4(LinearToSrgb(resolved.rgb), resolved.a);
+    g_output_color[dispatch_thread_id.xy] = g_hdr_output != 0 ? resolved : float4(LinearToSrgb(resolved.rgb), resolved.a);
 }

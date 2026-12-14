@@ -22,6 +22,8 @@ struct RenderTaskContext
     VMatrix const* clip_reprojection = nullptr; // current clip -> previous clip, row-vector convention
     Vector2D jitter_ndc = Vector2D(0.0f, 0.0f);
     bool taa_enabled = false;
+    // r_rendernext_hdr: scene color is linear RGBA16F and PostProcessTask writes the shared 8-bit target.
+    bool hdr = false;
     bool debug_view = false;
     // r_dynamic_shadows 2: RayTracingTask traces the sun; the opaque pass reads its visibility.
     bool rt_sun_shadows = false;

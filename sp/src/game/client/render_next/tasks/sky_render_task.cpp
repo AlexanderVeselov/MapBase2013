@@ -53,10 +53,14 @@ void SkyRenderTask::Execute(RenderTaskContext& context)
     descriptor_set_->BindImage(*context.backend_resources.scene_color_texture, 6);
     context.backend.cmd_buffer->BindPipeline(pipeline_);
     context.backend.cmd_buffer->BindDescriptorSet(descriptor_set_);
-    auto faces = context.scene.sky_faces;
-    for (auto& face : faces)
+    struct SkyConstants
+    {
+        decltype(context.scene.sky_faces) faces;
+        uint32_t hdr;
+    } constants = {context.scene.sky_faces, context.hdr ? 1u : 0u};
+    for (auto& face : constants.faces)
         face.exposure = context.scene.sky_exposure;
-    context.backend.cmd_buffer->SetRootConstants(faces.data(), sizeof(faces));
+    context.backend.cmd_buffer->SetRootConstants(&constants, sizeof(constants));
     context.backend.cmd_buffer->Dispatch((context.viewport_width + 15) / 16, (context.viewport_height + 15) / 16, 1);
     context.backend.cmd_buffer->StorageBarrier(context.backend_resources.scene_color_texture);
 }
