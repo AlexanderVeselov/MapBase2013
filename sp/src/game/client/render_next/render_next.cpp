@@ -52,6 +52,8 @@ ConVar r_rendernext("r_rendernext", "1", 0,
 static ConVar r_rendernext_hdr("r_rendernext_hdr", "0", FCVAR_ARCHIVE,
     "RenderNext: render into a linear 16-bit float target and encode it in a post-processing pass "
     "(the new post-processing pipeline). 0 = 8-bit sRGB scene target, as Source.", true, 0.0f, true, 1.0f);
+float GetSourceBloomAmount(); // viewpostprocess.cpp
+
 static ConVar r_rendernext_autoexposure("r_rendernext_autoexposure", "2", FCVAR_ARCHIVE,
     "RenderNext with r_rendernext_hdr 1 and mat_hdr_level 2: meter auto exposure on the HDR scene color. "
     "0 = Source's histogram of the 8-bit framebuffer, 1 = Source's algorithm on the HDR color, "
@@ -134,6 +136,7 @@ public:
     bool RenderView(CViewSetup const& view_setup, float fog_max_density, bool flashlight_on, bool preserve_background, CClientRenderablesList const* renderables) override;
     AutoExposure UpdateAutoExposure(float min_exposure, float max_exposure, float current_exposure,
         float* value) override;
+    bool DrawsBloom() const override { return bloom_frame_ == gpGlobals->framecount; }
 
     bool DrawsEntity(IClientRenderable const* renderable) const override
     {
@@ -199,6 +202,8 @@ private:
     double exposure_print_time_ = 0.0;
     double exposure_update_time_ = 0.0;
     int exposure_adapted_frame_ = -1;
+    bool bloom_enabled_ = false;
+    int bloom_frame_ = -1;
     float adapted_exposure_ = 1.0f;
     Vector2D tan_half_fov_;
     Vector camera_origin_;
@@ -386,6 +391,8 @@ bool RenderImpl::RenderView(CViewSetup const& view_setup, float fog_max_density,
         debug_view_ = view;
         taa_enabled_ = r_rendernext_taa.GetBool() && !debug_view_;
         static ConVarRef mat_dynamic_tonemapping("mat_dynamic_tonemapping");
+        static ConVarRef r_rendernext_bloom("r_rendernext_bloom");
+        bloom_enabled_ = hdr_ && !debug_view_ && r_rendernext_bloom.GetBool();
         auto_exposure_ = hdr_ && !debug_view_
             && mat_dynamic_tonemapping.IsValid() && mat_dynamic_tonemapping.GetBool()
             && g_pMaterialSystemHardwareConfig->GetHDRType() == HDR_TYPE_INTEGER
@@ -795,6 +802,8 @@ void RenderImpl::DrawScene(bool preserve_background)
     task_context.hdr = hdr_;
     task_context.auto_exposure = auto_exposure_;
     task_context.exposure = frame_exposure_;
+    task_context.bloom_enabled = bloom_enabled_;
+    task_context.bloom_amount = GetSourceBloomAmount();
     render_graph_.Execute(task_context);
 }
 
@@ -807,6 +816,7 @@ void RenderImpl::FinalizeFrame(bool preserve_background)
         TransitionRenderImage(backend_, backend_resources_.background_texture, gpu::ImageLayout::kUndefined);
     SubmitRenderCommandsAndWait(backend_);
     exposure_frame_ = auto_exposure_task_.Resolve(&exposure_measurement_) ? gpGlobals->framecount : -1;
+    bloom_frame_ = bloom_enabled_ ? gpGlobals->framecount : -1;
     previous_view_projection_matrix_ = current_view_projection_matrix_;
     has_previous_view_projection_ = true;
     CompositeDX9Frame(preserve_background);

@@ -28,6 +28,9 @@ struct RenderTaskContext
     // was rendered with, which AutoExposureTask removes to meter scene luminance.
     uint32_t auto_exposure = 0;
     float exposure = 1.0f;
+    // r_rendernext_bloom: PostProcessTask blooms the HDR color, scaled by Source's bloom amount.
+    bool bloom_enabled = false;
+    float bloom_amount = 0.0f;
     bool debug_view = false;
     // r_dynamic_shadows 2: RayTracingTask traces the sun; the opaque pass reads its visibility.
     bool rt_sun_shadows = false;

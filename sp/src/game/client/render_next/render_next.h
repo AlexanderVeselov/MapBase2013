@@ -16,6 +16,9 @@ public:
     virtual bool DrawsEntity(IClientRenderable const* renderable) const = 0;
     virtual void ReloadPipelines() = 0;
     virtual void PresentDebugView() {}
+    // True when this frame's RenderNext post-processing applied bloom, so Source must not.
+    virtual bool DrawsBloom() const { return false; }
+
     enum class AutoExposure
     {
         kNone,        // Source measures the frame itself

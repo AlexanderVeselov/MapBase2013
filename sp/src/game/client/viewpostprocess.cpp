@@ -1638,6 +1638,13 @@ static float GetBloomAmount( void )
 	return flBloomAmount;
 }
 
+// The bloom amount of the last post-processed frame, for RenderNext's own bloom.
+static float s_flLastBloomAmount = 0.0f;
+float GetSourceBloomAmount()
+{
+	return s_flLastBloomAmount;
+}
+
 // Control for dumping render targets to files for debugging
 static ConVar mat_dump_rts( "mat_dump_rts", "0" );
 static int s_nRTIndex = 0;
@@ -2462,6 +2469,7 @@ void DoEnginePostProcessing( int x, int y, int w, int h, bool bFlashlightIsOn, b
 	}
 
 	float flBloomScale = GetBloomAmount();
+	s_flLastBloomAmount = flBloomScale;
 
 	HDRType_t hdrType = g_pMaterialSystemHardwareConfig->GetHDRType();
 
@@ -2539,7 +2547,8 @@ void DoEnginePostProcessing( int x, int y, int w, int h, bool bFlashlightIsOn, b
 
 			// bloom, software-AA and colour-correction (applied in 1 pass, after generation of the bloom texture)
 			bool  bPerformSoftwareAA	= IsX360() && ( engine->GetDXSupportLevel() >= 90 ) && ( flAAStrength != 0.0f );
-			bool  bPerformBloom			= true; //!bPostVGui && ( flBloomScale > 0.0f ) && ( engine->GetDXSupportLevel() >= 90 );
+			// RenderNext blooms its HDR scene color before tone mapping.
+			bool  bPerformBloom			= !GetRenderNextInstance()->DrawsBloom(); //!bPostVGui && ( flBloomScale > 0.0f ) && ( engine->GetDXSupportLevel() >= 90 );
 			bool  bPerformColCorrect	= !bPostVGui && 
 										  ( g_pMaterialSystemHardwareConfig->GetDXSupportLevel() >= 90) &&
 										  ( g_pMaterialSystemHardwareConfig->GetHDRType() != HDR_TYPE_FLOAT ) &&
