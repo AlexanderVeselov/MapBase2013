@@ -55,7 +55,9 @@ void DrawSceneTask::CreatePipelines(bool hdr)
     gpu::GraphicsPipelineDesc pipeline_desc;
     pipeline_desc.vs_filename = "render_scene.vs";
     pipeline_desc.ps_filename = pass_type_ == PassType::kOpaque ? "render_scene.ps" : "render_translucent.ps";
-    pipeline_desc.cull_mode = pass_type_ == PassType::kOpaque ? gpu::CullMode::kBack : gpu::CullMode::kNone;
+    // Source culls back faces of blended surfaces too, unless the material is $nocull: the
+    // translucent stair brushes of d1_canals_01 otherwise blend their undersides over the treads.
+    pipeline_desc.cull_mode = gpu::CullMode::kBack;
     pipeline_desc.color_attachment_formats = {color_format, gpu::ImageFormat::kRG16_Float};
     pipeline_desc.depth_enabled = true;
     pipeline_desc.depth_write_enabled = pass_type_ == PassType::kOpaque;
@@ -73,17 +75,17 @@ void DrawSceneTask::CreatePipelines(bool hdr)
         pipeline_desc.color_blend_attachments[1].color_write_mask = gpu::kColorWriteNone;
     }
     pipelines.pipeline = device_->CreateGraphicsPipeline(pipeline_desc);
-    if (pass_type_ == PassType::kOpaque)
-    {
-        gpu::GraphicsPipelineDesc nocull_desc = pipeline_desc;
-        nocull_desc.cull_mode = gpu::CullMode::kNone;
-        pipelines.nocull = device_->CreateGraphicsPipeline(nocull_desc);
-    }
+    gpu::GraphicsPipelineDesc nocull_desc = pipeline_desc;
+    nocull_desc.cull_mode = gpu::CullMode::kNone;
+    pipelines.nocull = device_->CreateGraphicsPipeline(nocull_desc);
     if (pass_type_ == PassType::kTranslucent)
     {
         pipeline_desc.color_blend_attachments[0].dst_color_blend_factor = gpu::BlendFactor::kOne;
         pipeline_desc.color_blend_attachments[0].color_write_mask = gpu::kColorWriteR | gpu::kColorWriteG | gpu::kColorWriteB;
         pipelines.additive = device_->CreateGraphicsPipeline(pipeline_desc);
+        nocull_desc = pipeline_desc;
+        nocull_desc.cull_mode = gpu::CullMode::kNone;
+        pipelines.additive_nocull = device_->CreateGraphicsPipeline(nocull_desc);
 
         // Overlays and decals: depth-tested against the surfaces they lie on, before translucents.
         gpu::GraphicsPipelineDesc decal_desc = pipeline_desc;
@@ -333,15 +335,19 @@ void DrawSceneTask::Execute(RenderTaskContext& context)
 
     std::stable_sort(transparent_draws.begin(), transparent_draws.end(),
         [](TransparentDraw const& a, TransparentDraw const& b) { return a.depth > b.depth; });
-    bool additive = false;
+    gpu::GraphicsPipelinePtr const* bound = &pipelines.pipeline;
     for (auto const& draw : transparent_draws)
     {
-        bool wants_additive = context.scene.materials[context.scene.instances[draw.index].material_index].blend == Material::kAdditive;
-        if (wants_additive != additive)
+        Material const& material = context.scene.materials[context.scene.instances[draw.index].material_index];
+        bool const nocull = (material.flags & Material::kNoCull) != 0;
+        gpu::GraphicsPipelinePtr const* wanted = material.blend == Material::kAdditive
+            ? (nocull ? &pipelines.additive_nocull : &pipelines.additive)
+            : (nocull ? &pipelines.nocull : &pipelines.pipeline);
+        if (wanted != bound)
         {
-            commands.BindPipeline(wants_additive ? pipelines.additive : pipelines.pipeline);
+            commands.BindPipeline(*wanted);
             commands.BindDescriptorSet(descriptor_set_);
-            additive = wants_additive;
+            bound = wanted;
         }
         draw_instance(draw.index);
     }

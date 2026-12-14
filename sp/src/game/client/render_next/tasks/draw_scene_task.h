@@ -28,6 +28,7 @@ private:
         gpu::GraphicsPipelinePtr pipeline;
         gpu::GraphicsPipelinePtr nocull;
         gpu::GraphicsPipelinePtr additive;
+        gpu::GraphicsPipelinePtr additive_nocull;
         gpu::GraphicsPipelinePtr decal;
         gpu::GraphicsPipelinePtr decal_additive;
         gpu::GraphicsPipelinePtr decal_modulate;

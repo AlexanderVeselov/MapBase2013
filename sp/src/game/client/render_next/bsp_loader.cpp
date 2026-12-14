@@ -1314,7 +1314,10 @@ struct BspGeometryBuilder
         BuildModelGeometry(bsp.models[0], true, [&](uint32_t first_vertex, uint32_t first_index, uint32_t index_count, uint32_t material_index, uint32_t lightmap_index)
         {
             uint32_t id = AddRenderInstance(scene.instances, first_vertex, first_index, index_count, material_index, 0, lightmap_index);
-            if (scene.materials[material_index].alpha_test) return;
+            // VBSP gives $translucent brushes window contents, which VRAD lets light through
+            // (MASK_OPAQUE): they stay out of the depth batch like alpha-tested faces.
+            if (scene.materials[material_index].alpha_test || scene.materials[material_index].blend != Material::kOpaque)
+                return;
             scene.instances.Data()[id].is_visible = RenderInstance::kColorOnly;
             opaque_material = material_index;
             for (uint32_t j = 0; j < index_count; ++j)
