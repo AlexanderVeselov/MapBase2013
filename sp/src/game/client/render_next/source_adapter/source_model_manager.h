@@ -29,6 +29,12 @@ public:
         std::unordered_map<gpu::Image*, gpu::ImageLayout>& image_layouts, SourceTextureManager& texture_manager,
         SourceMaterialManager& material_manager, float const* modulation = nullptr, StaticPropInstance const* prop = nullptr);
 
+    // Load the geometry and textures of every studio model in the precache table,
+    // as Source does at level load, so entities that spawn later do not hitch.
+    void PreloadPrecachedModels(RenderScene& io_scene, gpu::DevicePtr const& device, gpu::CommandBuffer& cmd_buffer,
+        std::unordered_map<gpu::Image*, gpu::ImageLayout>& image_layouts, SourceTextureManager& texture_manager,
+        SourceMaterialManager& material_manager);
+
 private:
     struct ModelMeshRange
     {

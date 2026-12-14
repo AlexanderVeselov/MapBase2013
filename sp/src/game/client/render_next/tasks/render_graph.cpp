@@ -1,5 +1,6 @@
 #include "cbase.h"
 #include "render_graph.h"
+#include "../frame_timing.h"
 
 void RenderGraph::Reset()
 {
@@ -20,6 +21,7 @@ void RenderGraph::Execute(RenderTaskContext& context) const
             continue;
         }
 
+        frame_timing::Scope timing(task->GetName());
         task->Execute(context);
     }
 }

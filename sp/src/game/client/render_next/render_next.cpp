@@ -38,6 +38,8 @@
 #include <exception>
 #include <memory>
 #include <string>
+#include <vector>
+#include "frame_timing.h"
 
 ConVar r_dynamic_shadows("r_dynamic_shadows", "0", FCVAR_ARCHIVE,
     "RenderNext: dynamic sun and local shadows (r_dynamic_shadows_local). Sun mode: "
@@ -86,6 +88,56 @@ static ConVar r_rendernext_exposure_dark_adaptation("r_rendernext_exposure_dark_
 static ConVar r_rendernext_exposure_debug("r_rendernext_exposure_debug", "0", 0,
     "RenderNext auto exposure: 1 = show the metering on screen, 2 = also print it to the console once a second.",
     true, 0.0f, true, 2.0f);
+static ConVar r_rendernext_hitch_ms("r_rendernext_hitch_ms", "0", 0,
+    "Report frames longer than this many milliseconds with the CPU time of each RenderNext section (0: off).");
+
+namespace frame_timing
+{
+namespace
+{
+std::vector<std::pair<char const*, double>> g_sections;
+double g_frame_start = 0;
+}
+bool Enabled() { return r_rendernext_hitch_ms.GetFloat() > 0; }
+void Add(char const* section, double seconds)
+{
+    if (Enabled())
+        g_sections.emplace_back(section, seconds);
+}
+Scope::Scope(char const* name) : section(name), start(Enabled() ? Plat_FloatTime() : 0) {}
+Scope::~Scope()
+{
+    if (start > 0)
+        Add(section, Plat_FloatTime() - start);
+}
+
+// Called at the start of each RenderNext view: reports the previous frame.
+void BeginFrame()
+{
+    double now = Plat_FloatTime();
+    float threshold = r_rendernext_hitch_ms.GetFloat();
+    if (threshold > 0 && g_frame_start > 0 && (now - g_frame_start) * 1000 > threshold)
+    {
+        double inside = 0;
+        std::string text;
+        char buffer[96];
+        for (auto const& [name, seconds] : g_sections)
+        {
+            if (seconds * 1000 < .5)
+                continue;
+            Q_snprintf(buffer, sizeof(buffer), " %s %.1f", name, seconds * 1000);
+            text += buffer;
+        }
+        for (auto const& [name, seconds] : g_sections)
+            if (name[0] == '#') inside += seconds;
+        Msg("RenderNext hitch: frame %d, %.1f ms (RenderView %.1f ms):%s\n", gpGlobals->framecount,
+            (now - g_frame_start) * 1000, inside * 1000, text.c_str());
+    }
+    g_sections.clear();
+    g_frame_start = now;
+}
+}
+
 static ConVar r_rendernext_taa("r_rendernext_taa", "1", FCVAR_ARCHIVE,
     "Enable RenderNext temporal anti-aliasing (sub-pixel projection jitter and history resolve).", true, 0.0f, true, 1.0f);
 
@@ -364,6 +416,8 @@ bool RenderImpl::RenderView(CViewSetup const& view_setup, float fog_max_density,
         return false;
     }
 
+    frame_timing::BeginFrame();
+    frame_timing::Scope frame_scope("#RenderView");
     try
     {
         // HDR: the native 3D skybox becomes part of the scene color, so exposure, TAA and the
@@ -393,10 +447,10 @@ bool RenderImpl::RenderView(CViewSetup const& view_setup, float fog_max_density,
             has_previous_view_projection_ = false;
         }
         bool first_frame = !has_previous_view_projection_;
-        RefreshShadowmaps();
+        { frame_timing::Scope t("RefreshShadowmaps"); RefreshShadowmaps(); }
         UpdateLightStyles();
         UpdateDynamicLights();
-        UpdateRenderableEntities(renderables);
+        { frame_timing::Scope t("Entities"); UpdateRenderableEntities(renderables); }
         rt_sun_shadows_ = shadowmaps_enabled_ && r_dynamic_shadows.GetInt() == 2 && ray_tracing_task_.IsAvailable();
         rt_reflections_ = r_rendernext_rt_reflections.GetBool() && ray_tracing_task_.IsAvailable();
         static ConVarRef debug("r_rendernext_rt_reflections_debug");
@@ -413,9 +467,9 @@ bool RenderImpl::RenderView(CViewSetup const& view_setup, float fog_max_density,
             && mat_dynamic_tonemapping.IsValid() && mat_dynamic_tonemapping.GetBool()
             && g_pMaterialSystemHardwareConfig->GetHDRType() == HDR_TYPE_INTEGER
             ? static_cast<uint32_t>(r_rendernext_autoexposure.GetInt()) : 0u;
-        PrepareFrame(view_setup, fog_max_density);
+        { frame_timing::Scope t("PrepareFrame"); PrepareFrame(view_setup, fog_max_density); }
         DrawScene(preserve_background);
-        FinalizeFrame(preserve_background);
+        { frame_timing::Scope t("Finalize+GPU wait"); FinalizeFrame(preserve_background); }
         debug_frame_ = debug_view_ ? gpGlobals->framecount : -1;
         ClearSharedTargets();
         if (first_frame)
@@ -869,10 +923,17 @@ void RenderImpl::UpdateRenderableEntities(CClientRenderablesList const* renderab
     uint32_t texture_count_before_update = texture_manager_.GetTextureCount();
     if (!has_previous_view_projection_)
         scene_.motion_history = {};
-    engine_adapter_.UpdateRenderableEntities(scene_, renderables, backend_.device, *backend_.cmd_buffer,
-        backend_.image_layouts, texture_manager_, material_manager_);
-    material_manager_.UpdateAnimatedTextures(backend_.device, *backend_.cmd_buffer, backend_.image_layouts,
-        scene_, texture_manager_);
+    {
+        frame_timing::Scope t("Adapter");
+        engine_adapter_.UpdateRenderableEntities(scene_, renderables, backend_.device, *backend_.cmd_buffer,
+            backend_.image_layouts, texture_manager_, material_manager_);
+    }
+    {
+        frame_timing::Scope t("AnimatedTextures");
+        material_manager_.UpdateAnimatedTextures(backend_.device, *backend_.cmd_buffer, backend_.image_layouts,
+            scene_, texture_manager_);
+    }
+    frame_timing::Scope sync_scope("Sync");
     scene_.transforms.Sync(backend_.device, *backend_.cmd_buffer);
     scene_.prev_transforms.Sync(backend_.device, *backend_.cmd_buffer);
     scene_.prev_bones.Sync(backend_.device, *backend_.cmd_buffer);
@@ -888,6 +949,7 @@ void RenderImpl::UpdateRenderableEntities(CClientRenderablesList const* renderab
     bool buffers_grew = previous_buffer_sizes != draw_buffer_sizes();
     if (buffers_grew || texture_count_after_update != texture_count_before_update || texture_count_after_update != bound_texture_count_)
     {
+        frame_timing::Scope t("Rebind");
         UpdateDrawBindings();
         sky_render_task_.UpdateBindings(backend_resources_, scene_, texture_manager_);
         bound_texture_count_ = texture_count_after_update;

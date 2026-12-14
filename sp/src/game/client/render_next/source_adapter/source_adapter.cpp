@@ -144,6 +144,8 @@ void SourceAdapter::BuildWorldScene(char const* level_name, RenderScene& out_sce
     decal_manager_.BuildWorld(std::move(decal_data), out_scene, device, cmd_buffer, image_layouts, texture_manager,
         material_manager);
     light_adapter_.LoadWorldLights(resolved_level_name, out_scene);
+    model_manager_.PreloadPrecachedModels(out_scene, device, cmd_buffer, image_layouts, texture_manager,
+        material_manager);
     out_scene.world_instance_count = out_scene.instances.Size();
     for (auto const& light : out_scene.lightmap_atlas.local_sources)
         out_scene.local_ids.emplace(std::make_tuple(light.origin.x, light.origin.y, light.origin.z, int(light.type)), light.id);

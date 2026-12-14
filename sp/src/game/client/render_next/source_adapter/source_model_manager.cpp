@@ -1,9 +1,12 @@
 #include "cbase.h"
+#include "../frame_timing.h"
 #include "source_model_manager.h"
 
 #include "bone_setup.h"
 #include "datacache/imdlcache.h"
 #include "engine/ivmodelinfo.h"
+#include "qlimits.h"
+#include "model_types.h"
 #include "istudiorender.h"
 #include "filesystem.h"
 #include "gamebspfile.h"
@@ -778,6 +781,31 @@ bool SourceModelManager::AppendLoadedModelGeometry(char const* model_name, int s
     return !out_cached_instances.empty();
 }
 
+void SourceModelManager::PreloadPrecachedModels(RenderScene& io_scene, gpu::DevicePtr const& device,
+    gpu::CommandBuffer& cmd_buffer, std::unordered_map<gpu::Image*, gpu::ImageLayout>& image_layouts,
+    SourceTextureManager& texture_manager, SourceMaterialManager& material_manager)
+{
+    double const start = Plat_FloatTime();
+    int loaded = 0;
+    for (int index = 1; index < MAX_MODELS; ++index)
+    {
+        model_t const* model = modelinfo->GetModel(index);
+        if (!model || modelinfo->GetModelType(model) != mod_studio)
+            continue;
+        char const* model_name = modelinfo->GetModelName(model);
+        std::string model_key = BuildModelCacheKey(model_name, 0);
+        if (model_instances_by_key_.count(model_key))
+            continue;
+        std::vector<ModelMeshRange> cached_instances;
+        if (!AppendLoadedModelGeometry(model_name, 0, io_scene, device, cmd_buffer, image_layouts,
+                texture_manager, material_manager, cached_instances))
+            continue;
+        model_instances_by_key_.emplace(std::move(model_key), std::move(cached_instances));
+        ++loaded;
+    }
+    DevMsg("RenderNext: preloaded %d precached models in %.2f s.\n", loaded, Plat_FloatTime() - start);
+}
+
 bool SourceModelManager::LoadModel(char const* model_name, int skin, int body, matrix3x4_t const& model_to_world,
     Vector const* lighting_origin, RenderScene& io_scene, uint32_t bone_offset, uint32_t bone_count,
     gpu::DevicePtr const& device, gpu::CommandBuffer& cmd_buffer,
@@ -793,11 +821,16 @@ bool SourceModelManager::LoadModel(char const* model_name, int skin, int body, m
     }
 
     std::vector<ModelMeshRange> cached_instances;
-    if (!AppendLoadedModelGeometry(model_name, skin, io_scene, device, cmd_buffer, image_layouts,
-            texture_manager, material_manager, cached_instances))
+    double const load_start = frame_timing::Enabled() ? Plat_FloatTime() : 0;
+    bool const loaded = AppendLoadedModelGeometry(model_name, skin, io_scene, device, cmd_buffer, image_layouts,
+        texture_manager, material_manager, cached_instances);
+    if (load_start > 0)
     {
-        return false;
+        frame_timing::Add("ModelLoad", Plat_FloatTime() - load_start);
+        Msg("RenderNext: loaded %s (skin %d) in %.1f ms\n", model_name, skin, (Plat_FloatTime() - load_start) * 1000);
     }
+    if (!loaded)
+        return false;
 
     auto it = model_instances_by_key_.emplace(std::move(model_key), std::move(cached_instances)).first;
 
