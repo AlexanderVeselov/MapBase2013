@@ -33,6 +33,11 @@ extern ConVar r_rendernext;
 static ConVar r_dynamic_shadows_autobake("r_dynamic_shadows_autobake", "1", FCVAR_ARCHIVE,
     "Wait for vrad_rt to build missing dynamic sun lightmaps and cache them for later loads.");
 
+static ConVar r_dynamic_shadows_bake_rays("r_dynamic_shadows_bake_rays", "64", FCVAR_ARCHIVE,
+    "Indirect light paths per lightmap sample when vrad_rt builds dynamic sun lightmaps. More paths bake "
+    "longer with less noise; each value is cached separately and applies on the next map load.",
+    true, 1.0f, true, 1024.0f);
+
 static bool ShouldBakeSun()
 {
     return r_rendernext.GetBool() && r_dynamic_shadows.GetBool() && r_dynamic_shadows_autobake.GetBool();
@@ -486,7 +491,7 @@ bool LoadBspLightingLumps(uint8_t const* file_data, size_t file_size, dheader_t 
             if ((!loaded || r_dynamic_shadows.GetBool()) && engine
                 && LoadOrBakeSunLightmaps(engine->GetGameDirectory(), atlas.source_hash, atlas.hdr,
                     file_data, file_size, out_data.lighting.size() * sizeof(ColorRGBExp32),
-                    out_data.lighting.data(), no_sun.data(), bake))
+                    out_data.lighting.data(), no_sun.data(), bake, r_dynamic_shadows_bake_rays.GetInt()))
                 return true;
             no_sun.clear();
         }

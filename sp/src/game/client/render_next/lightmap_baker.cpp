@@ -64,13 +64,13 @@ void ReportBakeProgress(fs::path const& log, unsigned seconds)
         Msg("RenderNext lightmaps: waiting for vrad_rt (%u s)...\n", seconds);
 }
 
-void RunBaker(fs::path const& game, fs::path const& input, bool hdr)
+void RunBaker(fs::path const& game, fs::path const& input, bool hdr, unsigned rays)
 {
     auto exe = BakerPath();
     auto log = fs::path(input).replace_extension(".log");
     std::wstring args = L"\"" + exe.wstring() + L"\" bake \"" + input.filename().wstring()
         + L"\" --game \"" + game.wstring() + L"\" --layout " + (hdr ? L"hdr" : L"ldr")
-        + L" --sidecar none --log \"" + log.filename().wstring() + L"\"";
+        + L" --rays " + std::to_wstring(rays) + L" --sidecar none --log \"" + log.filename().wstring() + L"\"";
     STARTUPINFOW startup{};
     startup.cb = sizeof(startup);
     PROCESS_INFORMATION process{};
@@ -134,7 +134,7 @@ struct BakeFiles
 }
 
 bool LoadOrBakeSunLightmaps(char const* game_dir, uint64_t hash, bool hdr, void const* bsp, size_t bsp_size,
-    size_t bytes, void* full, void* no_sun, bool allow_bake)
+    size_t bytes, void* full, void* no_sun, bool allow_bake, unsigned rays)
 try
 {
     if (!game_dir || !*game_dir || !bytes)
@@ -142,7 +142,7 @@ try
     fs::path game = fs::absolute(game_dir).lexically_normal();
     if (game.filename().empty()) game = game.parent_path();
     auto cache = game / "rendernext" / "lightmaps" / "v3";
-    auto key = std::to_string(hash);
+    auto key = std::to_string(hash) + "_r" + std::to_string(rays);
     BakeFiles cached(cache / key, hdr);
     auto load = [&](fs::path const& path, rtlight::Mode mode, void* target)
     {
@@ -188,7 +188,7 @@ try
         throw std::runtime_error("Cannot write BSP snapshot");
     ULONGLONG start = GetTickCount64();
     Msg("RenderNext lightmaps: starting vrad_rt (%s), waiting for DXR bake...\n", hdr ? "HDR" : "LDR");
-    RunBaker(game, job.input, hdr);
+    RunBaker(game, job.input, hdr, rays);
     if (!pair(job))
         throw std::runtime_error("Invalid vrad_rt output");
     std::error_code ec;
