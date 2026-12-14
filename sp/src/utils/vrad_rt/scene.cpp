@@ -179,6 +179,120 @@ Mesh Displace(Mesh const& base, Disp const& d, std::vector<DispVertex> const& of
     return mesh;
 }
 
+// VRAD's PairEdges: faces sharing a vertex are smoothing neighbours when their normals are within
+// 45 degrees, or by smoothing groups when either face has any. Displacements smooth with every
+// neighbour, and other faces ignore displacement neighbours. Each face vertex gets the normalized
+// sum of its own and its neighbours' normals there.
+constexpr uint32_t kHardEdge = 0xff000000;
+constexpr float kSmoothingThreshold = 0.7071067f;  // cos(45 degrees)
+
+struct Smoothing
+{
+    std::vector<std::vector<uint32_t>> neighbors;
+    std::vector<std::vector<Vec>> vertexNormals;  // per face edge, at the edge's first vertex
+    std::vector<std::vector<Vec>> points;         // face winding
+    std::vector<Vec> centroids, normals;
+};
+
+Smoothing PairEdges(std::vector<Face> const& faces, std::vector<Vec> const& vertices, std::vector<Edge> const& edges,
+    std::vector<int> const& surfEdges, std::vector<Plane> const& planes)
+{
+    Smoothing out;
+    size_t const count = faces.size();
+    out.neighbors.resize(count);
+    out.vertexNormals.resize(count);
+    out.points.resize(count);
+    out.centroids.resize(count);
+    out.normals.resize(count);
+    std::vector<std::vector<int>> windings(count);
+    std::vector<std::vector<uint32_t>> vertexFaces(vertices.size());
+    for (size_t i = 0; i < count; ++i)
+    {
+        auto const& f = faces[i];
+        out.normals[i] = Normal(planes.at(f.plane).normal);
+        if (f.firstEdge < 0 || f.edgeCount < 3 || size_t(f.firstEdge) + f.edgeCount > surfEdges.size())
+            continue;
+        Vec centroid{};
+        for (int j = 0; j < f.edgeCount; ++j)
+        {
+            int64_t se = surfEdges[f.firstEdge + j];
+            int v = edges.at(std::abs(se)).ends[se < 0];
+            windings[i].push_back(v);
+            out.points[i].push_back(vertices.at(v));
+            centroid = centroid + vertices.at(v);
+            auto& list = vertexFaces.at(v);
+            if (std::find(list.begin(), list.end(), uint32_t(i)) == list.end())
+                list.push_back(uint32_t(i));
+        }
+        out.centroids[i] = centroid * (1.f / f.edgeCount);
+    }
+    for (size_t i = 0; i < count; ++i)
+    {
+        auto const& f = faces[i];
+        bool const disp = f.displacement >= 0;
+        auto& normals = out.vertexNormals[i];
+        normals.assign(windings[i].size(), Vec{});
+        for (size_t j = 0; j < windings[i].size(); ++j)
+        {
+            for (uint32_t k : vertexFaces[windings[i][j]])
+            {
+                if (k == i) continue;
+                auto const& g = faces[k];
+                if (!disp && g.displacement >= 0) continue;
+                Vec n = out.normals[k];
+                if (!disp)
+                {
+                    if (f.smoothing == 0 && g.smoothing == 0)
+                    {
+                        if (Dot(n, out.normals[i]) < kSmoothingThreshold) continue;
+                    }
+                    else
+                    {
+                        uint32_t group = f.smoothing & g.smoothing;
+                        if ((group & kHardEdge) || !group) continue;
+                    }
+                }
+                normals[j] = normals[j] + n;
+                auto& list = out.neighbors[i];
+                if (std::find(list.begin(), list.end(), k) == list.end())
+                    list.push_back(k);
+            }
+        }
+        // Opposite neighbours of a displacement can cancel out: keep the face normal then.
+        for (auto& n : normals)
+        {
+            Vec sum = n + out.normals[i];
+            n = Dot(sum, sum) > 1e-12f ? Normal(sum) : out.normals[i];
+        }
+    }
+    return out;
+}
+
+// VRAD's GetPhongNormal: in the fan from the centroid to the edge containing the point, blend
+// the face normal at the centroid with the normals of the edge's vertices.
+Vec PhongNormal(Smoothing const& smoothing, size_t face, Vec spot)
+{
+    auto const& points = smoothing.points[face];
+    auto const& normals = smoothing.vertexNormals[face];
+    Vec const center = smoothing.centroids[face], facenormal = smoothing.normals[face];
+    for (size_t j = 0; j < points.size(); ++j)
+    {
+        size_t k = (j + 1) % points.size();
+        Vec v1 = points[j] - center, v2 = points[k] - center, vspot = spot - center;
+        float aa = Dot(v1, v1), bb = Dot(v2, v2), ab = Dot(v1, v2);
+        float det = aa * bb - ab * ab;
+        if (std::abs(det) < 1e-12f || bb < 1e-12f) continue;
+        float a1 = (bb * Dot(v1, vspot) - ab * Dot(vspot, v2)) / det;
+        float a2 = (Dot(vspot, v2) - a1 * ab) / bb;
+        if (a1 >= 0 && a2 >= 0)
+        {
+            Vec n = facenormal * (1 - a1 - a2) + normals[j] * a1 + normals[k] * a2;
+            return Dot(n, n) > 1e-20f ? Normal(n) : facenormal;
+        }
+    }
+    return facenormal;
+}
+
 // Interpolate over the same triangles that participate in ray queries. Outside
 // the face, extend the closest edge rather than sampling across a wall.
 Vertex AtLuxel(Mesh const& mesh, Vec uv)
@@ -249,7 +363,7 @@ Vec LuxelCenter(Mesh const& mesh, Vec uv)
 }
 
 void AddChart(Layout& layout, Scene& scene, Mesh const& mesh, Face& f, size_t index, Texture const& tex, Vec flat,
-    bool external)
+    bool external, Smoothing const& smoothing)
 {
     Check(f.size[0] >= 0 && f.size[1] >= 0 && f.size[0] < 4096 && f.size[1] < 4096, "Invalid lightmap size");
     unsigned directions = (tex.flags & SURF_BUMPLIGHT) ? 4 : 1;
@@ -278,6 +392,9 @@ void AddChart(Layout& layout, Scene& scene, Mesh const& mesh, Face& f, size_t in
             Vec uv{float(x), float(y), 0};
             Vec center = f.displacement >= 0 ? uv : LuxelCenter(mesh, uv);
             Vertex hit = AtLuxel(mesh, center.z < 0 ? uv : center);
+            // Light with VRAD's smoothed normal. Displacements already interpolate theirs.
+            if (f.displacement < 0)
+                hit.n = PhongNormal(smoothing, index, hit.p);
             size_t id = first + y * (f.size[0] + 1) + x;
             auto& base = scene.samples[id];
             base = {hit.p, uint32_t(id), hit.n, uint32_t((tex.flags & SURF_NOSHADOWS) != 0), hit.n, 0};
@@ -340,6 +457,8 @@ Layout BuildScene(Bsp& bsp, Scene& scene, bool external)
     }
     bool brushes = BuildBrushes(bsp, scene, models[0], planes, textures);
     Layout layout;
+    auto smoothing = PairEdges(bsp.faces, vertices, edges, indices, planes);
+    layout.neighbors = smoothing.neighbors;
     if (external)
     {
         auto const& lump = bsp.header.lumps[bsp.hdr ? HdrLightData : LightData];
@@ -388,7 +507,7 @@ Layout BuildScene(Bsp& bsp, Scene& scene, bool external)
             }
         }
         if (role == SurfaceRole::Diffuse && (external ? f.lightOffset >= 0 : !(tex.flags & SURF_NOLIGHT)))
-            AddChart(layout, scene, mesh, f, i, tex, flat, external);
+            AddChart(layout, scene, mesh, f, i, tex, flat, external, smoothing);
     }
     Check(!scene.surfaces.empty() && !scene.samples.empty(), "No bakeable world geometry");
     // On compiled maps the leaf flags encode sky visibility in the PVS.

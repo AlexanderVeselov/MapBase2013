@@ -86,49 +86,96 @@ Options Parse(int argc, char** argv)
         "Use an output distinct from the input BSP");
     return opts;
 }
-// VRAD's radius-squared-two gathering kernel on a regular luxel grid.
-// Never combine unrelated faces or different bump planes.
+// Gather each luxel like VRAD's BuildLuxelRadial: from the samples of its face and of the face's
+// smoothing neighbours (PairEdges), so both sides of a shared edge see the same light. Each sample
+// spreads over the luxels within an L1 distance of two in this face's lightmap space, weight
+// 2 - distance: on the face's own grid that is the radius-squared-two kernel (2 for the luxel,
+// 1 for its four neighbours). Neighbour samples are projected along the lightmap axes. Bump planes
+// are only mixed with the same plane of another bumped face; unbumped faces take plane 0.
+// Displacements keep their own grid.
 void Gather(Bsp const& bsp, Layout const& layout, Scene const& scene, std::vector<Lighting>& result)
 {
-    std::vector<Lighting> tmp;
+    auto textures = bsp.Read<Texture>(TexInfo);
+    std::vector<int> chartOf(bsp.faces.size(), -1);
+    for (size_t c = 0; c < layout.charts.size(); ++c)
+        chartOf.at(layout.charts[c].face) = int(c);
+    std::vector<Lighting> source = result;
+    std::vector<Lighting> sum;
+    std::vector<float> weight;
+    auto add = [](Lighting& to, Lighting const& v, float k) {
+        to.local = to.local + v.local * k;
+        to.environment = to.environment + v.environment * k;
+        to.sky = to.sky + v.sky * k;
+        to.indirect = to.indirect + v.indirect * k;
+    };
     for (auto const& chart : layout.charts)
     {
         auto const& face = bsp.faces[chart.face];
+        auto const& tex = textures.at(face.texture);
         int w = face.size[0] + 1, h = face.size[1] + 1;
+        bool const disp = face.displacement >= 0;
         for (unsigned plane = 0; plane < chart.directions; ++plane)
         {
-            auto start = result.begin() + chart.first + plane * chart.count;
-            tmp.assign(start, start + chart.count);
+            size_t const first = chart.first + plane * chart.count;
+            sum.assign(chart.count, Lighting{});
+            weight.assign(chart.count, 0.f);
+            auto splat = [&](float cx, float cy, Lighting const& v) {
+                int x0 = std::max(0, int(std::ceil(cx - 2))), x1 = std::min(w - 1, int(std::floor(cx + 2)));
+                int y0 = std::max(0, int(std::ceil(cy - 2))), y1 = std::min(h - 1, int(std::floor(cy + 2)));
+                for (int y = y0; y <= y1; ++y)
+                    for (int x = x0; x <= x1; ++x)
+                    {
+                        float k = 2 - std::abs(x - cx) - std::abs(y - cy);
+                        if (k <= 0) continue;
+                        add(sum[y * w + x], v, k);
+                        weight[y * w + x] += k;
+                    }
+            };
             for (int y = 0; y < h; ++y)
-            for (int x = 0; x < w; ++x)
+                for (int x = 0; x < w; ++x)
+                    if (!(scene.samples[first + y * w + x].flags & 8))
+                        splat(float(x), float(y), source[first + y * w + x]);
+            if (!disp && chart.face < layout.neighbors.size())
             {
-                int idx = y*w+x;
-                Lighting sum{};
-                float weight = 0;
-                auto add = [&](int p, float k) {
-                    if (scene.samples[chart.first + p].flags & 8) return;
-                    sum.local = sum.local + tmp[p].local * k;
-                    sum.environment = sum.environment + tmp[p].environment * k;
-                    sum.sky = sum.sky + tmp[p].sky * k;
-                    sum.indirect = sum.indirect + tmp[p].indirect * k;
-                    weight += k;
-                };
-                add(idx,2);
-                if (x > 0) add(idx-1,1);
-                if (x+1 < w) add(idx+1,1);
-                if (y > 0) add(idx-w,1);
-                if (y+1 < h) add(idx+w,1);
-                // Bilinear sampling can touch a diagonal neighbour outside the polygon.
-                if (!weight)
+                for (uint32_t n : layout.neighbors[chart.face])
                 {
-                    for (int dy : {-1,1})
-                        for (int dx : {-1,1})
-                            if (x+dx >= 0 && x+dx < w && y+dy >= 0 && y+dy < h)
-                                add(idx + dy*w + dx,1);
+                    if (chartOf[n] < 0 || bsp.faces[n].displacement >= 0) continue;
+                    auto const& other = layout.charts[chartOf[n]];
+                    // A bumped face takes only the matching plane of a bumped neighbour.
+                    if (chart.directions > 1 && other.directions != chart.directions) continue;
+                    size_t const otherFirst = other.first + (chart.directions > 1 ? plane : 0) * other.count;
+                    for (size_t k = 0; k < other.count; ++k)
+                    {
+                        auto const& s = scene.samples[otherFirst + k];
+                        if (s.flags & 8) continue;
+                        float cx = Dot(s.position, tex.lm[0].dir) + tex.lm[0].offset - face.mins[0];
+                        float cy = Dot(s.position, tex.lm[1].dir) + tex.lm[1].offset - face.mins[1];
+                        if (cx <= -2 || cy <= -2 || cx >= w + 1 || cy >= h + 1) continue;
+                        splat(cx, cy, source[otherFirst + k]);
+                    }
                 }
-                float k = weight > 0 ? 1.f / weight : 0;
-                start[idx] = {sum.local*k, sum.environment*k, sum.indirect*k, sum.sky*k};
             }
+            for (int y = 0; y < h; ++y)
+                for (int x = 0; x < w; ++x)
+                {
+                    int idx = y * w + x;
+                    Lighting value = sum[idx];
+                    float total = weight[idx];
+                    // Bilinear sampling can touch a diagonal neighbour outside the polygon.
+                    if (!total)
+                    {
+                        for (int dy : {-1, 1})
+                            for (int dx : {-1, 1})
+                                if (x + dx >= 0 && x + dx < w && y + dy >= 0 && y + dy < h
+                                    && !(scene.samples[first + idx + dy * w + dx].flags & 8))
+                                {
+                                    add(value, source[first + idx + dy * w + dx], 1);
+                                    total += 1;
+                                }
+                    }
+                    float k = total > 0 ? 1.f / total : 0;
+                    result[first + idx] = {value.local * k, value.environment * k, value.indirect * k, value.sky * k};
+                }
         }
     }
 }

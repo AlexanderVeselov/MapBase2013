@@ -141,7 +141,7 @@ try
         return false;
     fs::path game = fs::absolute(game_dir).lexically_normal();
     if (game.filename().empty()) game = game.parent_path();
-    auto cache = game / "rendernext" / "lightmaps" / "v3";
+    auto cache = game / "rendernext" / "lightmaps" / "v4";
     auto key = std::to_string(hash) + "_r" + std::to_string(rays);
     BakeFiles cached(cache / key, hdr);
     auto load = [&](fs::path const& path, rtlight::Mode mode, void* target)

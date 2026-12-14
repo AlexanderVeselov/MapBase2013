@@ -142,6 +142,8 @@ struct Layout
 {
     std::vector<Chart> charts;
     size_t colors = 0;
+    // VRAD's smoothing neighbours of each face (PairEdges), for gathering luxels across edges.
+    std::vector<std::vector<uint32_t>> neighbors;
 };
 Layout BuildScene(Bsp& bsp, Scene& scene, bool external);
 MaterialLibrary LoadMaterials(Bsp const& bsp, Options const& options);
