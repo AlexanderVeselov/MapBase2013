@@ -139,6 +139,17 @@ void DrawSceneTask::UpdateSceneBindings(gpu::BufferPtr const& camera_buffer, Ren
     descriptor_set_->BindImage(*(scene.no_sun_texture ? scene.no_sun_texture : scene.fallback_lightmap_texture), 1, 3);
     descriptor_set_->BindImageArray(shadowmap_descriptors, 0, 4);
     descriptor_set_->BindImageArray(cubemap_descriptors, 0, 5);
+    // Only the opaque pass reads the ray traced sun visibility; until it exists, bind any texture.
+    bound_sun_visibility_ = nullptr;
+    if (pass_type_ == PassType::kOpaque)
+    {
+        gpu::ImagePtr const& placeholder = scene.fallback_lightmap_texture;
+        if (placeholder)
+        {
+            descriptor_set_->BindImage(*placeholder, 2, 3);
+            bound_sun_visibility_ = placeholder.get();
+        }
+    }
 }
 
 char const* DrawSceneTask::GetName() const
@@ -148,6 +159,12 @@ char const* DrawSceneTask::GetName() const
 
 void DrawSceneTask::Execute(RenderTaskContext& context)
 {
+    if (pass_type_ == PassType::kOpaque && context.rt_sun_visibility
+        && context.rt_sun_visibility.get() != bound_sun_visibility_)
+    {
+        descriptor_set_->BindImage(*context.rt_sun_visibility, 2, 3);
+        bound_sun_visibility_ = context.rt_sun_visibility.get();
+    }
     if (pass_type_ == PassType::kOpaque)
     {
         TransitionRenderImage(context.backend, context.backend_resources.scene_color_texture, gpu::ImageLayout::kRenderTarget);

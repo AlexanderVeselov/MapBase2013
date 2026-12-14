@@ -22,6 +22,9 @@ struct RenderTaskContext
     VMatrix const* clip_reprojection = nullptr; // current clip -> previous clip, row-vector convention
     Vector2D jitter_ndc = Vector2D(0.0f, 0.0f);
     bool taa_enabled = false;
+    // r_dynamic_shadows 2: RtSunShadowsTask traces the sun; the opaque pass reads its visibility.
+    bool rt_sun_shadows = false;
+    gpu::ImagePtr rt_sun_visibility;
 };
 
 class RenderTask

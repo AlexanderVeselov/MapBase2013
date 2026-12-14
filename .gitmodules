@@ -1,3 +1,9 @@
 [submodule "sp/src/thirdparty/GpuApi"]
 	path = sp/src/thirdparty/GpuApi
 	url = https://github.com/AlexanderVeselov/GpuApi
+[submodule "sp/src/thirdparty/RadeonRays_SDK"]
+	path = sp/src/thirdparty/RadeonRays_SDK
+	url = https://github.com/GPUOpen-LibrariesAndSDKs/RadeonRays_SDK.git
+[submodule "sp/src/thirdparty/spdlog"]
+	path = sp/src/thirdparty/spdlog
+	url = https://github.com/gabime/spdlog.git

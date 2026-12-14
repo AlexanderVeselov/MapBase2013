@@ -173,8 +173,9 @@ struct RenderScene
     static constexpr uint32_t kMaxShadowmaps = sun_csm::count;
     static constexpr uint32_t kShadowmapResolution = sun_csm::resolution;
 
-    MirroredBuffer<Vertex> vertices;
-    MirroredBuffer<uint32_t> indices;
+    // Also read by the ray traced sun shadows for the texture coordinates of alpha-tested hits.
+    MirroredBuffer<Vertex> vertices{gpu::BufferFlags::kShaderResource};
+    MirroredBuffer<uint32_t> indices{gpu::BufferFlags::kShaderResource};
     MirroredBuffer<SceneTransform> transforms{gpu::BufferFlags::kShaderResource};
     gpu::BufferPtr prev_transforms;
     unsigned vhv_count = 0;
@@ -201,6 +202,12 @@ struct RenderScene
         Vector extent{0,0,0};
     };
     std::vector<CasterBounds> static_casters;
+    // Instances [0, static_instance_count) are the world and static props; the rest are rebuilt every frame.
+    uint32_t static_instance_count = 0;
+    // World faces with SURF_SKY: a sun ray that reaches one sees the sky (VRAD's TestLine_DoesHitSky).
+    std::vector<Vector> sky_triangles;
+    // light_environment SunSpreadAngle in degrees (VRAD's -softsun / g_SunAngularExtent).
+    float sun_spread_angle = 0.0f;
     std::vector<ReflectionProbe> reflection_probes;
     std::string default_cubemap;
     std::array<uint32_t, 6> skybox_texture_ids = {};
@@ -229,6 +236,9 @@ struct RenderScene
         no_sun_texture.reset();
         shadowmap_textures.clear();
         static_casters.clear();
+        static_instance_count = 0;
+        sky_triangles.clear();
+        sun_spread_angle = 0.0f;
         reflection_probes.clear();
         default_cubemap.clear();
         skybox_texture_ids.fill(0);

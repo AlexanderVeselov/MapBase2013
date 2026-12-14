@@ -1,0 +1,25 @@
+#include "render_surface.hlsli"
+
+// Depth prepass for r_dynamic_shadows 2. It runs render_scene.vs and the opaque pass's own alpha
+// test (ShadeSurface's discard; the shading itself is dead code), so it covers the same pixels.
+struct PSOutput
+{
+    float4 position : SV_TARGET0; // world position, w = 1 where a surface was drawn
+    float4 normal : SV_TARGET1;   // geometric (plane) normal
+};
+
+PSOutput main(PSInput input)
+{
+    ShadeSurface(input, false, true);
+
+    float3 plane_normal = cross(ddx(input.world_position), ddy(input.world_position));
+    plane_normal *= rsqrt(max(dot(plane_normal, plane_normal), 1.e-24));
+    // Keep the face toward the viewer so the ray origin is pushed out of the visible side.
+    if (dot(plane_normal, g_camera_origin - input.world_position) < 0)
+        plane_normal = -plane_normal;
+
+    PSOutput output;
+    output.position = float4(input.world_position, 1);
+    output.normal = float4(plane_normal, 0);
+    return output;
+}

@@ -34,4 +34,5 @@ private:
     gpu::SamplerPtr texture_sampler_;
     gpu::SamplerPtr lightmap_sampler_;
     gpu::SamplerPtr shadowmap_sampler_;
+    gpu::Image* bound_sun_visibility_ = nullptr;
 };

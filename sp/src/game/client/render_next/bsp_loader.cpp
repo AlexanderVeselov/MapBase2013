@@ -1253,6 +1253,7 @@ struct BspGeometryBuilder
                 opaque.push_back(first_vertex + out_indices[first_index+j]);
         });
         AppendInvisibleCasters(data, size, header, bsp, out_vertices, opaque);
+        CollectSkyTriangles();
         if (!opaque.empty())
         {
             if (opaque_material == UINT32_MAX)
@@ -1261,6 +1262,40 @@ struct BspGeometryBuilder
                 uint32_t(opaque.size()), opaque_material, 0, 0);
             scene.instances.Data()[id].is_visible = RenderInstance::kShadowOnly;
             out_indices.insert(out_indices.end(),opaque.begin(),opaque.end());
+        }
+    }
+
+    // Sky faces are not drawn, but ray traced sun visibility stops at them like VRAD's sky test.
+    void CollectSkyTriangles()
+    {
+        dmodel_t const& world = bsp.models[0];
+        if (world.firstface < 0 || size_t(world.firstface) + size_t(world.numfaces) > bsp.faces.size())
+            return;
+        std::vector<Vector> polygon;
+        for (int i = world.firstface; i < world.firstface + world.numfaces; ++i)
+        {
+            dface_t const& face = bsp.faces[i];
+            if (face.texinfo < 0 || size_t(face.texinfo) >= bsp.texinfo.size()
+                || !(bsp.texinfo[face.texinfo].flags & (SURF_SKY | SURF_SKY2D)))
+                continue;
+            if (face.firstedge < 0 || size_t(face.firstedge) + size_t(face.numedges) > bsp.surfedges.size())
+                continue;
+            polygon.clear();
+            for (int e = 0; e < face.numedges; ++e)
+            {
+                int32_t const surfedge = bsp.surfedges[face.firstedge + e];
+                size_t const edge = size_t(surfedge >= 0 ? surfedge : -surfedge);
+                if (edge >= bsp.edges.size())
+                    break;
+                uint16_t const vertex = bsp.edges[edge].v[surfedge >= 0 ? 0 : 1];
+                if (vertex >= bsp.vertexes.size())
+                    break;
+                polygon.push_back(bsp.vertexes[vertex].point);
+            }
+            if (polygon.size() != size_t(face.numedges))
+                continue;
+            for (size_t v = 2; v < polygon.size(); ++v)
+                scene.sky_triangles.insert(scene.sky_triangles.end(), {polygon[0], polygon[v - 1], polygon[v]});
         }
     }
 
@@ -1681,6 +1716,57 @@ static void ReadStaticDecals(uint8_t const* bsp_bytes, size_t bsp_size, dheader_
     }
 }
 
+// VRAD's ParseLightEnvironment: SunSpreadAngle is the sun's angular extent in degrees.
+static float ReadSunSpreadAngle(uint8_t const* bsp_bytes, size_t bsp_size, dheader_t const& hdr)
+{
+    lump_t const& lump = hdr.lumps[LUMP_ENTITIES];
+    if (lump.fileofs < 0 || lump.filelen <= 0 || size_t(lump.fileofs) + size_t(lump.filelen) > bsp_size)
+        return 0.0f;
+    char const* cursor = reinterpret_cast<char const*>(bsp_bytes + lump.fileofs);
+    char const* const end = cursor + lump.filelen;
+    auto read_string = [&](std::string& out) -> bool
+    {
+        while (cursor < end && *cursor != '"')
+            ++cursor;
+        if (cursor >= end)
+            return false;
+        char const* start = ++cursor;
+        while (cursor < end && *cursor != '"')
+            ++cursor;
+        out.assign(start, cursor);
+        if (cursor < end)
+            ++cursor;
+        return true;
+    };
+    while (cursor < end)
+    {
+        while (cursor < end && *cursor != '{')
+            ++cursor;
+        if (cursor >= end)
+            break;
+        ++cursor;
+        std::string classname, spread, key, value;
+        for (;;)
+        {
+            while (cursor < end && (*cursor == ' ' || *cursor == '\t' || *cursor == '\r' || *cursor == '\n'))
+                ++cursor;
+            if (cursor >= end || *cursor == '}')
+                break;
+            if (!read_string(key) || !read_string(value))
+                break;
+            if (!Q_stricmp(key.c_str(), "classname"))
+                classname = value;
+            else if (!Q_stricmp(key.c_str(), "SunSpreadAngle"))
+                spread = value;
+        }
+        if (cursor < end)
+            ++cursor;
+        if (!Q_stricmp(classname.c_str(), "light_environment") && !spread.empty())
+            return (std::max)(0.0f, static_cast<float>(atof(spread.c_str())));
+    }
+    return 0.0f;
+}
+
 void LoadBsp(char const* filename, RenderScene& io_scene, gpu::DevicePtr const& device, gpu::CommandBuffer& cmd_buffer,
     std::unordered_map<gpu::Image*, gpu::ImageLayout>& image_layouts, SourceTextureManager& texture_manager,
     SourceMaterialManager& material_manager, LightmapAtlas& out_lightmap_atlas,
@@ -1707,6 +1793,7 @@ void LoadBsp(char const* filename, RenderScene& io_scene, gpu::DevicePtr const& 
 
     ReadStaticProps(bsp_bytes, bsp_size, hdr, out_static_props);
     ReadStaticDecals(bsp_bytes, bsp_size, hdr, out_decal_data.static_decals);
+    io_scene.sun_spread_angle = ReadSunSpreadAngle(bsp_bytes, bsp_size, hdr);
     BspLoadData bsp = {};
     if (!LoadBspGeometryLumps(bsp_bytes, bsp_size, hdr, bsp)) return;
     if (!LoadBspMaterialLumps(bsp_bytes, bsp_size, hdr, bsp)) return;

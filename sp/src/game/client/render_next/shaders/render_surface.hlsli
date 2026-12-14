@@ -49,6 +49,12 @@ TextureCube g_cubemaps[RENDER_NEW_MAX_TEXTURES] : register(t0, space5);
 StructuredBuffer<Light> g_scene_lights : register(t7);
 #include "sun_cascades.hlsli"
 Texture2D g_no_sun : register(t1, space3);
+// r_dynamic_shadows 2: sun visibility traced per pixel of the opaque pass (RtSunShadowsTask).
+Texture2D<float> g_rt_sun_visibility : register(t2, space3);
+static const uint SUN_SHADOWS_RT = 2;
+// The mask matches only the pixels of the opaque pass; translucents keep the baked sun.
+static bool s_rt_sun_mask = false;
+static uint2 s_pixel = 0;
 SamplerState g_sampler : register(s0, space2);
 SamplerState g_lightmap_sampler : register(s1, space2);
 SamplerComparisonState g_shadowmap_sampler : register(s2, space2);
@@ -135,9 +141,16 @@ float SunVisibility(float3 p, float3 plane_normal, float depth)
     return visible;
 }
 
+float RtSunVisibility()
+{
+    return g_rt_sun_visibility.Load(int3(s_pixel, 0));
+}
+
 float ModelSunVisibility(Light light, float3 p, float3 plane_normal, float far_visibility)
 {
     if (light.shadowmap_index >= RENDER_NEXT_MAX_SHADOWMAPS) return 1;
+    if (g_sun_shadow_mode == SUN_SHADOWS_RT)
+        return s_rt_sun_mask ? RtSunVisibility() : far_visibility;
     float depth = SunDepth(p);
     float fade = BakedSunWeight(depth);
     if (fade >= 1) return far_visibility;
@@ -378,6 +391,8 @@ float ComputeFogFactor(float3 world_position)
 float4 ShadeSurface(PSInput input, bool translucent_pass, bool front_face)
 {
     MaterialData material = g_scene_materials[input.material_index];
+    s_rt_sun_mask = !translucent_pass;
+    s_pixel = uint2(input.position.xy);
     float2 uv = input.texcoord;
     float2 uv_x = ddx(uv);
     float2 uv_y = ddy(uv);
@@ -528,7 +543,7 @@ float4 ShadeSurface(PSInput input, bool translucent_pass, bool front_face)
             float depth = SunDepth(input.world_position);
             float baked = 1;
             if (g_shadow_light_count && input.lightmap_index != 0)
-                baked = BakedSunWeight(depth);
+                baked = g_sun_shadow_mode == SUN_SHADOWS_RT ? (s_rt_sun_mask ? 0 : 1) : BakedSunWeight(depth);
             [branch] if (baked < 1)
             {
                 lighting = ReadBakedLight(g_no_sun,input.lightmap_texcoord,face,bump_weights,bumped);
@@ -536,7 +551,8 @@ float4 ShadeSurface(PSInput input, bool translucent_pass, bool front_face)
                 float cosine = saturate(dot(normal,-sun.direction));
                 [branch] if (cosine > 0 && dot(input.normal,-sun.direction) > 0)
                     lighting += sun.radiance * cosine * g_light_styles[0]
-                        * SunVisibility(input.world_position,plane_normal,depth);
+                        * (g_sun_shadow_mode == SUN_SHADOWS_RT ? RtSunVisibility()
+                            : SunVisibility(input.world_position,plane_normal,depth));
             }
             // Cross-fade the entire result to the original full bake at the
             // last split. This keeps distant interiors shadowed.

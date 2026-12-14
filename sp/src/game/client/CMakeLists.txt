@@ -187,6 +187,7 @@ if(SOURCE_SDK_RENDER_NEXT)
     )
     target_link_libraries(client PRIVATE
         GpuApi
+        radeonrays
         d3d11.lib
         d3d11.lib
         d3d12.lib

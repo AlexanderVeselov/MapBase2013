@@ -75,6 +75,7 @@ void SourceRenderableEntityAdapter::UpdateRenderableEntities(RenderScene& scene,
     scene.ambient_cubes.Clear();
     scene.instances.Clear();
     scene.instances.Append(build_cache.static_instances);
+    scene.static_instance_count = scene.instances.Size();
 
     auto bind_reflections = [&](uint32_t first_instance, Vector const& lighting_origin)
     {
@@ -165,6 +166,7 @@ void SourceRenderableEntityAdapter::UpdateRenderableEntities(RenderScene& scene,
         }
         build_cache.static_transforms = scene.transforms.ToVector();
         build_cache.static_instances = scene.instances.ToVector();
+        scene.static_instance_count = scene.instances.Size();
         DevMsg("RenderNext: %u/%u static props, %u VHV, %u vertex colors.\n",
             unsigned(build_cache.props.size()), unsigned(props.size()), scene.vhv_count, scene.static_colors.Size());
         build_cache.pending_props.clear();

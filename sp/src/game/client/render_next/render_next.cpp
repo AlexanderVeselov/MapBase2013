@@ -11,6 +11,7 @@
 #include "tasks/render_graph.h"
 #include "tasks/sky_render_task.h"
 #include "tasks/render_shadowmaps_task.h"
+#include "tasks/rt_sun_shadows_task.h"
 #include "tasks/draw_scene_task.h"
 #include "tasks/taa_task.h"
 #include "tasks/copy_depth_task.h"
@@ -37,8 +38,9 @@
 #include <string>
 
 ConVar r_dynamic_shadows("r_dynamic_shadows", "0", FCVAR_ARCHIVE,
-    "RenderNext: replace baked direct sun with cascaded shadows (requires RT and NoSun lightmaps).",
-    true, 0.0f, true, 1.0f);
+    "RenderNext: replace baked direct sun with dynamic shadows (requires RT and NoSun lightmaps). "
+    "1 = cascaded shadow maps, 2 = ray traced with RadeonRays (experimental).",
+    true, 0.0f, true, 2.0f);
 ConVar r_rendernext("r_rendernext", "1", 0,
     "Use RenderNext for the main view. Set to 0 to compare against the original Source renderer.");
 static ConVar r_rendernext_taa("r_rendernext_taa", "1", FCVAR_ARCHIVE,
@@ -71,7 +73,9 @@ public:
     {
         if (!Q_stricmp(command, "Apply"))
         {
-            r_dynamic_shadows.SetValue(shadowmaps_->IsSelected());
+            // Keep the ray traced mode when it is already selected.
+            if (shadowmaps_->IsSelected() != r_dynamic_shadows.GetBool())
+                r_dynamic_shadows.SetValue(shadowmaps_->IsSelected());
             return;
         }
         Frame::OnCommand(command);
@@ -127,6 +131,7 @@ private:
     RenderGraph render_graph_;
     SkyRenderTask sky_render_task_;
     RenderShadowmapsTask render_shadowmaps_task_;
+    RtSunShadowsTask rt_sun_shadows_task_;
     DrawSceneTask draw_opaque_scene_task_;
     DrawSceneTask draw_translucent_scene_task_;
     TaaTask taa_task_;
@@ -146,6 +151,7 @@ private:
     bool release_callback_registered_ = false;
     bool shadowmaps_enabled_ = false;
     bool shadow_warning_ = false;
+    bool rt_sun_shadows_ = false;
     Vector2D tan_half_fov_;
     Vector camera_origin_;
     Vector camera_forward_;
@@ -236,6 +242,7 @@ void RenderImpl::Initialize()
     UpdateDynamicLights();
     sky_render_task_.Initialize(backend_.device, backend_resources_, scene_, texture_manager_);
     render_shadowmaps_task_.Initialize(backend_.device, scene_, texture_manager_);
+    rt_sun_shadows_task_.Initialize(backend_.device);
     draw_opaque_scene_task_.Initialize(backend_.device, backend_resources_.camera_buffer, scene_, DrawSceneTask::PassType::kOpaque);
     draw_translucent_scene_task_.Initialize(backend_.device, backend_resources_.camera_buffer, scene_, DrawSceneTask::PassType::kTranslucent);
     taa_task_.Initialize(backend_.device);
@@ -249,6 +256,7 @@ void RenderImpl::Initialize()
     bound_texture_count_ = texture_manager_.GetTextureCount();
     render_graph_.Reset();
     render_graph_.AddTask(render_shadowmaps_task_);
+    render_graph_.AddTask(rt_sun_shadows_task_);
     render_graph_.AddTask(sky_render_task_);
     render_graph_.AddTask(draw_opaque_scene_task_);
     render_graph_.AddTask(draw_translucent_scene_task_);
@@ -304,6 +312,7 @@ bool RenderImpl::RenderView(CViewSetup const& view_setup, float fog_max_density,
         }
         bool first_frame = !has_previous_view_projection_;
         RefreshShadowmaps();
+        rt_sun_shadows_ = shadowmaps_enabled_ && r_dynamic_shadows.GetInt() == 2 && rt_sun_shadows_task_.IsAvailable();
         UpdateLightStyles();
         UpdateDynamicLights();
         UpdateRenderableEntities(renderables);
@@ -389,6 +398,7 @@ void RenderImpl::BuildScene(char const* level_name)
     backend_.image_layouts.clear();
     texture_manager_.Reset();
     material_manager_.Reset();
+    rt_sun_shadows_task_.Reset();
     scene_.Reset();
     bound_texture_count_ = 0;
     engine_adapter_.BuildWorldScene(level_name, scene_, backend_.device, *backend_.cmd_buffer, backend_.image_layouts,
@@ -448,7 +458,10 @@ void RenderImpl::UpdateDrawBindings()
     draw_opaque_scene_task_.UpdateSceneBindings(backend_resources_.camera_buffer, scene_, texture_manager_);
     draw_translucent_scene_task_.UpdateSceneBindings(backend_resources_.camera_buffer, scene_, texture_manager_);
     if (shadowmaps_enabled_)
+    {
         render_shadowmaps_task_.UpdateSceneBindings(scene_, texture_manager_);
+        rt_sun_shadows_task_.UpdateSceneBindings(backend_resources_.camera_buffer, scene_, texture_manager_);
+    }
 }
 
 void RenderImpl::UpdateLightStyles()
@@ -539,6 +552,8 @@ void RenderImpl::PrepareFrame(CViewSetup const& view_setup, float fog_max_densit
         float fog_depth_bias;
         Vector camera_forward;
         float fog_depth_scale;
+        uint32_t sun_shadow_mode;
+        uint32_t padding[3];
     };
 
     viewport_width_ = backend_resources_.color_texture->GetWidth();
@@ -586,6 +601,7 @@ void RenderImpl::PrepareFrame(CViewSetup const& view_setup, float fog_max_densit
         ? previous_view_projection_matrix_
         : current_view_projection_matrix_;
     camera_frame_data.shadow_light_count = scene_.shadowmap_textures.empty() ? 0 : scene_.lights.Size();
+    camera_frame_data.sun_shadow_mode = camera_frame_data.shadow_light_count == 0 ? 0u : rt_sun_shadows_ ? 2u : 1u;
     CMatRenderContextPtr render_context(materials);
     camera_frame_data.fog_mode = render_context->GetFogMode();
     render_context->GetFogDistances(&camera_frame_data.fog_start, &camera_frame_data.fog_end, &camera_frame_data.fog_z);
@@ -630,6 +646,7 @@ void RenderImpl::DrawScene(bool preserve_background)
     RenderTaskContext task_context{backend_, backend_resources_, scene_, tan_half_fov_,
         viewport_width_, viewport_height_, shadowmaps_enabled_, preserve_background, camera_origin_, camera_forward_,
         &clip_reprojection_matrix_, jitter_ndc_, r_rendernext_taa.GetBool()};
+    task_context.rt_sun_shadows = rt_sun_shadows_;
     render_graph_.Execute(task_context);
 }
 

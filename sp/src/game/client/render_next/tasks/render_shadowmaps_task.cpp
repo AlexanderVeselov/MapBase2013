@@ -115,7 +115,7 @@ char const* RenderShadowmapsTask::GetName() const
 
 void RenderShadowmapsTask::Execute(RenderTaskContext& context)
 {
-    if (!context.shadowmaps_enabled)
+    if (!context.shadowmaps_enabled || context.rt_sun_shadows)
     {
         return;
     }
