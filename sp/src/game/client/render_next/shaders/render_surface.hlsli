@@ -295,6 +295,18 @@ float3 ReadLightSample(Texture2D atlas, float2 uv, FaceLightmap face, float3 wei
         sums[j] += sun * projection[j];
     if (pack_ldr)
         PackLdrLightmap(sums, use_bump && bumped);
+    else if (face.ldr_transfer == 0 && use_bump && bumped)
+    {
+        // VRAD stores each directional map as light along its basis vector, whose average is
+        // about 1/sqrt(3) of the flat map for light from above. Like the packers above, Source
+        // rescales the directions so their average matches the flat map, per channel, after the
+        // styles (and here the dynamic sun) are summed.
+        float3 average = (sums[1] + sums[2] + sums[3]) / 3.0f;
+        float3 scale = average > 0.0f ? sums[0] / max(average, 1e-12f) : 0.0f;
+        [unroll]
+        for (int i = 1; i < 4; ++i)
+            sums[i] *= scale;
+    }
 
     if (use_bump && bumped)
         return sums[1] * weights[0] + sums[2] * weights[1] + sums[3] * weights[2];
