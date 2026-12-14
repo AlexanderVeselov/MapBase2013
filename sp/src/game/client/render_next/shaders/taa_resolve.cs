@@ -14,6 +14,7 @@ cbuffer g_RootConstants : register(b1)
     uint g_taa_enabled;
     uint g_has_history;
     uint g_hdr_output; // 1: linear HDR in and out (r_rendernext_hdr)
+    uint g_history_filter; // 0: bilinear, 1: Catmull-Rom
 };
 
 static const float kHistoryWeight = 0.9f;
@@ -34,6 +35,40 @@ float4 ReinhardToneMap(float4 color)
 float4 InverseReinhardToneMap(float4 color)
 {
     return float4(color.rgb / max(1.0f - color.rgb, 1e-4f), color.a);
+}
+
+// Bilinear reprojection blurs the history a little every frame it moves by a fraction of a pixel,
+// and with a 0.9 history weight the blur accumulates. A Catmull-Rom filter keeps the history sharp.
+// Five bilinear taps: the 4x4 kernel's middle 2x2 in one tap, its edges in four, the corners
+// (weights of the order of 1%) dropped and the rest renormalized.
+float4 SampleHistory(float2 uv)
+{
+    if (g_history_filter == 0)
+        return g_history_color.SampleLevel(g_history_sampler, uv, 0.0f);
+
+    float2 size;
+    g_history_color.GetDimensions(size.x, size.y);
+    float2 position = uv * size;
+    float2 center = floor(position - 0.5f) + 0.5f;
+    float2 f = position - center;
+    float2 w0 = f * (-0.5f + f * (1.0f - 0.5f * f));
+    float2 w1 = 1.0f + f * f * (-2.5f + 1.5f * f);
+    float2 w2 = f * (0.5f + f * (2.0f - 1.5f * f));
+    float2 w3 = f * f * (-0.5f + 0.5f * f);
+    float2 w12 = w1 + w2;
+    float2 uv0 = (center - 1.0f) / size;
+    float2 uv3 = (center + 2.0f) / size;
+    float2 uv12 = (center + w2 / w12) / size;
+
+    float4 result = g_history_color.SampleLevel(g_history_sampler, float2(uv12.x, uv0.y), 0.0f) * (w12.x * w0.y);
+    result += g_history_color.SampleLevel(g_history_sampler, float2(uv0.x, uv12.y), 0.0f) * (w0.x * w12.y);
+    result += g_history_color.SampleLevel(g_history_sampler, uv12, 0.0f) * (w12.x * w12.y);
+    result += g_history_color.SampleLevel(g_history_sampler, float2(uv3.x, uv12.y), 0.0f) * (w3.x * w12.y);
+    result += g_history_color.SampleLevel(g_history_sampler, float2(uv12.x, uv3.y), 0.0f) * (w12.x * w3.y);
+    float weight = w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y;
+    // The negative lobes can ring below zero next to bright edges; the neighbourhood clamp
+    // handles the rest.
+    return max(result / weight, 0.0f);
 }
 
 float2 ReprojectBackground(float2 uv)
@@ -116,7 +151,7 @@ void main(uint3 dispatch_thread_id : SV_DispatchThreadID)
     {
         // Additive light can have zero coverage. Reject stale coverage
         // before clamping history, leaving the current contribution intact.
-        float4 history_sample = g_history_color.SampleLevel(g_history_sampler, history_uv, 0.0f);
+        float4 history_sample = SampleHistory(history_uv);
         if (abs(history_sample.a - current_sample.a) > 0.125f)
             history_sample = current_sample;
         history_sample = clamp(history_sample, neighborhood_min, neighborhood_max);

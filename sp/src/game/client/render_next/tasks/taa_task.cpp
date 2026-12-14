@@ -1,6 +1,10 @@
 #include "cbase.h"
 #include "taa_task.h"
 
+static ConVar r_rendernext_taa_history_filter("r_rendernext_taa_history_filter", "1", FCVAR_ARCHIVE,
+    "RenderNext TAA history resampling: 0 = bilinear (softens with motion), 1 = Catmull-Rom bicubic.",
+    true, 0.0f, true, 1.0f);
+
 void TaaTask::Initialize(gpu::DevicePtr const& device)
 {
     device_ = device.get();
@@ -84,6 +88,7 @@ void TaaTask::Execute(RenderTaskContext& context)
         uint32_t taa_enabled;
         uint32_t has_history;
         uint32_t hdr;
+        uint32_t history_filter;
     } constants = {};
     if (context.clip_reprojection)
         constants.clip_reprojection = *context.clip_reprojection;
@@ -92,6 +97,7 @@ void TaaTask::Execute(RenderTaskContext& context)
     constants.taa_enabled = context.taa_enabled ? 1u : 0u;
     constants.has_history = has_valid_history_ ? 1u : 0u;
     constants.hdr = context.hdr ? 1u : 0u;
+    constants.history_filter = r_rendernext_taa_history_filter.GetInt();
     context.backend.cmd_buffer->SetRootConstants(&constants, sizeof(constants));
     context.backend.cmd_buffer->Dispatch((context.viewport_width + 15) / 16, (context.viewport_height + 15) / 16, 1);
     context.backend.cmd_buffer->StorageBarrier(output);
