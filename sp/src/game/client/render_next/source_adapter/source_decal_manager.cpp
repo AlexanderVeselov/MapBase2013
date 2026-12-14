@@ -5,6 +5,7 @@
 #include "source_material_manager.h"
 #include "source_scene_utils.h"
 #include "iefx.h"
+#include "networkstringtable_clientdll.h"
 #include "gametrace.h"
 #include "engine/ivmodelinfo.h"
 #include "model_types.h"
@@ -79,7 +80,13 @@ private:
         // Only the world is decaled here; brush entities and models keep their engine decals.
         if (entity != 0)
             return;
-        char const* name = engine_->Draw_DecalNameFromIndex(texture_index);
+        // The texture index is a decal precache table index. The engine's Draw_DecalNameFromIndex
+        // indexes its decal dictionary without g_DecalLookup, so after a map change it names
+        // another decal; Draw_DecalSetName fills the lookup from this table.
+        INetworkStringTable* table = networkstringtable ? networkstringtable->FindTable("decalprecache") : nullptr;
+        if (!table || texture_index < 0 || texture_index >= table->GetNumStrings())
+            return;
+        char const* name = table->GetString(texture_index);
         if (!name || !name[0])
             return;
         if (g_pending_decals.size() >= kMaxPendingDecals)
