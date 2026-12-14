@@ -134,6 +134,7 @@ void DrawSceneTask::UpdateSceneBindings(gpu::BufferPtr const& camera_buffer, Ren
     descriptor_set_->BindBuffer(*scene.runtime_lights, 12);
     descriptor_set_->BindImageArray(image_descriptors, 0, 1);
     descriptor_set_->BindSampler(*texture_sampler_, 0, 2);
+    texture_manager.BindMaterialSamplers(*descriptor_set_);
     descriptor_set_->BindSampler(*lightmap_sampler_, 1, 2);
     descriptor_set_->BindSampler(*shadowmap_sampler_, 2, 2);
     descriptor_set_->BindImage(*(scene.lightmap_texture ? scene.lightmap_texture : scene.fallback_lightmap_texture), 0, 3);
@@ -163,6 +164,8 @@ char const* DrawSceneTask::GetName() const
 
 void DrawSceneTask::Execute(RenderTaskContext& context)
 {
+    if (context.debug_view && pass_type_ == PassType::kTranslucent)
+        return;
     if (pass_type_ == PassType::kOpaque && context.rt_sun_visibility
         && context.rt_sun_visibility.get() != bound_sun_visibility_)
     {
@@ -256,7 +259,7 @@ void DrawSceneTask::Execute(RenderTaskContext& context)
 
         // Full coverage writes depth in the opaque pass. Only the fractional
         // samples are blended over the completed scene in the second pass.
-        bool coverage = instance.static_color_offset != UINT32_MAX && material.alpha_test
+        bool coverage = instance.use_coverage != 0 && material.alpha_test
             && context.scene.coverage_samples > 1;
         if (opaque && !coverage)
         {

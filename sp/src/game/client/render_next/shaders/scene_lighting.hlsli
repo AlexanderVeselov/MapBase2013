@@ -36,6 +36,7 @@ struct RuntimeLight
     float3 direction;
     float outer_cos;
     float inner_cos;
+    float min_light;
 };
 StructuredBuffer<RuntimeLight> g_runtime_lights : register(t12);
 
@@ -104,6 +105,15 @@ float3 EvaluateModelLocalLights(uint cube_offset, float3 position, float3 normal
     return diffuse;
 }
 
+// gl_lightmap.cpp applies no additional Lambert term to flat BSP luxels.
+float WorldLightFalloff(float distance_squared, float radius_squared, float min_light)
+{
+    if (distance_squared >= radius_squared)
+        return 0;
+    float scale = distance_squared > 0 ? min_light * radius_squared / distance_squared : 1.0f;
+    return min(2.0f, scale * (1.0f - distance_squared / radius_squared));
+}
+
 float3 EvaluateDynamicLights(float3 position, float3 normal, float3 eye_reflection, uint lighting_kind,
     bool half_lambert, bool phong, float phong_exponent, out float3 specular)
 {
@@ -117,14 +127,16 @@ float3 EvaluateDynamicLights(float3 position, float3 normal, float3 eye_reflecti
         float3 delta = light.position - position;
         float distance_squared = dot(delta, delta);
         float radius_squared = light.radius * light.radius;
-        if ((light.flags & skip_flag) != 0 || distance_squared >= radius_squared || distance_squared < 1e-8f)
+        if ((light.flags & skip_flag) != 0 || distance_squared >= radius_squared || (lighting_kind != 0 && distance_squared < 1e-8f))
             continue;
 
-        float3 to_light = delta * rsqrt(distance_squared);
+        float3 to_light = delta * rsqrt(max(distance_squared, 1e-8f));
         float cosine = dot(normal, to_light);
         float wrapped = 0.5f * cosine + 0.5f;
-        float attenuation = (1.0f - distance_squared / radius_squared)
-            * (half_lambert ? wrapped * wrapped : saturate(cosine));
+        float edge = 1.0f - distance_squared / radius_squared;
+        float attenuation = lighting_kind == 0
+            ? WorldLightFalloff(distance_squared, radius_squared, light.min_light)
+            : edge * (half_lambert ? wrapped * wrapped : saturate(cosine));
         if (light.outer_cos > -1.0f)
         {
             float cone = dot(-to_light, light.direction);

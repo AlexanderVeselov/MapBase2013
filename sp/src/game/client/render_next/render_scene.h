@@ -81,9 +81,10 @@ struct RenderInstance
     uint32_t is_visible = kVisible;
     uint32_t static_color_offset = UINT32_MAX;
     uint32_t lightmap_index = 0;
+    uint32_t use_coverage = 0;
 };
 
-static_assert(sizeof(RenderInstance) == 64, "RenderInstance must match HLSL InstanceData layout");
+static_assert(sizeof(RenderInstance) == 68, "RenderInstance must match HLSL InstanceData layout");
 
 struct AmbientCubeColorData
 {
@@ -115,8 +116,9 @@ struct RuntimeLight
     float direction[3];
     float outer_cos;
     float inner_cos;
+    float min_light;
 };
-static_assert(sizeof(RuntimeLight) == 52, "RuntimeLight must match HLSL");
+static_assert(sizeof(RuntimeLight) == 56, "RuntimeLight must match HLSL");
 
 struct ShadowMatrix
 {
@@ -211,9 +213,18 @@ struct RenderScene
     std::vector<Vector> sky_triangles;
     // light_environment SunSpreadAngle in degrees (VRAD's -softsun / g_SunAngularExtent).
     float sun_spread_angle = 0.0f;
+    float min_world_light = 1.0f / 256.0f;
     std::vector<ReflectionProbe> reflection_probes;
     std::string default_cubemap;
-    std::array<uint32_t, 6> skybox_texture_ids = {};
+    struct SkyFace
+    {
+        float u[3];
+        uint32_t texture;
+        float v[3];
+        float exposure;
+    };
+    std::array<SkyFace, 6> sky_faces{};
+    float sky_exposure = 1.0f;
 
     void Reset()
     {
@@ -246,7 +257,7 @@ struct RenderScene
         sun_spread_angle = 0.0f;
         reflection_probes.clear();
         default_cubemap.clear();
-        skybox_texture_ids.fill(0);
+        sky_faces = {};
     }
 
     void EnsureFallbackTextures(gpu::DevicePtr const& device, gpu::CommandBuffer& cmd_buffer,

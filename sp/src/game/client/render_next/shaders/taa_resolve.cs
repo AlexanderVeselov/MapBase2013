@@ -1,3 +1,5 @@
+#include "color_space.hlsli"
+
 Texture2D<float4> g_current_color : register(t0);
 Texture2D<float2> g_velocity : register(t1);
 Texture2D<float> g_depth : register(t2);
@@ -111,14 +113,15 @@ void main(uint3 dispatch_thread_id : SV_DispatchThreadID)
     float4 resolved = current_sample;
     if (history_valid)
     {
-        // Clamp RGB and alpha together: clamping only RGB over a transparent background
-        // leaves premultiplied color with zero alpha, which composites as glowing trails.
+        // Additive light can have zero coverage. Reject stale coverage
+        // before clamping history, leaving the current contribution intact.
         float4 history_sample = g_history_color.SampleLevel(g_history_sampler, history_uv, 0.0f);
+        if (abs(history_sample.a - current_sample.a) > 0.125f)
+            history_sample = current_sample;
         history_sample = clamp(history_sample, neighborhood_min, neighborhood_max);
         resolved = InverseReinhardToneMap(lerp(ReinhardToneMap(current_sample), ReinhardToneMap(history_sample),
             kHistoryWeight));
-        resolved.rgb = min(resolved.rgb, resolved.a);
     }
 
-    g_output_color[dispatch_thread_id.xy] = resolved;
+    g_output_color[dispatch_thread_id.xy] = float4(LinearToSrgb(resolved.rgb), resolved.a);
 }

@@ -23,6 +23,7 @@ struct Material
         kDecalModulate = 65536,
         kNoCull = 131072, // $nocull: drawn without back-face culling.
         kOpaqueAlpha = 262144, // The shader writes alpha 1 (UnlitTwoTexture).
+        kNoDebugOverride = 1048576,
         kGrate = 524288 // Alpha-tested chain link or metal grating.
     };
 
@@ -70,6 +71,9 @@ class SourceMaterialManager
 {
 public:
     void Reset();
+    void UpdateAnimatedTextures(gpu::DevicePtr const& device, gpu::CommandBuffer& cmd_buffer,
+        std::unordered_map<gpu::Image*, gpu::ImageLayout>& image_layouts, RenderScene& scene,
+        SourceTextureManager& textures);
 
     uint32_t LoadMaterial(gpu::DevicePtr const& device, gpu::CommandBuffer& cmd_buffer,
         std::unordered_map<gpu::Image*, gpu::ImageLayout>& image_layouts, RenderScene& scene,
@@ -79,5 +83,17 @@ private:
     void EnsureFallbackMaterial(RenderScene& scene);
 
 private:
+    struct AnimatedLayer
+    {
+        uint32_t material_id;
+        std::string material_name;
+        std::string texture_name;
+        char const* frame_var;
+        SourceTextureManager::Usage usage;
+        uint32_t Material::*field;
+        int frames;
+        int frame;
+    };
+    std::vector<AnimatedLayer> animated_layers_;
     std::unordered_map<std::string, uint32_t> material_ids_by_name_;
 };

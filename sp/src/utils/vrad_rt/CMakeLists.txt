@@ -32,6 +32,15 @@ if(BUILD_TESTING)
     target_include_directories(test_lightmaps PRIVATE ../../public)
     add_test(NAME lightmap_loader COMMAND test_lightmaps)
     set(RENDER_NEXT "${CMAKE_CURRENT_SOURCE_DIR}/../../game/client/render_next")
+    add_executable(test_render_math test_render_math.cpp)
+    target_compile_features(test_render_math PRIVATE cxx_std_20)
+    target_compile_definitions(test_render_math PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN
+        $<$<CONFIG:Debug>:_HAS_ITERATOR_DEBUGGING=0>)
+    target_include_directories(test_render_math PRIVATE ../../public "${GPU}/src/d3d12")
+    target_link_libraries(test_render_math PRIVATE GpuApi)
+    add_dependencies(test_render_math bake_assets)
+    add_test(NAME render_math_gpu COMMAND test_render_math "${RENDER_NEXT}/shaders"
+        "${CMAKE_CURRENT_SOURCE_DIR}/test_render_math.hlsl")
     add_executable(test_cascades test_cascades.cpp)
     target_compile_features(test_cascades PRIVATE cxx_std_17)
     target_include_directories(test_cascades PRIVATE "${RENDER_NEXT}")
@@ -40,7 +49,10 @@ if(BUILD_TESTING)
     target_compile_features(test_motion_history PRIVATE cxx_std_17)
     target_include_directories(test_motion_history PRIVATE "${RENDER_NEXT}")
     add_test(NAME entity_motion_history COMMAND test_motion_history)
-    foreach(shader render_shadowmap.vs render_shadowmap.ps render_scene.vs render_scene.ps render_translucent.ps)
+    foreach(shader copy_depth.cs render_decal.ps render_scene.vs render_scene.ps
+            render_shadowmap.vs render_shadowmap.ps render_sky.cs render_translucent.ps
+            rt_prepass.ps rt_reflect_rays.cs rt_reflect_shade.cs rt_resolve.cs
+            rt_sun_finalize.cs rt_sun_rays.cs taa_resolve.cs)
         get_filename_component(stage "${shader}" LAST_EXT)
         string(SUBSTRING "${stage}" 1 2 stage)
         add_test(NAME "compile_${shader}" COMMAND "${DXC}/dxc.exe" -T "${stage}_6_5" -E main -Zpr

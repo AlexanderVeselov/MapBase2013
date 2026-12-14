@@ -573,7 +573,9 @@ std::vector<PackedLightmapRect> BuildLightmapAtlas(BspLoadData const& bsp, Light
         int const luxel_count = width * height;
         // Source blends animated styles in linear space before packing. Style zero can be packed once.
         bool const pack_ldr = ldr && style_count == 1 && face.styles[0] == 0;
-        lightmap.ldr_transfer = ldr && !pack_ldr ? 1u : 0u;
+        // 1: styled LDR. 2: full page already packed, NoSun still linear
+        // so the shader can insert direct sun before the nonlinear transfer.
+        lightmap.ldr_transfer = !ldr ? 0u : pack_ldr ? 2u : 1u;
         lightmap.direction_stride = float(width + 2) / atlas.width;
         lightmap.style_stride = float(height + 2) / atlas.height;
 
@@ -591,7 +593,7 @@ std::vector<PackedLightmapRect> BuildLightmapAtlas(BspLoadData const& bsp, Light
                         std::array<Vector, 4> luxels;
                         for (int direction = 0; direction < directions; ++direction)
                             luxels[direction] = DecodeLightmapLuxel(samples[index + luxel_count * direction]);
-                        if (pack_ldr)
+                        if (pack_ldr && &pixels == &atlas.pixels)
                             ConvertLdrLightmapLuxels(luxels, directions);
                         for (int direction = 0; direction < directions; ++direction)
                         {
@@ -1198,13 +1200,32 @@ struct BspGeometryBuilder
             *out_material_index = texture_index;
         }
 
+        size_t const first = out_vertices.size();
         if (face.dispinfo != -1)
-        {
             BuildDisplacementGeometry(fi, face, tex, texture_index, face_first_vertex);
-            return;
-        }
+        else
+            BuildPolygonFaceGeometry(fi, face, tex, face_first_vertex);
 
-        BuildPolygonFaceGeometry(fi, face, tex, face_first_vertex);
+        // Source TangentSpaceComputeBasis: keep the world basis independent
+        // of the normal texture's sampling transform, including mirrored UVs.
+        auto const& axes = tex.textureVecsTexelsPerWorldUnits;
+        Vector const s(axes[0][0], axes[0][1], axes[0][2]);
+        Vector const t(axes[1][0], axes[1][1], axes[1][2]);
+        if (face.planenum >= bsp.planes.size())
+            return;
+        // The BSP plane already includes the face orientation.
+        Vector const plane = bsp.planes[face.planenum].normal;
+        float const handedness = plane.Dot(s.Cross(t)) > 0 ? 1.0f : -1.0f;
+        for (size_t i = first; i < out_vertices.size(); ++i)
+        {
+            Vertex& v = out_vertices[i];
+            Vector tangent = v.normal.Cross(t);
+            if (VectorNormalize(tangent) > 1e-8f)
+            {
+                (tangent * -handedness).CopyToArray(v.tangent);
+                v.tangent[3] = handedness;
+            }
+        }
     }
 
     template<typename TOnRangeBuilt>
@@ -1791,6 +1812,7 @@ void LoadBsp(char const* filename, RenderScene& io_scene, gpu::DevicePtr const& 
         return;
     }
 
+    io_scene.min_world_light = (hdr.version >= 20 ? 1.0f : 20.0f) / 256.0f;
     ReadStaticProps(bsp_bytes, bsp_size, hdr, out_static_props);
     ReadStaticDecals(bsp_bytes, bsp_size, hdr, out_decal_data.static_decals);
     io_scene.sun_spread_angle = ReadSunSpreadAngle(bsp_bytes, bsp_size, hdr);

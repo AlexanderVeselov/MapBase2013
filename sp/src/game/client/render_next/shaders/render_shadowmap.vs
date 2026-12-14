@@ -23,6 +23,7 @@ struct InstanceData
     uint is_visible;
     uint static_color_offset;
     uint lightmap_index;
+    uint use_coverage;
 };
 
 StructuredBuffer<InstanceData> g_scene_instances : register(t2);
@@ -46,6 +47,7 @@ struct VSOutput
     float2 texcoord : TEXCOORD0;
     uint material_index : TEXCOORD1;
     float blend_weight : TEXCOORD2;
+    nointerpolation uint model : TEXCOORD3;
 };
 
 VSOutput main(VSInput input)
@@ -85,5 +87,7 @@ VSOutput main(VSInput input)
     output.texcoord = input.texcoord;
     output.material_index = instance_data.material_index;
     output.blend_weight = input.blend_weight;
+    output.model = instance_data.static_color_offset != 0xFFFFFFFFu || instance_data.ambient_cube_offset != 0xFFFFFFFFu
+        || instance_data.bone_count > 0 || instance_data.use_coverage != 0;
     return output;
 }

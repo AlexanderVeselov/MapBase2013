@@ -14,7 +14,7 @@
 #include <unordered_map>
 
 void UploadSkyboxTexturesToGpu(gpu::DevicePtr const& device, gpu::CommandBuffer& cmd_buffer,
-    std::unordered_map<gpu::Image*, gpu::ImageLayout>& image_layouts, std::array<std::string, 6> const& skybox_texture_names,
+    std::unordered_map<gpu::Image*, gpu::ImageLayout>& image_layouts, std::array<SkyFaceSource, 6> const& skybox_texture_names,
     SourceTextureManager& texture_manager, RenderScene& out_scene);
 
 void UploadLightmapPair(gpu::DevicePtr const& device, gpu::CommandBuffer& cmd_buffer,

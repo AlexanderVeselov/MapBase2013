@@ -15,6 +15,7 @@ public:
         bool preserve_background, CClientRenderablesList const* renderables) = 0;
     virtual bool DrawsEntity(IClientRenderable const* renderable) const = 0;
     virtual void ReloadPipelines() = 0;
+    virtual void PresentDebugView() {}
 };
 
 RenderNext* GetRenderNextInstance();

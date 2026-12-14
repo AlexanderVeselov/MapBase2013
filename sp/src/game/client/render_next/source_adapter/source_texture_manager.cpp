@@ -2,6 +2,9 @@
 #include "source_texture_manager.h"
 
 #include "filesystem.h"
+#include "mathlib/compressed_vector.h"
+#include "materialsystem/imaterialsystemhardwareconfig.h"
+#include "tier2/tier2.h"
 #include "tier1/utlbuffer.h"
 #include "vtf/vtf.h"
 
@@ -17,6 +20,8 @@ struct LoadedTextureData
     uint32_t width = 0;
     uint32_t height = 0;
     uint32_t layer_count = 1;
+    uint32_t sampling = 0;
+    bool linear_hdr = false;
     // Layer-major: mip_pixels[layer * mip_count + mip].
     std::vector<std::vector<uint8_t>> mip_pixels;
 };
@@ -29,7 +34,7 @@ std::array<uint8_t, 16> MakeFallbackTexturePixels()
 std::string StripExtension(std::string path)
 {
     size_t extension_pos = path.find_last_of('.');
-    if (extension_pos != std::string::npos)
+    if (extension_pos != std::string::npos && !Q_stricmp(path.c_str() + extension_pos, ".vtf"))
     {
         path.erase(extension_pos);
     }
@@ -265,7 +270,7 @@ bool ConvertTexturePixels(uint8_t const* input, ::ImageFormat format, uint8_t* o
     return true;
 }
 
-bool LoadTextureRgba(char const* texture_name, LoadedTextureData& out_texture, bool cubemap)
+bool LoadTextureRgba(char const* texture_name, LoadedTextureData& out_texture, bool cubemap, bool rgbs, int frame)
 {
     if (!texture_name || texture_name[0] == '\0')
     {
@@ -303,10 +308,20 @@ bool LoadTextureRgba(char const* texture_name, LoadedTextureData& out_texture, b
             break;
         }
 
-        constexpr ::ImageFormat kDstFormat = IMAGE_FORMAT_RGBA8888;
+        if (vtf_texture->FrameCount() <= 0)
+            break;
+        if (frame < 0 || frame >= vtf_texture->FrameCount())
+            frame = 0;
+        int const flags = vtf_texture->Flags();
+        // High bits of 2D handles select the sampler in material_sampling.hlsli.
+        out_texture.sampling = cubemap ? 0u : ((flags & TEXTUREFLAGS_CLAMPS ? 1u : 0u)
+            | (flags & TEXTUREFLAGS_CLAMPT ? 2u : 0u) | (flags & TEXTUREFLAGS_POINTSAMPLE ? 4u : 0u));
+        auto const format = vtf_texture->Format();
+        out_texture.linear_hdr = rgbs || format == IMAGE_FORMAT_RGBA16161616F || format == IMAGE_FORMAT_RGBA16161616;
+        auto const kDstFormat = out_texture.linear_hdr ? IMAGE_FORMAT_RGBA16161616F : IMAGE_FORMAT_RGBA8888;
         out_texture.width = static_cast<uint32_t>(width);
         out_texture.height = static_cast<uint32_t>(height);
-        int mip_count = vtf_texture->MipCount();
+        int mip_count = (flags & TEXTUREFLAGS_NOMIP) ? 1 : vtf_texture->MipCount();
         if (mip_count <= 0)
         {
             break;
@@ -334,8 +349,36 @@ bool LoadTextureRgba(char const* texture_name, LoadedTextureData& out_texture, b
             {
                 std::vector<uint8_t>& mip_pixels = out_texture.mip_pixels[size_t(face) * mip_count + mip_level];
                 mip_pixels.resize(image_size);
-                if (!ConvertTexturePixels(vtf_texture->ImageData(0, face, mip_level), vtf_texture->Format(),
-                    mip_pixels.data(), mip_width, mip_height))
+                auto* source = vtf_texture->ImageData(frame, face, mip_level);
+                if (format == IMAGE_FORMAT_RGBA16161616F)
+                    std::memcpy(mip_pixels.data(), source, image_size);
+                else if (out_texture.linear_hdr)
+                {
+                    // RGBS stores an independent multiplier per texel, so decode
+                    // before filtering. Source integer HDR uses 12 fractional bits.
+                    size_t const count = size_t(mip_width) * mip_height;
+                    std::vector<uint8_t> rgba;
+                    if (rgbs)
+                    {
+                        rgba.resize(count * 4);
+                        if (!ConvertTexturePixels(source, format, rgba.data(), mip_width, mip_height))
+                        {
+                            out_texture.mip_pixels.clear();
+                            break;
+                        }
+                    }
+                    for (size_t i = 0; i < count * 4; ++i)
+                    {
+                        float16 value;
+                        if (rgbs)
+                            value.SetFloat(i % 4 == 3 ? 1.0f : rgba[i] * rgba[i | 3] * (8.0f / (255.0f * 255.0f)));
+                        else
+                            value.SetFloat((source[2*i] | (source[2*i+1] << 8)) / (i % 4 == 3 ? 65535.0f : 4096.0f));
+                        uint16_t bits = value.GetBits();
+                        std::memcpy(mip_pixels.data() + 2*i, &bits, sizeof(bits));
+                    }
+                }
+                else if (!ConvertTexturePixels(source, format, mip_pixels.data(), mip_width, mip_height))
                 {
                     out_texture.mip_pixels.clear();
                     break;
@@ -372,6 +415,16 @@ void SourceTextureManager::EnsureFallbackTexture(gpu::DevicePtr const& device, g
         return;
     }
 
+    for (unsigned i = 1; i <= material_samplers_.size(); ++i)
+    {
+        gpu::SamplerDesc sampler;
+        if (i & 1) sampler.address_u = gpu::SamplerAddressMode::kClampToEdge;
+        if (i & 2) sampler.address_v = gpu::SamplerAddressMode::kClampToEdge;
+        if (i & 4) sampler.min_filter = sampler.mag_filter = gpu::SamplerFilter::kNearest;
+        else sampler.max_anisotropy = 8;
+        material_samplers_[i - 1] = device->GetSampler(sampler);
+    }
+
     std::array<uint8_t, 16> fallback_pixels = MakeFallbackTexturePixels();
     gpu::ImagePtr fallback_texture = CreateTextureImage(device, cmd_buffer, image_layouts, 2, 2, gpu::ImageFormat::kRGBA8_UNorm,
         {std::vector<uint8_t>(fallback_pixels.begin(), fallback_pixels.end())});
@@ -398,8 +451,14 @@ void SourceTextureManager::EnsureFallbackTexture(gpu::DevicePtr const& device, g
         Warning("render_next: failed to create fallback cube map\n");
 }
 
+void SourceTextureManager::BindMaterialSamplers(gpu::DescriptorSet& descriptors) const
+{
+    for (uint32_t i = 0; i < material_samplers_.size(); ++i)
+        descriptors.BindSampler(*material_samplers_[i], i + 3, 2);
+}
+
 uint32_t SourceTextureManager::LoadTexture(gpu::DevicePtr const& device, gpu::CommandBuffer& cmd_buffer,
-    std::unordered_map<gpu::Image*, gpu::ImageLayout>& image_layouts, char const* texture_name, Usage usage)
+    std::unordered_map<gpu::Image*, gpu::ImageLayout>& image_layouts, char const* texture_name, Usage usage, int frame)
 {
     EnsureFallbackTexture(device, cmd_buffer, image_layouts);
 
@@ -410,7 +469,13 @@ uint32_t SourceTextureManager::LoadTexture(gpu::DevicePtr const& device, gpu::Co
 
     bool cubemap = usage == Usage::kCubemap;
     bool srgb = usage == Usage::kSrgb;
-    std::string texture_key = std::string(cubemap ? "cube:" : srgb ? "srgb:" : "") + texture_name;
+    bool const hdr = cubemap && g_pMaterialSystemHardwareConfig
+        && g_pMaterialSystemHardwareConfig->GetHDRType() != HDR_TYPE_NONE;
+    std::string stem = StripExtension(texture_name);
+    bool const explicit_hdr = stem.size() >= 4 && !Q_stricmp(stem.c_str() + stem.size() - 4, ".hdr");
+    if (cubemap && explicit_hdr)
+        stem.resize(stem.size() - 4);
+    std::string texture_key = std::to_string(int(usage)) + (hdr ? ":hdr:" : ":") + stem + ":" + std::to_string(frame);
     auto existing = texture_ids_by_name_.find(texture_key);
     if (existing != texture_ids_by_name_.end())
     {
@@ -429,7 +494,8 @@ uint32_t SourceTextureManager::LoadTexture(gpu::DevicePtr const& device, gpu::Co
     }
 
     LoadedTextureData texture_data;
-    if (!LoadTextureRgba(texture_name, texture_data, cubemap))
+    bool const loaded_hdr = hdr && LoadTextureRgba((stem + ".hdr").c_str(), texture_data, true, false, frame);
+    if (!loaded_hdr && !LoadTextureRgba(stem.c_str(), texture_data, cubemap, usage == Usage::kSkyRGBS, frame))
     {
         texture_ids_by_name_.emplace(texture_key, 0u);
         return 0;
@@ -441,8 +507,12 @@ uint32_t SourceTextureManager::LoadTexture(gpu::DevicePtr const& device, gpu::Co
         texture = CreateTextureImage(device, cmd_buffer, image_layouts, texture_data.width, texture_data.height,
             // LDR envmaps are bound with sRGB reads (lightmappedgeneric_dx9_helper.cpp), so texels are
             // decoded before filtering.
-            srgb || cubemap ? gpu::ImageFormat::kRGBA8_SRGB : gpu::ImageFormat::kRGBA8_UNorm, texture_data.mip_pixels,
+            texture_data.linear_hdr ? gpu::ImageFormat::kRGBA16_Float :
+                srgb || (cubemap && !loaded_hdr) ? gpu::ImageFormat::kRGBA8_SRGB : gpu::ImageFormat::kRGBA8_UNorm, texture_data.mip_pixels,
             texture_data.layer_count);
+        if (texture && (loaded_hdr || usage == Usage::kSkyRGBS))
+            DevMsg(2, "RenderNext %s '%s' uploaded as %s\n", loaded_hdr ? "HDR cubemap" : "RGBS sky",
+                stem.c_str(), texture_data.linear_hdr ? "RGBA16F" : "RGBA8");
     }
     catch (std::exception const& error)
     {
@@ -471,6 +541,7 @@ uint32_t SourceTextureManager::LoadTexture(gpu::DevicePtr const& device, gpu::Co
     }
 
     uint32_t texture_id = static_cast<uint32_t>(textures_.size());
+    texture_id |= texture_data.sampling << 16;
     textures_.push_back(std::move(texture));
     texture_ids_by_name_.emplace(std::move(texture_key), texture_id);
     return texture_id;
@@ -489,6 +560,7 @@ gpu::ImagePtr const& SourceTextureManager::GetTexture(uint32_t texture_id) const
         return empty_texture;
     }
 
+    texture_id &= 0xffffu;
     if (texture_id >= textures_.size() || !textures_[texture_id])
     {
         return textures_[0];

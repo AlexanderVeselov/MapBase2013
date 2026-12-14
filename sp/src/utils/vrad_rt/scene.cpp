@@ -284,9 +284,13 @@ void AddChart(Layout& layout, Scene& scene, Mesh const& mesh, Face& f, size_t in
             if (center.z < 0) base.flags |= 8; // No coverage. Gather adjacent valid samples only.
             if (directions == 1)
                 continue;
-            Vec t = Normal(Cross(hit.n, tex.uv[0].dir)), s = Normal(Cross(t, hit.n));
-            if (Dot(flat, Cross(tex.uv[0].dir, tex.uv[1].dir)) < 0)
-                t = t * (-1);
+            // Match Source TangentSpaceComputeBasis and RenderNext's BSP vertices.
+            float sign = Dot(flat, Cross(tex.uv[0].dir, tex.uv[1].dir)) > 0 ? 1.f : -1.f;
+            Vec s = Cross(hit.n, tex.uv[1].dir);
+            if (Dot(s,s) < 1e-16f)
+                s = Cross(hit.n, std::abs(hit.n.z) < .9f ? Vec{0,0,1} : Vec{0,1,0});
+            s = Normal(s) * (-sign);
+            Vec t = Cross(hit.n, s) * sign;
             Vec basis[] = {{0.81649658f, 0, 0.57735027f}, {-0.40824829f, 0.70710678f, 0.57735027f},
                 {-0.40824829f, -0.70710678f, 0.57735027f}};
             for (int j = 0; j < 3; ++j)

@@ -8,7 +8,8 @@ cbuffer g_RootConstants : register(b1)
 {
     uint2 g_size;
     float g_pixel_spread; // angle of one pixel, for the ray cone footprint at the hit
-    uint g_debug;         // r_rendernext_rt_reflections_debug
+    uint g_debug; // r_rendernext_rt_reflections_debug
+    uint g_instance_count, g_cube_count, g_color_count, g_face_count;
 };
 
 StructuredBuffer<float4x4> g_scene_transforms : register(t1);
@@ -50,6 +51,11 @@ void main(uint3 thread_id : SV_DispatchThreadID)
         tri = g_static_triangles[record.x];
     else
         tri = g_dynamic_triangles[record.x];
+    if (tri.instance_index >= g_instance_count)
+    {
+        g_reflection[pixel] = float4(1, 0, 1, 1);
+        return;
+    }
     if (g_debug == 2)
     {
         uint2 raster = g_raster_ids[pixel];
@@ -60,19 +66,12 @@ void main(uint3 thread_id : SV_DispatchThreadID)
     }
     if (g_debug == 3)
     {
-        uint instance_count, stride;
-        g_scene_instances.GetDimensions(instance_count, stride);
+        SceneInstance owner = g_scene_instances[tri.instance_index];
         float3 debug_color = float3(0, 1, 0);
-        if (tri.instance_index >= instance_count)
-            debug_color = float3(1, 0, 1);
-        else
-        {
-            SceneInstance owner = g_scene_instances[tri.instance_index];
-            if (tri.first_index < owner.index_offset || tri.first_index + 3 > owner.index_offset + owner.index_count)
-                debug_color = float3(1, 0, 0);
-            else if (owner.is_visible != 1 && owner.is_visible != 3)
-                debug_color = float3(1, 1, 0);
-        }
+        if (tri.first_index < owner.index_offset || tri.first_index + 3 > owner.index_offset + owner.index_count)
+            debug_color = float3(1, 0, 0);
+        else if (owner.is_visible != kInstanceVisible && owner.is_visible != kInstanceColorOnly)
+            debug_color = float3(1, 1, 0);
         g_reflection[pixel] = float4(debug_color, 1);
         return;
     }
@@ -82,13 +81,37 @@ void main(uint3 thread_id : SV_DispatchThreadID)
     float2 barycentrics = asfloat(record.zw);
     float3 w = float3(1 - barycentrics.x - barycentrics.y, barycentrics.x, barycentrics.y);
     uint3 ids = uint3(g_indices[tri.first_index], g_indices[tri.first_index + 1], g_indices[tri.first_index + 2]);
+    if (g_debug == 4)
+    {
+        uint block = instance.ambient_cube_offset;
+        bool vhv = instance.static_color_offset != 0xFFFFFFFFu;
+        bool cube = block != 0xFFFFFFFFu;
+        bool invalid = instance.lightmap_index >= g_face_count;
+        if (vhv)
+        {
+            uint start = instance.static_color_offset;
+            invalid = invalid || start >= g_color_count || max(ids.x, max(ids.y, ids.z)) >= g_color_count - start;
+        }
+        else if (cube)
+        {
+            invalid = invalid || block >= g_cube_count || g_cube_count - block < 6;
+            if (!invalid)
+            {
+                float count = g_scene_ambient_cubes[block].w;
+                invalid = !(count >= 0 && count <= 16 && count * 4 <= g_cube_count - block - 6);
+            }
+        }
+        float3 debug_color = vhv ? float3(0,1,0) : cube ? float3(0,0,1) : float3(1,0,0);
+        g_reflection[pixel] = float4(invalid ? 1.0f : debug_color, 1);
+        return;
+    }
     SceneVertex a = g_vertices[instance.vertex_offset + ids.x];
     SceneVertex b = g_vertices[instance.vertex_offset + ids.y];
     SceneVertex c = g_vertices[instance.vertex_offset + ids.z];
 
     float3 e1 = tri.v1 - tri.v0;
     float3 e2 = tri.v2 - tri.v0;
-    float3 geometric_normal = normalize(cross(e1, e2));
+    float3 geometric_normal = normalize(cross(e2, e1));
     bool skinned = instance.bone_count > 0 && instance.bone_offset != 0xFFFFFFFFu;
 
     PSInput input;
@@ -102,6 +125,7 @@ void main(uint3 thread_id : SV_DispatchThreadID)
     input.ambient_cube_offset = instance.ambient_cube_offset;
     input.modulation = instance.color;
     input.local_cubemap = instance.local_cubemap;
+    input.use_coverage = instance.use_coverage;
     input.curr_clip_position = 0;
     input.prev_clip_position = 0;
     if (skinned)
@@ -147,23 +171,6 @@ void main(uint3 thread_id : SV_DispatchThreadID)
         input.lighting_kind = 2;
     }
 
-    if (g_debug == 4)
-    {
-        uint cube_count, static_count, stride;
-        g_scene_ambient_cubes.GetDimensions(cube_count, stride);
-        g_static_colors.GetDimensions(static_count, stride);
-        float3 debug_color = input.lighting_kind == 0 ? float3(1, 0, 0)
-            : input.lighting_kind == 1 ? float3(0, 1, 0) : float3(0, 0, 1);
-        if (instance.ambient_cube_offset != 0xFFFFFFFFu && (instance.ambient_cube_offset + 6 > cube_count
-                || g_scene_ambient_cubes[instance.ambient_cube_offset].w > 16.0f
-                || instance.ambient_cube_offset + 6 + 4 * (uint)g_scene_ambient_cubes[instance.ambient_cube_offset].w > cube_count))
-            debug_color = 1;
-        if (instance.static_color_offset != 0xFFFFFFFFu && instance.static_color_offset + max(ids.x, max(ids.y, ids.z)) >= static_count)
-            debug_color = 1;
-        g_reflection[pixel] = float4(debug_color, 1);
-        return;
-    }
-
     // Ray cone footprint: the pixel's spread over the camera ray and the reflected ray. The triangle's
     // edges scaled to it stand in for the screen space derivatives, which keeps texture filtering and
     // the tangent frame consistent.
@@ -176,6 +183,7 @@ void main(uint3 thread_id : SV_DispatchThreadID)
     s_uv_y = (c.uv - a.uv) * scale;
 
     s_reflection_hit = true;
+    s_hit_view = -normalize(ray.direction);
     float4 color = ShadeSurface(input, true, front_face);
     g_reflection[pixel] = float4(max(color.rgb, 0.0f), 1.0f);
 }

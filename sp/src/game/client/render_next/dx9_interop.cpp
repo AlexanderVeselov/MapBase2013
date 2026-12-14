@@ -285,10 +285,13 @@ bool PrepareDX9Frame(gpu::Device& device, gpu::ImagePtr& color, gpu::ImagePtr& d
     return true;
 }
 
-void CompositeDX9Frame(bool preserve_background)
+void CompositeDX9Frame(bool preserve_background, bool replay_debug)
 {
+    size_t index = replay_debug ? (interop.next_frame + interop.frames.size() - 1) % interop.frames.size() : interop.next_frame;
+    auto& frame = interop.frames[index];
+    if (replay_debug && (!interop.device || !frame.pending))
+        return;
     auto& device = *interop.device;
-    auto& frame = interop.frames[interop.next_frame];
     Check(interop.saved_state->Capture(), "Capture Source render state");
 
     try
@@ -306,12 +309,12 @@ void CompositeDX9Frame(bool preserve_background)
             Check(device.SetSamplerState(sampler, D3DSAMP_MIPFILTER, D3DTEXF_NONE), "Disable mip filter");
             Check(device.SetSamplerState(sampler, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP), "Clamp U");
             Check(device.SetSamplerState(sampler, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP), "Clamp V");
-            Check(device.SetSamplerState(sampler, D3DSAMP_SRGBTEXTURE, FALSE), "Disable sRGB sampler conversion");
+            Check(device.SetSamplerState(sampler, D3DSAMP_SRGBTEXTURE, preserve_background && sampler == 0), "Set composite sRGB read");
         }
 
         struct RenderState { D3DRENDERSTATETYPE type; DWORD value; };
         RenderState const states[] = {
-            {D3DRS_ZENABLE, D3DZB_TRUE}, {D3DRS_ZWRITEENABLE, TRUE}, {D3DRS_ZFUNC, D3DCMP_ALWAYS},
+            {D3DRS_ZENABLE, static_cast<DWORD>(!replay_debug)}, {D3DRS_ZWRITEENABLE, static_cast<DWORD>(!replay_debug)}, {D3DRS_ZFUNC, D3DCMP_ALWAYS},
             // Transparent fragments over the native sky have accumulated premultiplied color.
             {D3DRS_ALPHABLENDENABLE, static_cast<DWORD>(preserve_background)},
             {D3DRS_SRCBLEND, D3DBLEND_ONE}, {D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA},
@@ -319,7 +322,7 @@ void CompositeDX9Frame(bool preserve_background)
             {D3DRS_ALPHATESTENABLE, FALSE}, {D3DRS_STENCILENABLE, FALSE},
             {D3DRS_CULLMODE, D3DCULL_NONE}, {D3DRS_FILLMODE, D3DFILL_SOLID}, {D3DRS_CLIPPLANEENABLE, 0},
             {D3DRS_SCISSORTESTENABLE, FALSE}, {D3DRS_FOGENABLE, FALSE}, {D3DRS_DITHERENABLE, FALSE},
-            {D3DRS_SRGBWRITEENABLE, FALSE}, {D3DRS_COLORWRITEENABLE, 0xf}, {D3DRS_MULTISAMPLEMASK, 0xffffffff}
+            {D3DRS_SRGBWRITEENABLE, static_cast<DWORD>(preserve_background)}, {D3DRS_COLORWRITEENABLE, 0xf}, {D3DRS_MULTISAMPLEMASK, 0xffffffff}
         };
         for (auto const& state : states)
             Check(device.SetRenderState(state.type, state.value), "Set DX9 composite render state");
@@ -339,7 +342,9 @@ void CompositeDX9Frame(bool preserve_background)
     Check(interop.saved_state->Apply(), "Restore Source render state");
     Check(frame.finished->Issue(D3DISSUE_END), "Signal DX9 composite completion");
     frame.pending = true;
-    interop.next_frame = (interop.next_frame + 1) % interop.frames.size();
+    // Signal after the last read of this image, including a diagnostic replay.
+    if (!replay_debug)
+        interop.next_frame = (interop.next_frame + 1) % interop.frames.size();
 }
 
 void ReleaseDX9Interop()

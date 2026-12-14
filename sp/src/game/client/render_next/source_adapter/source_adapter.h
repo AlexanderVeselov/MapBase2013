@@ -16,7 +16,7 @@ class SourceAdapter final : public EngineAdapter
 public:
     char const* GetLevelName() const override;
     char const* GetSkyName() const override;
-    void GetSkyboxTextureNames(std::array<std::string, 6>& out_texture_names) const override;
+    void GetSkyboxFaces(std::array<SkyFaceSource, 6>& out_texture_names) const override;
 
     void BuildWorldScene(char const* level_name, RenderScene& out_scene, gpu::DevicePtr const& device,
         gpu::CommandBuffer& cmd_buffer, std::unordered_map<gpu::Image*, gpu::ImageLayout>& image_layouts,

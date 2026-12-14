@@ -36,7 +36,7 @@ void TaaTask::EnsureHistoryTexture(RenderTaskContext& context)
 
     context.backend.image_layouts.erase(history_texture_.get());
     history_texture_ = device_->CreateImage(width, height, gpu::ImageFormat::kBGRA8_UNorm,
-        gpu::ImageFlags::kShaderResource | gpu::ImageFlags::kStorage);
+        gpu::ImageFlags::kShaderResource | gpu::ImageFlags::kStorage | gpu::ImageFlags::kSrgbViews);
     has_valid_history_ = false;
 }
 
@@ -59,10 +59,13 @@ void TaaTask::Execute(RenderTaskContext& context)
     TransitionRenderImage(context.backend, context.backend_resources.color_texture, gpu::ImageLayout::kShaderReadWrite);
 
     descriptor_set_->Clear();
-    descriptor_set_->BindImage(*context.backend_resources.scene_color_texture, 0);
+    // Filter premultiplied history in linear light. A disabled resolve is a byte-for-byte copy.
+    gpu::ImageView color_view;
+    color_view.srgb = context.taa_enabled && has_valid_history_;
+    descriptor_set_->BindImage(*context.backend_resources.scene_color_texture, color_view, 0);
     descriptor_set_->BindImage(*context.backend_resources.velocity_texture, 1);
     descriptor_set_->BindImage(*context.backend_resources.depth_texture, 2);
-    descriptor_set_->BindImage(*history_input, 3);
+    descriptor_set_->BindImage(*history_input, color_view, 3);
     descriptor_set_->BindImage(*context.backend_resources.color_texture, 4);
     descriptor_set_->BindSampler(*history_sampler_, 5);
 
@@ -88,5 +91,5 @@ void TaaTask::Execute(RenderTaskContext& context)
     TransitionRenderImage(context.backend, history_texture_, gpu::ImageLayout::kCopyDst);
     context.backend.cmd_buffer->CopyImage(history_texture_, context.backend_resources.color_texture);
     TransitionRenderImage(context.backend, history_texture_, gpu::ImageLayout::kShaderRead);
-    has_valid_history_ = true;
+    has_valid_history_ = context.taa_enabled;
 }

@@ -58,6 +58,7 @@ struct SceneInstance
     uint is_visible;
     uint static_color_offset;
     uint lightmap_index;
+    uint use_coverage;
 };
 
 // bsp_loader.h Vertex

@@ -57,18 +57,20 @@ void RenderScene::EnsureFallbackTextures(gpu::DevicePtr const& device, gpu::Comm
 }
 
 void UploadSkyboxTexturesToGpu(gpu::DevicePtr const& device, gpu::CommandBuffer& cmd_buffer,
-    std::unordered_map<gpu::Image*, gpu::ImageLayout>& image_layouts, std::array<std::string, 6> const& skybox_texture_names,
+    std::unordered_map<gpu::Image*, gpu::ImageLayout>& image_layouts, std::array<SkyFaceSource, 6> const& skybox_texture_names,
     SourceTextureManager& texture_manager, RenderScene& out_scene)
 {
     out_scene.EnsureFallbackTextures(device, cmd_buffer, image_layouts);
 
-    out_scene.skybox_texture_ids.fill(0);
-    for (size_t face_index = 0; face_index < skybox_texture_names.size(); ++face_index)
+    for (size_t i = 0; i < skybox_texture_names.size(); ++i)
     {
-        out_scene.skybox_texture_ids[face_index] =
-            texture_manager.LoadTexture(device, cmd_buffer, image_layouts, skybox_texture_names[face_index].c_str());
+        auto const& source = skybox_texture_names[i];
+        auto& face = out_scene.sky_faces[i];
+        face.texture = texture_manager.LoadTexture(device, cmd_buffer, image_layouts,
+            source.name.c_str(), source.usage) & 0xffffu;
+        std::copy_n(source.transform[0], 3, face.u);
+        std::copy_n(source.transform[1], 3, face.v);
     }
-
 }
 
 void UploadLightmapPair(gpu::DevicePtr const& device, gpu::CommandBuffer& cmd_buffer,

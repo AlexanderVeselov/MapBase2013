@@ -1,12 +1,21 @@
+#include "color_space.hlsli"
+
 cbuffer SkyCamera : register(b0)
 {
     float4x4 g_inverse_view_proj;
 };
 
+struct SkyFace
+{
+    float3 u;
+    uint texture_id;
+    float3 v;
+    float exposure;
+};
+
 cbuffer g_RootConstants : register(b1)
 {
-    uint4 g_sky_texture_ids_0_3;
-    uint2 g_sky_texture_ids_4_5;
+    SkyFace g_faces[6];
 };
 
 static const uint RENDER_NEXT_MAX_TEXTURES = 2048;
@@ -22,22 +31,18 @@ float2 ComputeFaceUv(float3 direction, uint face_index)
     if (face_index == 0)
     {
         uv = float2(-direction.y, -direction.z) / abs(direction.x);
-        uv.y = uv.y * 2.0f + 1.0f;
     }
     else if (face_index == 1)
     {
         uv = float2(direction.y, -direction.z) / abs(direction.x);
-        uv.y = uv.y * 2.0f + 1.0f;
     }
     else if (face_index == 2)
     {
         uv = float2(direction.x, -direction.z) / abs(direction.y);
-        uv.y = uv.y * 2.0f + 1.0f;
     }
     else if (face_index == 3)
     {
         uv = float2(-direction.x, -direction.z) / abs(direction.y);
-        uv.y = uv.y * 2.0f + 1.0f;
     }
     else if (face_index == 4)
     {
@@ -67,32 +72,6 @@ uint SelectFace(float3 direction)
     return direction.z >= 0.0f ? 4 : 5;
 }
 
-uint GetSkyTextureIndex(uint face_index)
-{
-    if (face_index == 0)
-    {
-        return g_sky_texture_ids_0_3.x;
-    }
-    if (face_index == 1)
-    {
-        return g_sky_texture_ids_0_3.y;
-    }
-    if (face_index == 2)
-    {
-        return g_sky_texture_ids_0_3.z;
-    }
-    if (face_index == 3)
-    {
-        return g_sky_texture_ids_0_3.w;
-    }
-    if (face_index == 4)
-    {
-        return g_sky_texture_ids_4_5.x;
-    }
-
-    return g_sky_texture_ids_4_5.y;
-}
-
 [numthreads(16, 16, 1)]
 void main(uint3 dispatch_thread_id : SV_DispatchThreadID)
 {
@@ -116,7 +95,10 @@ void main(uint3 dispatch_thread_id : SV_DispatchThreadID)
     float3 direction = normalize(far_world - near_world);
 
     uint face_index = SelectFace(direction);
-    float2 face_uv = saturate(ComputeFaceUv(direction, face_index));
-    uint texture_index = GetSkyTextureIndex(face_index);
-    g_output_tex[dispatch_thread_id.xy] = g_textures[NonUniformResourceIndex(texture_index)].SampleLevel(g_sky_sampler, face_uv, 0.0f);
+    SkyFace face = g_faces[face_index];
+    float3 uvw = float3(ComputeFaceUv(direction, face_index), 1);
+    float2 face_uv = float2(dot(face.u, uvw), dot(face.v, uvw));
+    float3 rgb = g_textures[NonUniformResourceIndex(face.texture_id)].SampleLevel(g_sky_sampler, face_uv, 0).rgb;
+    rgb = LinearToSrgb(rgb * face.exposure);
+    g_output_tex[dispatch_thread_id.xy] = float4(rgb, 1);
 }

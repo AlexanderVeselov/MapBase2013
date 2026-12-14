@@ -179,6 +179,7 @@ void RayTracingTask::Initialize(gpu::DevicePtr const& device)
 void RayTracingTask::UpdateSceneBindings(gpu::BufferPtr const& camera_buffer, RenderScene const& scene,
     SourceTextureManager const& texture_manager)
 {
+    bindings_ready_ = false;
     if (!prepass_set_ || !scene.instances.GpuBuffer() || !scene.vertices.GpuBuffer())
         return;
 
@@ -203,12 +204,15 @@ void RayTracingTask::UpdateSceneBindings(gpu::BufferPtr const& camera_buffer, Re
 
     gpu::DescriptorSet& resolve = *resolve_set_;
     resolve.Clear();
+    resolve.BindBuffer(*camera_buffer, 12);
     resolve.BindBuffer(*scene.vertices.GpuBuffer(), 7);
     resolve.BindBuffer(*scene.indices.GpuBuffer(), 8);
     resolve.BindBuffer(*scene.materials.GpuBuffer(), 9);
     resolve.BindBuffer(*scene.instances.GpuBuffer(), 10);
     resolve.BindImageArray(textures, 0, 1);
     resolve.BindSampler(*texture_sampler_, 0, 2);
+    texture_manager.BindMaterialSamplers(prepass);
+    texture_manager.BindMaterialSamplers(resolve);
 
     // ShadeSurface at the reflection hits takes the opaque pass's bindings (DrawSceneTask).
     std::vector<gpu::ImageDescriptor> cubemaps(kMaxMaterialTextures);
@@ -239,6 +243,7 @@ void RayTracingTask::UpdateSceneBindings(gpu::BufferPtr const& camera_buffer, Re
     TryBind([&] { shade.BindBuffer(*scene.indices.GpuBuffer(), 14); });
     TryBind([&] { shade.BindImageArray(textures, 0, 1); });
     TryBind([&] { shade.BindSampler(*texture_sampler_, 0, 2); });
+    texture_manager.BindMaterialSamplers(shade);
     TryBind([&] { shade.BindSampler(*lightmap_sampler_, 1, 2); });
     TryBind([&] { shade.BindSampler(*shadowmap_sampler_, 2, 2); });
     TryBind([&] { shade.BindImage(*(scene.lightmap_texture ? scene.lightmap_texture : placeholder), 0, 3); });
@@ -300,6 +305,10 @@ void RayTracingTask::EnsureBuffer(RrBuffer& buffer, size_t size, uint32_t stride
     size = AlignUp((std::max)(size, size_t(stride)), stride);
     if (buffer.buffer && buffer.buffer->GetSize() >= size)
         return;
+    // A second BVH build can grow shared index/scratch storage while the
+    // first build still references it in the unsubmitted command list.
+    if (buffer.buffer)
+        uploads_.push_back(buffer.buffer);
     ReleaseBuffer(buffer);
     buffer.buffer = device_->CreateBuffer(size, stride, gpu::BufferFlags::kShaderResource | gpu::BufferFlags::kStorage);
     if (rt_radeonrays::GetDevicePtr(rr_context_, *buffer.buffer, &buffer.ptr) != RR_SUCCESS)
@@ -308,6 +317,7 @@ void RayTracingTask::EnsureBuffer(RrBuffer& buffer, size_t size, uint32_t stride
 
 void RayTracingTask::Reset()
 {
+    bindings_ready_ = false;
     static_casters_.clear();
     static_collected_ = false;
     static_.triangles.clear();
@@ -333,7 +343,8 @@ void RayTracingTask::EnsureTargets(RenderTaskContext& context)
     EnsureBuffer(static_hits_, pixels * kRrHitSize, kRrHitSize);
     EnsureBuffer(dynamic_hits_, pixels * kRrHitSize, kRrHitSize);
     size_t trace_scratch = 0;
-    rrGetTraceMemoryRequirements(rr_context_, static_cast<uint32_t>(pixels), &trace_scratch);
+    if (rrGetTraceMemoryRequirements(rr_context_, static_cast<uint32_t>(pixels), &trace_scratch) != RR_SUCCESS)
+        throw std::runtime_error("RadeonRays: cannot determine trace scratch size");
     EnsureBuffer(trace_scratch_, trace_scratch, 4);
     if (!ray_state_ || ray_state_->GetSize() < pixels * 4)
     {
@@ -663,8 +674,17 @@ void RayTracingTask::TraceRounds(RenderTaskContext& context, uint32_t mode)
         uint32_t has_static;
         uint32_t has_dynamic;
         uint32_t mode;
-    } resolve = {width, height, r_dynamic_shadows_rt_alphatest.GetBool() ? 1u : 0u, has_static ? 1u : 0u,
-        has_dynamic ? 1u : 0u, mode};
+        uint32_t instance_count;
+        uint32_t debug;
+        uint32_t coverage_samples;
+        float pixel_spread;
+        float padding[2];
+        Vector camera_origin;
+    } resolve = {width, height, (mode == kResolveReflection || r_dynamic_shadows_rt_alphatest.GetBool()) ? 1u : 0u,
+        has_static ? 1u : 0u,
+        has_dynamic ? 1u : 0u, mode, context.scene.instances.Size(),
+        static_cast<uint32_t>(r_rendernext_rt_reflections_debug.GetInt()), context.scene.coverage_samples,
+        2.0f * context.tan_half_fov.x / (std::max)(width, 1u), {}, context.camera_origin};
     // Rays continue past transparent texels and past surfaces that do not count this frame: casters
     // that are not drawn for reflection rays, drawn surfaces that cast no shadow for shadow rays.
     uint32_t const rounds = static_cast<uint32_t>(r_dynamic_shadows_rt_alpha_layers.GetInt());
@@ -816,7 +836,10 @@ void RayTracingTask::TraceReflections(RenderTaskContext& context)
         uint32_t width, height;
         float pixel_spread;
         uint32_t debug;
-    } shade_constants = {width, height, pixel_spread, static_cast<uint32_t>(r_rendernext_rt_reflections_debug.GetInt())};
+        uint32_t instances, cubes, colors, faces;
+    } shade_constants = {width, height, pixel_spread, static_cast<uint32_t>(r_rendernext_rt_reflections_debug.GetInt()),
+        context.scene.instances.Size(), context.scene.ambient_cubes.Size(), context.scene.static_colors.Size(),
+        context.scene.face_lightmaps.Size()};
     commands.BindPipeline(reflect_shade_pipeline_);
     commands.BindDescriptorSet(reflect_shade_set_);
     commands.SetRootConstants(&shade_constants, sizeof(shade_constants));
@@ -838,12 +861,13 @@ void RayTracingTask::Execute(RenderTaskContext& context)
 
     RenderScene const& scene = context.scene;
     bool const shadows = context.rt_sun_shadows && scene.lights.Size() != 0;
-    if ((!shadows && !context.rt_reflections) || !bindings_ready_ || !scene.vertices.GpuBuffer()
-        || !scene.indices.GpuBuffer() || !EnsureContext())
+    if (!shadows && !context.rt_reflections)
         return;
 
     try
     {
+        if (!bindings_ready_ || !scene.vertices.GpuBuffer() || !scene.indices.GpuBuffer() || !rr_context_)
+            throw std::runtime_error("RadeonRays: missing scene resources");
         if (rt_radeonrays::GetCommandStream(rr_context_, *context.backend.cmd_buffer, &rr_stream_) != RR_SUCCESS)
             throw std::runtime_error("RadeonRays: rrGetCommandStreamFromD3D12CommandList failed");
 
@@ -864,7 +888,7 @@ void RayTracingTask::Execute(RenderTaskContext& context)
         BuildGeometry(context, static_, false);
         BuildGeometry(context, dynamic_, true);
         if (static_.built_count == 0 && dynamic_.built_count == 0)
-            return;
+            throw std::runtime_error("RadeonRays: empty acceleration structure");
         DrawPrepass(context);
         PrepareTrace(context);
         if (shadows)
@@ -872,13 +896,11 @@ void RayTracingTask::Execute(RenderTaskContext& context)
         if (context.rt_reflections)
             TraceReflections(context);
     }
-    catch (std::exception const& e)
+    catch (...)
     {
-        // Leave the opaque pass on its fallbacks and stop retrying.
-        Warning("RenderNext ray tracing disabled: %s\n", e.what());
-        DestroyRadeonRays();
+        // The list may already contain RR commands. Abort the entire frame,
+        // keeping resources alive until RenderView discards the command list.
         rr_failed_ = true;
-        context.rt_sun_visibility = nullptr;
-        context.rt_reflection = nullptr;
+        throw;
     }
 }

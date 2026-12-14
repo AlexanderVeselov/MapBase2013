@@ -2290,6 +2290,10 @@ void CViewRender::RenderView( const CViewSetup &view, int nClearFlags, int whatT
 		}
 
 		PerformScreenSpaceEffects( 0, 0, view.width, view.height );
+#ifdef SOURCE_SDK_RENDER_NEXT
+		if ( GetRenderNext() )
+			GetRenderNext()->PresentDebugView();
+#endif
 
 		if ( g_pMaterialSystemHardwareConfig->GetHDRType() == HDR_TYPE_INTEGER )
 		{

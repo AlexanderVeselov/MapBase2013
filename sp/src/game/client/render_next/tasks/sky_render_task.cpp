@@ -42,10 +42,10 @@ char const* SkyRenderTask::GetName() const
 
 void SkyRenderTask::Execute(RenderTaskContext& context)
 {
-    if (context.preserve_background)
+    if (context.preserve_background || context.debug_view)
     {
         TransitionRenderImage(context.backend, context.backend_resources.scene_color_texture, gpu::ImageLayout::kRenderTarget);
-        context.backend.cmd_buffer->ClearImage(context.backend_resources.scene_color_texture, 0.0f, 0.0f, 0.0f, 0.0f);
+        context.backend.cmd_buffer->ClearImage(context.backend_resources.scene_color_texture, 0.0f, 0.0f, 0.0f, context.debug_view ? 1.0f : 0.0f);
         return;
     }
 
@@ -53,8 +53,10 @@ void SkyRenderTask::Execute(RenderTaskContext& context)
     descriptor_set_->BindImage(*context.backend_resources.scene_color_texture, 6);
     context.backend.cmd_buffer->BindPipeline(pipeline_);
     context.backend.cmd_buffer->BindDescriptorSet(descriptor_set_);
-    context.backend.cmd_buffer->SetRootConstants(context.scene.skybox_texture_ids.data(),
-        sizeof(uint32_t) * context.scene.skybox_texture_ids.size());
+    auto faces = context.scene.sky_faces;
+    for (auto& face : faces)
+        face.exposure = context.scene.sky_exposure;
+    context.backend.cmd_buffer->SetRootConstants(faces.data(), sizeof(faces));
     context.backend.cmd_buffer->Dispatch((context.viewport_width + 15) / 16, (context.viewport_height + 15) / 16, 1);
     context.backend.cmd_buffer->StorageBarrier(context.backend_resources.scene_color_texture);
 }

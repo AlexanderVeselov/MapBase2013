@@ -18,7 +18,7 @@ namespace
 std::string StripExtension(std::string path)
 {
     size_t extension_pos = path.find_last_of('.');
-    if (extension_pos != std::string::npos)
+    if (extension_pos != std::string::npos && !Q_stricmp(path.c_str() + extension_pos, ".vtf"))
     {
         path.erase(extension_pos);
     }
@@ -168,6 +168,8 @@ void ResolveMaterialProperties(IMaterial* material, Material& out_material)
         out_material.flags |= Material::kDecalModulate | Material::kUnlit;
     if (material->GetMaterialVarFlag(MATERIAL_VAR_NOCULL))
         out_material.flags |= Material::kNoCull;
+    if (material->GetMaterialVarFlag(MATERIAL_VAR_NO_DEBUG_OVERRIDE))
+        out_material.flags |= Material::kNoDebugOverride;
     if (material->GetMaterialVarFlag(MATERIAL_VAR_HALFLAMBERT))
         out_material.flags |= Material::kHalfLambert;
     if (material->GetMaterialVarFlag(MATERIAL_VAR_SELFILLUM))
@@ -323,6 +325,41 @@ void ResolveMaterialProperties(IMaterial* material, Material& out_material)
 void SourceMaterialManager::Reset()
 {
     material_ids_by_name_.clear();
+    animated_layers_.clear();
+}
+
+// Source's AnimatedTexture proxy advances material frame variables on bind.
+// Evaluate shared material proxies once per frame, outside the draw loop.
+void SourceMaterialManager::UpdateAnimatedTextures(gpu::DevicePtr const& device, gpu::CommandBuffer& cmd_buffer,
+    std::unordered_map<gpu::Image*, gpu::ImageLayout>& image_layouts, RenderScene& scene,
+    SourceTextureManager& textures)
+{
+    uint32_t last = UINT32_MAX;
+    IMaterial* source = nullptr;
+    for (AnimatedLayer& layer : animated_layers_)
+    {
+        if (layer.material_id != last)
+        {
+            last = layer.material_id;
+            source = FindNamedMaterial(layer.material_name.c_str());
+            if (source && source->HasProxy())
+                source->CallBindProxy(nullptr);
+        }
+        auto* var = DefinedMaterialVar(source, layer.frame_var);
+        int frame = var ? var->GetIntValue() : 0;
+        if (frame < 0 || frame >= layer.frames)
+            frame = 0;
+        if (frame == layer.frame)
+            continue;
+        layer.frame = frame;
+        uint32_t texture = textures.LoadTexture(device, cmd_buffer, image_layouts, layer.texture_name.c_str(),
+            layer.usage, frame);
+        if (texture)
+        {
+            scene.materials.Data()[layer.material_id].*layer.field = texture;
+            scene.materials.MarkDirtyRange(layer.material_id, 1);
+        }
+    }
 }
 
 void SourceMaterialManager::EnsureFallbackMaterial(RenderScene& scene)
@@ -357,11 +394,28 @@ uint32_t SourceMaterialManager::LoadMaterial(gpu::DevicePtr const& device, gpu::
     ResolveMaterialAlphaTestState(source_material, material);
     ResolveMaterialProperties(source_material, material);
     using Usage = SourceTextureManager::Usage;
-    auto load_texture = [&](char const* parameter, Usage usage = Usage::kRaw)
+    auto load_texture = [&](char const* parameter, Usage usage = Usage::kRaw,
+                            char const* frame_var = nullptr, uint32_t Material::*field = nullptr)
     {
         std::string name;
-        return ResolveTextureName(source_material, parameter, name)
-            ? texture_manager.LoadTexture(device, cmd_buffer, image_layouts, name.c_str(), usage) : 0u;
+        if (!ResolveTextureName(source_material, parameter, name))
+            return 0u;
+        int frame = 0;
+        if (frame_var && field)
+        {
+            auto* var = DefinedMaterialVar(source_material, parameter);
+            ITexture* tex = var && var->IsTexture() ? var->GetTextureValue() : nullptr;
+            int frames = tex ? tex->GetNumAnimationFrames() : 1;
+            if (frames > 1)
+            {
+                auto* value = DefinedMaterialVar(source_material, frame_var);
+                if (value && value->GetIntValue() >= 0 && value->GetIntValue() < frames)
+                    frame = value->GetIntValue();
+                animated_layers_.push_back({scene.materials.Size(), material_name, name, frame_var,
+                    usage, field, frames, frame});
+            }
+        }
+        return texture_manager.LoadTexture(device, cmd_buffer, image_layouts, name.c_str(), usage, frame);
     };
     // Both LightmappedGeneric and VertexLitGeneric enable sRGB reads for the base textures
     // (samplers 0 and 7). Decode texels before filtering like the hardware does, keeping
@@ -369,8 +423,8 @@ uint32_t SourceMaterialManager::LoadMaterial(gpu::DevicePtr const& device, gpu::
     char const* shader = source_material ? source_material->GetShaderName() : nullptr;
     bool vertex_lit = shader && (Q_stristr(shader, "VertexLitGeneric") || Q_stristr(shader, "UnlitGeneric"));
     material.flags |= Material::kSrgbAlbedo;
-    material.albedo_texture_id = load_texture("$basetexture", Usage::kSrgb);
-    material.albedo2_texture_id = load_texture("$basetexture2", Usage::kSrgb);
+    material.albedo_texture_id = load_texture("$basetexture", Usage::kSrgb, "$frame", &Material::albedo_texture_id);
+    material.albedo2_texture_id = load_texture("$basetexture2", Usage::kSrgb, "$frame2", &Material::albedo2_texture_id);
     if (material.alpha_test && material.blend == Material::kOpaque && material.albedo_texture_id)
     {
         auto* surface = DefinedMaterialVar(source_material, "$surfaceprop");
@@ -392,11 +446,11 @@ uint32_t SourceMaterialManager::LoadMaterial(gpu::DevicePtr const& device, gpu::
         }
     }
     bool const srgb_detail = vertex_lit ? material.detail_mode != 0 : material.detail_mode == 1;
-    material.detail_texture_id = load_texture("$detail", srgb_detail ? Usage::kSrgb : Usage::kRaw);
+    material.detail_texture_id = load_texture("$detail", srgb_detail ? Usage::kSrgb : Usage::kRaw, "$detailframe", &Material::detail_texture_id);
     if (shader && Q_stristr(shader, "UnlitTwoTexture"))
-        material.detail_texture_id = load_texture("$texture2", Usage::kSrgb); // sampler 1 reads sRGB
-    material.bump_texture_id = load_texture("$bumpmap");
-    material.bump2_texture_id = load_texture("$bumpmap2");
+        material.detail_texture_id = load_texture("$texture2", Usage::kSrgb, "$frame2", &Material::detail_texture_id); // sampler 1 reads sRGB
+    material.bump_texture_id = load_texture("$bumpmap", Usage::kRaw, "$bumpframe", &Material::bump_texture_id);
+    material.bump2_texture_id = load_texture("$bumpmap2", Usage::kRaw, "$bumpframe2", &Material::bump2_texture_id);
     material.blend_mask_id = load_texture("$blendmodulatetexture");
     // Only VertexLitGeneric has $selfillummask, and only together with $selfillum.
     if (vertex_lit && (material.flags & Material::kSelfIllum))
@@ -408,8 +462,8 @@ uint32_t SourceMaterialManager::LoadMaterial(gpu::DevicePtr const& device, gpu::
         material.envmap_id = texture_manager.LoadTexture(device, cmd_buffer, image_layouts, scene.default_cubemap.c_str(), Usage::kCubemap);
     }
     else
-        material.envmap_id = load_texture("$envmap", Usage::kCubemap);
-    material.envmap_mask_id = load_texture("$envmapmask");
+        material.envmap_id = load_texture("$envmap", Usage::kCubemap, "$envmapframe", &Material::envmap_id);
+    material.envmap_mask_id = load_texture("$envmapmask", Usage::kRaw, "$envmapmaskframe", &Material::envmap_mask_id);
     // A positive $phongexponent overrides the exponent texture (skin_dx9_helper).
     auto* phong_exponent = DefinedMaterialVar(source_material, "$phongexponent");
     if ((material.flags & Material::kPhong) && !(phong_exponent && phong_exponent->GetFloatValue() > 0.0f))

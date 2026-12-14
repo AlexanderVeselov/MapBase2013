@@ -24,7 +24,7 @@ constexpr std::array<char const*, 6> kSkyFaceSuffixes = {"rt", "lf", "bk", "ft",
 std::string StripExtension(std::string path)
 {
     size_t extension_pos = path.find_last_of('.');
-    if (extension_pos != std::string::npos)
+    if (extension_pos != std::string::npos && !Q_stricmp(path.c_str() + extension_pos, ".vtf"))
     {
         path.erase(extension_pos);
     }
@@ -45,7 +45,7 @@ bool TryResolveMaterialTexture(IMaterial* material, char const* var_name, std::s
         return false;
     }
 
-    ITexture* texture = texture_var->GetTextureValue();
+    ITexture* texture = texture_var->IsTexture() ? texture_var->GetTextureValue() : nullptr;
     if (texture && !texture->IsError())
     {
         out_texture_name = StripExtension(texture->GetName());
@@ -53,6 +53,8 @@ bool TryResolveMaterialTexture(IMaterial* material, char const* var_name, std::s
         return !out_texture_name.empty();
     }
 
+    if (texture_var->GetType() != MATERIAL_VAR_TYPE_STRING)
+        return false;
     char const* texture_name = texture_var->GetStringValue();
     if (!texture_name || texture_name[0] == '\0')
     {
@@ -64,40 +66,40 @@ bool TryResolveMaterialTexture(IMaterial* material, char const* var_name, std::s
     return !out_texture_name.empty();
 }
 
-std::string ResolveSkyFaceTextureName(char const* material_name)
+SkyFaceSource ResolveSkyFace(char const* material_name)
 {
-    if (!material_name || material_name[0] == '\0')
-    {
-        return {};
-    }
-
+    SkyFaceSource face;
+    face.name = material_name;
     IMaterial* material = materials->FindMaterial(material_name, TEXTURE_GROUP_SKYBOX, false);
     if (!material || IsErrorMaterial(material))
+        return face;
+    bool found = false;
+    auto* transform = material->FindVar("$basetexturetransform", &found, false);
+    if (found && transform && transform->GetType() == MATERIAL_VAR_TYPE_MATRIX)
     {
-        return StripExtension(material_name);
-    }
-
-    std::string texture_name;
-    HDRType_t hdr_type = g_pMaterialSystemHardwareConfig ? g_pMaterialSystemHardwareConfig->GetHDRType() : HDR_TYPE_NONE;
-    if (hdr_type != HDR_TYPE_NONE)
-    {
-        if (TryResolveMaterialTexture(material, "$hdrbasetexture", texture_name))
+        auto const& m = transform->GetMatrixValue();
+        for (int i = 0; i < 2; ++i)
         {
-            return texture_name;
-        }
-
-        if (TryResolveMaterialTexture(material, "$hdrcompressedtexture", texture_name))
-        {
-            return texture_name;
+            face.transform[i][0] = m[i][0];
+            face.transform[i][1] = m[i][1];
+            face.transform[i][2] = m[i][3];
         }
     }
-
-    if (TryResolveMaterialTexture(material, "$basetexture", texture_name))
+    if (g_pMaterialSystemHardwareConfig && g_pMaterialSystemHardwareConfig->GetHDRType() != HDR_TYPE_NONE)
     {
-        return texture_name;
+        if (TryResolveMaterialTexture(material, "$hdrcompressedtexture", face.name))
+        {
+            face.usage = SourceTextureManager::Usage::kSkyRGBS;
+            return face;
+        }
+        if (TryResolveMaterialTexture(material, "$hdrbasetexture", face.name))
+        {
+            face.usage = SourceTextureManager::Usage::kSkyHDR;
+            return face;
+        }
     }
-
-    return StripExtension(material_name);
+    TryResolveMaterialTexture(material, "$basetexture", face.name);
+    return face;
 }
 }
 
@@ -111,7 +113,7 @@ char const* SourceAdapter::GetSkyName() const
     return sv_skyname.GetString();
 }
 
-void SourceAdapter::GetSkyboxTextureNames(std::array<std::string, 6>& out_texture_names) const
+void SourceAdapter::GetSkyboxFaces(std::array<SkyFaceSource, 6>& out_texture_names) const
 {
     out_texture_names.fill({});
 
@@ -123,7 +125,7 @@ void SourceAdapter::GetSkyboxTextureNames(std::array<std::string, 6>& out_textur
 
     for (size_t face_index = 0; face_index < out_texture_names.size(); ++face_index)
     {
-        out_texture_names[face_index] = ResolveSkyFaceTextureName(("skybox/" + sky_name + kSkyFaceSuffixes[face_index]).c_str());
+        out_texture_names[face_index] = ResolveSkyFace(("skybox/" + sky_name + kSkyFaceSuffixes[face_index]).c_str());
     }
 }
 

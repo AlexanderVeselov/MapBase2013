@@ -21,6 +21,18 @@ cbuffer g_RootConstants : register(b1)
     uint g_has_static;
     uint g_has_dynamic;
     uint g_mode;
+    uint g_instance_count;
+    uint g_debug;
+    uint g_coverage_samples;
+    float g_pixel_spread;
+    float2 g_padding;
+    float3 g_camera_origin;
+};
+
+// First field of CameraCB, in the same row-vector convention as render_scene.vs.
+cbuffer ResolveCamera : register(b12)
+{
+    float4x4 g_view_projection;
 };
 
 RWStructuredBuffer<RrRay> g_rays : register(u0);
@@ -39,35 +51,63 @@ StructuredBuffer<SceneInstance> g_instances : register(t10);
 Texture2D g_textures[RENDER_NEW_MAX_TEXTURES] : register(t0, space1);
 SamplerState g_sampler : register(s0, space2);
 
-// ShadeSurface's opacity for the alpha test, without detail textures and blend masks.
-bool PassesAlphaTest(RtTriangle tri, float2 barycentrics)
+#include "material_sampling.hlsli"
+
+// Project the triangle's two world edges at the hit and invert their screen-space
+// Jacobian. This also works for triangles crossing the near plane.
+void PrimaryGradients(float3 hit, float3 e1, float3 e2, float2 uv1, float2 uv2,
+    out float2 dx, out float2 dy)
+{
+    dx = dy = 0;
+    float4 p = mul(float4(hit, 1), g_view_projection);
+    if (p.w <= 1e-5f)
+        return;
+    float4 a = mul(float4(e1, 0), g_view_projection);
+    float4 b = mul(float4(e2, 0), g_view_projection);
+    float2 scale = float2(0.5f, -0.5f) * g_size / p.w;
+    float2 u = (a.xy - (p.xy / p.w) * a.w) * scale;
+    float2 v = (b.xy - (p.xy / p.w) * b.w) * scale;
+    float det = u.x * v.y - u.y * v.x;
+    if (abs(det) < 1e-8f)
+        return;
+    dx = (uv1 * v.y - uv2 * u.y) / det;
+    dy = (uv2 * u.x - uv1 * v.x) / det;
+}
+
+bool PassesAlphaTest(RtTriangle tri, float2 barycentrics, RrRay ray, float t)
 {
     SceneInstance instance = g_instances[tri.instance_index];
     MaterialData material = g_materials[instance.material_index];
-    if (material.albedo_texture_id == 0)
-        return true;
-    if ((material.flags & (MATERIAL_ENVMAP_BASE_ALPHA | MATERIAL_SELFILLUM | MATERIAL_OPAQUE_ALPHA)) != 0)
-        return true;
-
     SceneVertex v0 = g_vertices[instance.vertex_offset + g_indices[tri.first_index]];
     SceneVertex v1 = g_vertices[instance.vertex_offset + g_indices[tri.first_index + 1]];
     SceneVertex v2 = g_vertices[instance.vertex_offset + g_indices[tri.first_index + 2]];
     float3 weights = float3(1 - barycentrics.x - barycentrics.y, barycentrics.x, barycentrics.y);
     float2 uv = v0.uv * weights.x + v1.uv * weights.y + v2.uv * weights.z;
 
-    // Mip 0, like vrad_rt: thin holes in distant fences still let the sun through.
-    float alpha = g_textures[NonUniformResourceIndex(material.albedo_texture_id)].SampleLevel(
-        g_sampler, TransformMaterialUV(uv, material.base_transform), 0).a;
-    if (material.albedo2_texture_id != 0)
+    float4 base, detail;
+    float blend, base_alpha;
+    bool model = instance.bone_count > 0 || instance.static_color_offset != 0xFFFFFFFFu
+        || instance.ambient_cube_offset != 0xFFFFFFFFu || instance.use_coverage != 0;
+    float2 dx = 0, dy = 0;
+    if (g_mode == kModeReflection)
     {
-        float blend = saturate(v0.blend_weight * weights.x + v1.blend_weight * weights.y + v2.blend_weight * weights.z);
-        float second = g_textures[NonUniformResourceIndex(material.albedo2_texture_id)].SampleLevel(
-            g_sampler, TransformMaterialUV(uv, material.base2_transform), 0).a;
-        alpha = lerp(alpha, second, blend);
+        float3 e1 = tri.v1 - tri.v0, e2 = tri.v2 - tri.v0;
+        float2 uv1 = v1.uv - v0.uv, uv2 = v2.uv - v0.uv;
+        if (g_debug == 1 || g_debug == 2)
+            PrimaryGradients(ray.origin + t * ray.direction, e1, e2, uv1, uv2, dx, dy);
+        else
+        {
+            float footprint = (length(ray.origin - g_camera_origin) + max(t, 0.0f)) * g_pixel_spread;
+            float scale = footprint * rsqrt(max(length(e1) * length(e2), 1e-12f));
+            dx = uv1 * scale;
+            dy = uv2 * scale;
+        }
     }
-    alpha *= material.opacity;
-    float reference = material.alpha_test_reference > 0.0f ? material.alpha_test_reference : 0.5f;
-    return alpha >= reference;
+    float alpha = SampleLayers(material, uv, dx, dy, dot(weights, float3(v0.blend_weight, v1.blend_weight, v2.blend_weight)),
+        model, false, base, detail, blend, base_alpha);
+    if (g_mode == kModeReflection && instance.use_coverage != 0 && g_coverage_samples > 1)
+        return round(saturate(alpha) * g_coverage_samples) == g_coverage_samples;
+    return alpha >= AlphaThreshold(material);
 }
 
 // RadeonRays reports barycentrics but no distance: recover it from the triangle.
@@ -128,13 +168,26 @@ void main(uint3 thread_id : SV_DispatchThreadID)
 
     bool open = !hit || (best.flags & kTriangleSky) != 0;
     bool surface = false;
-    if (!open)
+    if (!open && best.instance_index >= g_instance_count)
+    {
+        // Keep invalid owners for the diagnostic pass only. Never fetch their material or alpha.
+        surface = g_mode == kModeReflection && g_debug >= 2;
+        open = !surface;
+    }
+    else if (!open)
     {
         uint visibility = g_instances[best.instance_index].is_visible;
         bool counts = g_mode == kModeShadow
             ? (best.flags & kTriangleWorldCaster) != 0 || visibility == kInstanceVisible || visibility == kInstanceShadowOnly
             : visibility == kInstanceVisible || visibility == kInstanceColorOnly;
-        surface = counts && ((best.flags & kTriangleAlphaTest) == 0 || g_alpha_test == 0 || PassesAlphaTest(best, best_uv));
+        if (counts && g_mode == kModeReflection)
+        {
+            SceneInstance owner = g_instances[best.instance_index];
+            // Source/D3D front faces wind clockwise. Shadow rays remain two-sided.
+            bool front = dot(cross(best.v2 - best.v0, best.v1 - best.v0), ray.direction) < 0;
+            counts = owner.color.a >= 1 && (front || (g_materials[owner.material_index].flags & MATERIAL_NO_CULL));
+        }
+        surface = counts && ((best.flags & kTriangleAlphaTest) == 0 || g_alpha_test == 0 || PassesAlphaTest(best, best_uv, ray, best_t));
     }
     if (open || surface)
     {

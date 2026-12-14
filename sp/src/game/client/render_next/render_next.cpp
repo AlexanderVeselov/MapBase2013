@@ -111,6 +111,7 @@ public:
         return engine_adapter_.renderable_entity_adapter_.DrawsEntity(renderable);
     }
     void ReloadPipelines() override;
+    void PresentDebugView() override;
 
 private:
     void Initialize();
@@ -156,6 +157,9 @@ private:
     bool shadow_warning_ = false;
     bool rt_sun_shadows_ = false;
     bool rt_reflections_ = false;
+    int debug_view_ = 0;
+    int debug_frame_ = -1;
+    bool taa_enabled_ = false;
     Vector2D tan_half_fov_;
     Vector camera_origin_;
     Vector camera_forward_;
@@ -321,14 +325,22 @@ bool RenderImpl::RenderView(CViewSetup const& view_setup, float fog_max_density,
         }
         bool first_frame = !has_previous_view_projection_;
         RefreshShadowmaps();
-        rt_sun_shadows_ = shadowmaps_enabled_ && r_dynamic_shadows.GetInt() == 2 && ray_tracing_task_.IsAvailable();
-        rt_reflections_ = r_rendernext_rt_reflections.GetBool() && ray_tracing_task_.IsAvailable();
         UpdateLightStyles();
         UpdateDynamicLights();
         UpdateRenderableEntities(renderables);
+        rt_sun_shadows_ = shadowmaps_enabled_ && r_dynamic_shadows.GetInt() == 2 && ray_tracing_task_.IsAvailable();
+        rt_reflections_ = r_rendernext_rt_reflections.GetBool() && ray_tracing_task_.IsAvailable();
+        static ConVarRef debug("r_rendernext_rt_reflections_debug");
+        int const view = !rt_reflections_ ? 0 : debug.GetInt() ? debug.GetInt() + 1
+            : r_rendernext_rt_reflections.GetInt() == 2 ? 1 : 0;
+        if (view != debug_view_)
+            taa_task_.ResetHistory(backend_);
+        debug_view_ = view;
+        taa_enabled_ = r_rendernext_taa.GetBool() && !debug_view_;
         PrepareFrame(view_setup, fog_max_density);
         DrawScene(preserve_background);
         FinalizeFrame(preserve_background);
+        debug_frame_ = debug_view_ ? gpGlobals->framecount : -1;
         ClearSharedTargets();
         if (first_frame)
             DevMsg("RenderNext: composited the first frame into Source.\n");
@@ -341,6 +353,27 @@ bool RenderImpl::RenderView(CViewSetup const& view_setup, float fog_max_density,
         backend_.cmd_buffer.reset();
         ClearSharedTargets();
         return false;
+    }
+}
+
+// Source still renders native entities, bloom and color correction after the world.
+// Show diagnostic values unmodified after those passes, before the HUD.
+void RenderImpl::PresentDebugView()
+{
+    if (!ready_ || debug_frame_ != gpGlobals->framecount)
+        return;
+    debug_frame_ = -1;
+    CMatRenderContextPtr context(materials);
+    if (context->GetCallQueue())
+        return;
+    context->Flush();
+    try
+    {
+        CompositeDX9Frame(false, true);
+    }
+    catch (std::exception const& error)
+    {
+        Warning("RenderNext diagnostic composite failed: %s\n", error.what());
     }
 }
 
@@ -361,9 +394,7 @@ void RenderImpl::ReloadPipelines()
     }
 
     gpu::PipelineReloadResult result = backend_.device->ReloadPipelines();
-    draw_opaque_scene_task_.UpdateSceneBindings(backend_resources_.camera_buffer, scene_, texture_manager_);
-    draw_translucent_scene_task_.UpdateSceneBindings(backend_resources_.camera_buffer, scene_, texture_manager_);
-    render_shadowmaps_task_.UpdateSceneBindings(scene_, texture_manager_);
+    UpdateDrawBindings();
 
     if (result.success)
     {
@@ -415,8 +446,8 @@ void RenderImpl::SyncSceneToGpu()
 
 void RenderImpl::UploadSkyboxTextures()
 {
-    std::array<std::string, 6> skybox_texture_names;
-    engine_adapter_.GetSkyboxTextureNames(skybox_texture_names);
+    std::array<SkyFaceSource, 6> skybox_texture_names;
+    engine_adapter_.GetSkyboxFaces(skybox_texture_names);
     UploadSkyboxTexturesToGpu(backend_.device, *backend_.cmd_buffer, backend_.image_layouts, skybox_texture_names, texture_manager_, scene_);
 }
 
@@ -444,10 +475,8 @@ void RenderImpl::UpdateDrawBindings()
     draw_opaque_scene_task_.UpdateSceneBindings(backend_resources_.camera_buffer, scene_, texture_manager_);
     draw_translucent_scene_task_.UpdateSceneBindings(backend_resources_.camera_buffer, scene_, texture_manager_);
     if (shadowmaps_enabled_)
-    {
         render_shadowmaps_task_.UpdateSceneBindings(scene_, texture_manager_);
-        ray_tracing_task_.UpdateSceneBindings(backend_resources_.camera_buffer, scene_, texture_manager_);
-    }
+    ray_tracing_task_.UpdateSceneBindings(backend_resources_.camera_buffer, scene_, texture_manager_);
 }
 
 void RenderImpl::UpdateLightStyles()
@@ -498,6 +527,7 @@ void RenderImpl::UpdateDynamicLights()
         RuntimeLight& light = lights[dynamic_light_count_++];
         source.origin.CopyToArray(light.position);
         light.radius = source.radius;
+        light.min_light = (std::max)(scene_.min_world_light, source.minlight);
         light.color[0] = intensity * TexLightToLinear(source.color.r, source.color.exponent);
         light.color[1] = intensity * TexLightToLinear(source.color.g, source.color.exponent);
         light.color[2] = intensity * TexLightToLinear(source.color.b, source.color.exponent);
@@ -567,7 +597,7 @@ void RenderImpl::PrepareFrame(CViewSetup const& view_setup, float fog_max_densit
     // TAA: offset the rasterized positions by a sub-pixel Halton sample. Velocity and every
     // matrix shared with Source stay unjittered; the depth copy removes the offset again.
     jitter_ndc_.Init(0.0f, 0.0f);
-    if (r_rendernext_taa.GetBool())
+    if (taa_enabled_)
     {
         uint32_t sample_index = jitter_frame_index_++ % 8u + 1u;
         jitter_ndc_.x = (ComputeHalton(sample_index, 2) - 0.5f) * 2.0f / static_cast<float>(Max(viewport_width_, 1u));
@@ -624,6 +654,7 @@ void RenderImpl::PrepareFrame(CViewSetup const& view_setup, float fog_max_densit
         camera_frame_data.linear_tone_scale = render_context->GetToneMappingScaleLinear().x;
     }
 
+    scene_.sky_exposure = camera_frame_data.linear_tone_scale;
     UploadBufferData(backend_.device, *backend_.cmd_buffer, backend_resources_.camera_staging_buffer,
         backend_resources_.camera_buffer, &camera_frame_data, sizeof(camera_frame_data));
     UploadBufferData(backend_.device, *backend_.cmd_buffer, backend_resources_.inverse_view_proj_staging_buffer,
@@ -636,7 +667,8 @@ void RenderImpl::DrawScene(bool preserve_background)
 {
     RenderTaskContext task_context{backend_, backend_resources_, scene_, tan_half_fov_,
         viewport_width_, viewport_height_, shadowmaps_enabled_, preserve_background, camera_origin_, camera_forward_,
-        &clip_reprojection_matrix_, jitter_ndc_, r_rendernext_taa.GetBool()};
+        &clip_reprojection_matrix_, jitter_ndc_, taa_enabled_};
+    task_context.debug_view = debug_view_ != 0;
     task_context.rt_sun_shadows = rt_sun_shadows_;
     task_context.rt_reflections = rt_reflections_;
     render_graph_.Execute(task_context);
@@ -676,6 +708,8 @@ void RenderImpl::UpdateRenderableEntities(CClientRenderablesList const* renderab
         scene_.motion_history = {};
     engine_adapter_.UpdateRenderableEntities(scene_, renderables, backend_.device, *backend_.cmd_buffer,
         backend_.image_layouts, texture_manager_, material_manager_);
+    material_manager_.UpdateAnimatedTextures(backend_.device, *backend_.cmd_buffer, backend_.image_layouts,
+        scene_, texture_manager_);
     scene_.transforms.Sync(backend_.device, *backend_.cmd_buffer);
     scene_.prev_transforms.Sync(backend_.device, *backend_.cmd_buffer);
     scene_.prev_bones.Sync(backend_.device, *backend_.cmd_buffer);

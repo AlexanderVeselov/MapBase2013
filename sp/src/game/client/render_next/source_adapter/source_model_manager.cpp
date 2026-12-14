@@ -585,6 +585,7 @@ bool SourceModelManager::AppendInstanceRanges(std::vector<ModelMeshRange> const&
         instance.bone_count = bone_count;
         if (prop && !groups.empty())
         {
+            instance.use_coverage = 1;
             instance.static_color_offset = io_scene.static_colors.Size();
             for (size_t j = 0; j < range.group_sizes.size(); ++j)
             {

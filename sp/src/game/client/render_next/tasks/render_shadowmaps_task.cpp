@@ -106,6 +106,7 @@ void RenderShadowmapsTask::UpdateSceneBindings(RenderScene const& scene, SourceT
     descriptor_set_->BindBuffer(*scene.materials.GpuBuffer(), 8);
     descriptor_set_->BindImageArray(image_descriptors, 0, 1);
     descriptor_set_->BindSampler(*texture_sampler_, 0, 2);
+    texture_manager.BindMaterialSamplers(*descriptor_set_);
 }
 
 char const* RenderShadowmapsTask::GetName() const

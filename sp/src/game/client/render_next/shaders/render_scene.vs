@@ -22,6 +22,7 @@ struct InstanceData
     uint is_visible;
     uint static_color_offset;
     uint lightmap_index;
+    uint use_coverage;
 };
 
 StructuredBuffer<InstanceData> g_scene_instances : register(t2);
@@ -61,6 +62,7 @@ struct VSOutput
     nointerpolation float4 modulation : TEXCOORD11;
     nointerpolation uint local_cubemap : TEXCOORD12;
     float4 tangent : TEXCOORD13;
+    nointerpolation uint use_coverage : TEXCOORD14;
 };
 
 float3 VertexShaderAmbientLight(const float3 worldNormal, uint ambient_cube_offset)
@@ -146,6 +148,7 @@ VSOutput main(VSInput input, uint vertex_id : SV_VertexID)
     output.ambient_cube_offset = instance_data.ambient_cube_offset;
     output.modulation = instance_data.color;
     output.local_cubemap = instance_data.local_cubemap;
+    output.use_coverage = instance_data.use_coverage;
 
     output.prev_clip_position = mul(float4(prev_world_position_xyz, 1.0f), g_prev_view_projection);
 

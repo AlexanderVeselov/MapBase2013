@@ -37,7 +37,7 @@ public:
     char const* GetName() const override;
     void Execute(RenderTaskContext& context) override;
     // False once RadeonRays failed; RenderNext then keeps the shadow maps and cubemaps.
-    bool IsAvailable() const { return !rr_failed_; }
+    bool IsAvailable() { return bindings_ready_ && EnsureContext(); }
 
     // Matches RtTriangle in rt_common.hlsli. RadeonRays reads v0, v1, v2 as vertices with a 16 byte
     // stride.
