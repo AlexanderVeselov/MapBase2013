@@ -29,6 +29,7 @@ StructuredBuffer<InstanceData> g_scene_instances : register(t2);
 StructuredBuffer<uint> g_static_colors : register(t3);
 StructuredBuffer<float4x4> g_scene_bones : register(t4);
 StructuredBuffer<float4x4> g_scene_prev_transforms : register(t6);
+StructuredBuffer<float4x4> g_scene_prev_bones : register(t13);
 
 struct VSInput
 {
@@ -84,12 +85,14 @@ VSOutput main(VSInput input, uint vertex_id : SV_VertexID)
     InstanceData instance_data = g_scene_instances[g_draw_instance_id];
 
     float3 world_position_xyz;
+    float3 prev_world_position_xyz;
     float3 world_normal;
     float3 world_tangent;
     bool is_skinned = instance_data.bone_count > 0 && instance_data.bone_offset != 0xFFFFFFFFu;
     if (is_skinned)
     {
         world_position_xyz = float3(0.0f, 0.0f, 0.0f);
+        prev_world_position_xyz = 0.0f;
         world_normal = float3(0.0f, 0.0f, 0.0f);
         world_tangent = float3(0.0f, 0.0f, 0.0f);
         [unroll]
@@ -107,8 +110,11 @@ VSOutput main(VSInput input, uint vertex_id : SV_VertexID)
                 continue;
             }
 
-            float4x4 bone_matrix = g_scene_bones[instance_data.bone_offset + bone_index];
+            // Both palettes use this frame's offsets and already include the entity transform.
+            uint slot = instance_data.bone_offset + bone_index;
+            float4x4 bone_matrix = g_scene_bones[slot];
             world_position_xyz += mul(float4(input.position, 1.0f), bone_matrix).xyz * bone_weight;
+            prev_world_position_xyz += mul(float4(input.position, 1.0f), g_scene_prev_bones[slot]).xyz * bone_weight;
             world_normal += mul(input.normal, (float3x3)bone_matrix) * bone_weight;
             world_tangent += mul(input.tangent.xyz, (float3x3)bone_matrix) * bone_weight;
         }
@@ -118,6 +124,7 @@ VSOutput main(VSInput input, uint vertex_id : SV_VertexID)
         float4x4 model = g_scene_transforms[instance_data.transform_index];
         float4 static_world_position = mul(float4(input.position, 1.0f), model);
         world_position_xyz = static_world_position.xyz;
+        prev_world_position_xyz = mul(float4(input.position, 1.0f), g_scene_prev_transforms[instance_data.transform_index]).xyz;
         world_normal = mul(input.normal, (float3x3)model);
         world_tangent = mul(input.tangent.xyz, (float3x3)model);
     }
@@ -140,14 +147,7 @@ VSOutput main(VSInput input, uint vertex_id : SV_VertexID)
     output.modulation = instance_data.color;
     output.local_cubemap = instance_data.local_cubemap;
 
-    // Skinning keeps the current pose, but it still needs reprojection when the camera moves.
-    float4 prev_world_position = world_position;
-    if (!is_skinned)
-    {
-        float4x4 prev_model = g_scene_prev_transforms[instance_data.transform_index];
-        prev_world_position = mul(float4(input.position, 1.0f), prev_model);
-    }
-    output.prev_clip_position = mul(prev_world_position, g_prev_view_projection);
+    output.prev_clip_position = mul(float4(prev_world_position_xyz, 1.0f), g_prev_view_projection);
 
     float3 vertex_color = float3(1.0f, 1.0f, 1.0f);
     output.lighting_kind = 0;

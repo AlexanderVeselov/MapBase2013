@@ -3,6 +3,7 @@
 #include "bsp_loader.h"
 #include "sun_cascades.h"
 #include "mirrored_buffer.h"
+#include "motion_history.h"
 #include "source_adapter/source_material_manager.h"
 
 #include "gpu_command_buffer.hpp"
@@ -177,11 +178,13 @@ struct RenderScene
     MirroredBuffer<Vertex> vertices{gpu::BufferFlags::kShaderResource};
     MirroredBuffer<uint32_t> indices{gpu::BufferFlags::kShaderResource};
     MirroredBuffer<SceneTransform> transforms{gpu::BufferFlags::kShaderResource};
-    gpu::BufferPtr prev_transforms;
+    MirroredBuffer<SceneTransform> prev_transforms{gpu::BufferFlags::kShaderResource};
     unsigned vhv_count = 0;
     uint32_t coverage_samples = 1;
     MirroredBuffer<uint32_t> static_colors{gpu::BufferFlags::kShaderResource};
     MirroredBuffer<SceneBoneMatrix> bones{gpu::BufferFlags::kShaderResource};
+    MirroredBuffer<SceneBoneMatrix> prev_bones{gpu::BufferFlags::kShaderResource};
+    MotionHistory<SceneTransform, SceneBoneMatrix> motion_history;
     MirroredBuffer<AmbientCubeColorData> ambient_cubes{gpu::BufferFlags::kShaderResource};
     MirroredBuffer<SceneLight> lights{gpu::BufferFlags::kShaderResource};
     MirroredBuffer<ShadowMatrix> shadow_matrices{gpu::BufferFlags::kShaderResource};
@@ -217,8 +220,10 @@ struct RenderScene
         vertices.Reset();
         indices.Reset();
         transforms.Reset();
-        prev_transforms.reset();
+        prev_transforms.Reset();
         bones.Reset();
+        prev_bones.Reset();
+        motion_history = {};
         vhv_count = 0;
         static_colors.Reset();
         ambient_cubes.Reset();

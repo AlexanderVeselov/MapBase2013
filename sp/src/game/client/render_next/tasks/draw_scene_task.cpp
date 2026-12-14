@@ -124,7 +124,8 @@ void DrawSceneTask::UpdateSceneBindings(gpu::BufferPtr const& camera_buffer, Ren
     descriptor_set_->BindBuffer(*scene.static_colors.GpuBuffer(), 3);
     descriptor_set_->BindBuffer(*scene.bones.GpuBuffer(), 4);
     descriptor_set_->BindBuffer(*scene.ambient_cubes.GpuBuffer(), 5);
-    descriptor_set_->BindBuffer(*(scene.prev_transforms ? scene.prev_transforms : scene.transforms.GpuBuffer()), 6);
+    descriptor_set_->BindBuffer(*scene.prev_transforms.GpuBuffer(), 6);
+    descriptor_set_->BindBuffer(*scene.prev_bones.GpuBuffer(), 13);
     descriptor_set_->BindBuffer(*scene.lights.GpuBuffer(), 7);
     descriptor_set_->BindBuffer(*scene.materials.GpuBuffer(), 8);
     descriptor_set_->BindBuffer(*scene.shadow_matrices.GpuBuffer(), 9);

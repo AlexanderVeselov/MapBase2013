@@ -194,7 +194,8 @@ void RayTracingTask::UpdateSceneBindings(gpu::BufferPtr const& camera_buffer, Re
     TryBind([&] { prepass.BindBuffer(*scene.static_colors.GpuBuffer(), 3); });
     TryBind([&] { prepass.BindBuffer(*scene.bones.GpuBuffer(), 4); });
     TryBind([&] { prepass.BindBuffer(*scene.ambient_cubes.GpuBuffer(), 5); });
-    TryBind([&] { prepass.BindBuffer(*(scene.prev_transforms ? scene.prev_transforms : scene.transforms.GpuBuffer()), 6); });
+    TryBind([&] { prepass.BindBuffer(*scene.prev_transforms.GpuBuffer(), 6); });
+    TryBind([&] { prepass.BindBuffer(*scene.prev_bones.GpuBuffer(), 13); });
     TryBind([&] { prepass.BindBuffer(*scene.lights.GpuBuffer(), 7); });
     TryBind([&] { prepass.BindBuffer(*scene.materials.GpuBuffer(), 8); });
     TryBind([&] { prepass.BindImageArray(textures, 0, 1); });

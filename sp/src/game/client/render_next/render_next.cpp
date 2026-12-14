@@ -115,7 +115,6 @@ public:
 private:
     void Initialize();
     void ClearSharedTargets();
-    void SnapshotCurrentTransformsAsPrevious();
     void BuildScene(char const* level_name);
     void SyncSceneToGpu();
     void UploadSkyboxTextures();
@@ -233,7 +232,8 @@ void RenderImpl::Initialize()
     scene_.EnsureFallbackTextures(backend_.device, *backend_.cmd_buffer, backend_.image_layouts);
     scene_.transforms.Append(MakeIdentitySceneTransform());
     scene_.transforms.Sync(backend_.device, *backend_.cmd_buffer);
-    SnapshotCurrentTransformsAsPrevious();
+    scene_.prev_transforms.Sync(backend_.device, *backend_.cmd_buffer);
+    scene_.prev_bones.Sync(backend_.device, *backend_.cmd_buffer);
     scene_.bones.Sync(backend_.device, *backend_.cmd_buffer);
     scene_.static_colors.Sync(backend_.device, *backend_.cmd_buffer);
     scene_.ambient_cubes.Sync(backend_.device, *backend_.cmd_buffer);
@@ -298,7 +298,11 @@ bool RenderImpl::RenderView(CViewSetup const& view_setup, float fog_max_density,
     try
     {
         if (!PrepareDX9Frame(*backend_.device, backend_resources_.color_texture, backend_resources_.shared_depth_texture))
+        {
+            has_previous_view_projection_ = false;
+            taa_task_.ResetHistory(backend_);
             return false;
+        }
 
         if (ResizeRenderTargets(backend_, backend_resources_, backend_resources_.color_texture->GetWidth(),
             backend_resources_.color_texture->GetHeight()))
@@ -371,29 +375,6 @@ void RenderImpl::ReloadPipelines()
     }
 }
 
-void RenderImpl::SnapshotCurrentTransformsAsPrevious()
-{
-    gpu::BufferPtr const& current_transforms = scene_.transforms.GpuBuffer();
-    if (!current_transforms)
-    {
-        scene_.prev_transforms.reset();
-        return;
-    }
-
-    uint64_t required_size = current_transforms->GetSize();
-    if (!scene_.prev_transforms)
-    {
-        scene_.prev_transforms = backend_.device->CreateBuffer(required_size, sizeof(SceneTransform),
-            gpu::BufferFlags::kShaderResource);
-    }
-    else if (scene_.prev_transforms->GetSize() < required_size)
-    {
-        scene_.prev_transforms->Resize(required_size);
-    }
-
-    backend_.cmd_buffer->CopyBuffer(current_transforms, 0, scene_.prev_transforms, 0, required_size);
-}
-
 void RenderImpl::BuildScene(char const* level_name)
 {
     EnsureRenderCommandBuffer(backend_);
@@ -425,7 +406,6 @@ void RenderImpl::SyncSceneToGpu()
     if (shadowmaps_enabled_)
         Msg("RenderNext CSM: .nosun near, .rt far, %u cascades at %u x %u.\n",
             RenderScene::kMaxShadowmaps, RenderScene::kShadowmapResolution, RenderScene::kShadowmapResolution);
-    SnapshotCurrentTransformsAsPrevious();
     UploadSkyboxTextures();
     UpdateDrawBindings();
     sky_render_task_.UpdateBindings(backend_resources_, scene_, texture_manager_);
@@ -664,7 +644,6 @@ void RenderImpl::DrawScene(bool preserve_background)
 
 void RenderImpl::FinalizeFrame(bool preserve_background)
 {
-    SnapshotCurrentTransformsAsPrevious();
     // GpuApi maps kUndefined to DX12 COMMON. Return both imports to it before the DX9 reads.
     TransitionRenderImage(backend_, backend_resources_.color_texture, gpu::ImageLayout::kUndefined);
     TransitionRenderImage(backend_, backend_resources_.shared_depth_texture, gpu::ImageLayout::kUndefined);
@@ -686,15 +665,20 @@ void RenderImpl::UpdateRenderableEntities(CClientRenderablesList const* renderab
     {
         return std::array{
             scene_.transforms.GpuBuffer()->GetSize(), scene_.instances.GpuBuffer()->GetSize(),
+            scene_.prev_transforms.GpuBuffer()->GetSize(), scene_.prev_bones.GpuBuffer()->GetSize(),
             scene_.bones.GpuBuffer()->GetSize(), scene_.ambient_cubes.GpuBuffer()->GetSize(),
             scene_.static_colors.GpuBuffer()->GetSize(), scene_.materials.GpuBuffer()->GetSize()
         };
     };
     auto previous_buffer_sizes = draw_buffer_sizes();
     uint32_t texture_count_before_update = texture_manager_.GetTextureCount();
+    if (!has_previous_view_projection_)
+        scene_.motion_history = {};
     engine_adapter_.UpdateRenderableEntities(scene_, renderables, backend_.device, *backend_.cmd_buffer,
         backend_.image_layouts, texture_manager_, material_manager_);
     scene_.transforms.Sync(backend_.device, *backend_.cmd_buffer);
+    scene_.prev_transforms.Sync(backend_.device, *backend_.cmd_buffer);
+    scene_.prev_bones.Sync(backend_.device, *backend_.cmd_buffer);
     scene_.bones.Sync(backend_.device, *backend_.cmd_buffer);
     scene_.static_colors.Sync(backend_.device, *backend_.cmd_buffer);
     scene_.ambient_cubes.Sync(backend_.device, *backend_.cmd_buffer);
@@ -705,11 +689,6 @@ void RenderImpl::UpdateRenderableEntities(CClientRenderablesList const* renderab
     scene_.indices.Sync(backend_.device, *backend_.cmd_buffer);
     uint32_t texture_count_after_update = texture_manager_.GetTextureCount();
     bool buffers_grew = previous_buffer_sizes != draw_buffer_sizes();
-    if (!scene_.prev_transforms || scene_.prev_transforms->GetSize() < scene_.transforms.GpuBuffer()->GetSize())
-    {
-        SnapshotCurrentTransformsAsPrevious();
-        buffers_grew = true;
-    }
     if (buffers_grew || texture_count_after_update != texture_count_before_update || texture_count_after_update != bound_texture_count_)
     {
         UpdateDrawBindings();

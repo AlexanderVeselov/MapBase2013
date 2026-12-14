@@ -69,6 +69,9 @@ void SourceRenderableEntityAdapter::UpdateRenderableEntities(RenderScene& scene,
     SourceMaterialManager& material_manager)
 {
     drawn_entities_.clear();
+    scene.motion_history.BeginFrame();
+    scene.prev_transforms.Clear();
+    scene.prev_bones.Clear();
     scene.transforms.Clear();
     scene.transforms.Append(build_cache.static_transforms);
     scene.bones.Clear();
@@ -171,6 +174,9 @@ void SourceRenderableEntityAdapter::UpdateRenderableEntities(RenderScene& scene,
             unsigned(build_cache.props.size()), unsigned(props.size()), scene.vhv_count, scene.static_colors.Size());
         build_cache.pending_props.clear();
     }
+
+    // The world and static props only move relative to the camera.
+    scene.prev_transforms.Append(build_cache.static_transforms);
 
     // Follow Source's visibility list, including static props moved into the translucent
     // group by distance fading. Never suppress the native draw for an unhandled prop.
@@ -355,6 +361,7 @@ void SourceRenderableEntityAdapter::UpdateRenderableEntities(RenderScene& scene,
         }
 
         modtype_t model_type = static_cast<modtype_t>(modelinfo->GetModelType(model));
+        uint32_t const first_instance = scene.instances.Size();
         uint32_t transform_index = 0;
         uint32_t instance_count = 0;
         int submodel_index = 0;
@@ -400,7 +407,6 @@ void SourceRenderableEntityAdapter::UpdateRenderableEntities(RenderScene& scene,
             Vector lighting_origin;
             modelinfo->GetIlluminationPoint(model, renderable, renderable->GetRenderOrigin(),
                 renderable->GetRenderAngles(), &lighting_origin);
-            uint32_t first_instance = scene.instances.Size();
             if (!model_manager.LoadModel(model_name, renderable->GetSkin(), renderable->GetBody(), model_to_world, &lighting_origin,
                     scene, bone_offset, bone_count, device, cmd_buffer, image_layouts, texture_manager, material_manager, modulation))
             {
@@ -464,6 +470,21 @@ void SourceRenderableEntityAdapter::UpdateRenderableEntities(RenderScene& scene,
             continue;
         }
 
+        // A model's mesh ranges share a transform and palette. Preserve gaps
+        // left by rejected models so both frames use the same GPU indices.
+        RenderInstance const& instance = scene.instances[first_instance];
+        scene.prev_transforms.Append(scene.transforms.Data() + scene.prev_transforms.Size(),
+            scene.transforms.Data() + scene.transforms.Size());
+        if (scene.prev_bones.Size() < scene.bones.Size())
+            scene.prev_bones.Append(scene.bones.Data() + scene.prev_bones.Size(), scene.bones.Data() + scene.bones.Size());
+        C_BaseEntity* parent = base_entity ? base_entity->GetMoveParent() : nullptr;
+        scene.motion_history.Update(entity_index,
+            {static_cast<uint32_t>(entity->GetRefEHandle().ToInt()), model,
+                parent ? static_cast<uint32_t>(parent->GetRefEHandle().ToInt()) : UINT32_MAX,
+                static_cast<uint8_t>(base_entity ? base_entity->GetParentAttachment() : 0),
+                static_cast<uint8_t>(base_entity ? base_entity->m_ubInterpolationFrame : 0)},
+            scene.prev_transforms.Data()[instance.transform_index],
+            instance.bone_count ? scene.prev_bones.Data() + instance.bone_offset : nullptr, instance.bone_count);
         drawn_entities_.insert(renderable);
     }
 }

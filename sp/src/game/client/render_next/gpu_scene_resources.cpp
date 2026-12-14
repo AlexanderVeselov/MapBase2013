@@ -106,7 +106,9 @@ void SyncRenderSceneToGpu(gpu::DevicePtr const& device, gpu::CommandBuffer& cmd_
     }
 
     scene.transforms.Sync(device, cmd_buffer);
+    scene.prev_transforms.Sync(device, cmd_buffer);
     scene.bones.Sync(device, cmd_buffer);
+    scene.prev_bones.Sync(device, cmd_buffer);
     scene.instances.Sync(device, cmd_buffer);
     scene.static_colors.Sync(device, cmd_buffer);
     scene.ambient_cubes.Sync(device, cmd_buffer);
