@@ -260,7 +260,9 @@ struct Assets
             }
             else if (path.starts_with("|all_source_engine_paths|"))
                 path.erase(0,sizeof("|all_source_engine_paths|")-1);
-            if (!Relative(path)) continue;
+            // A standalone SourceMod may mount retail content from another
+            // Steam library. Only gameinfo search roots may be absolute.
+            if (!Relative(path) && !fs::path(path).is_absolute()) continue;
             if (path.ends_with("/*"))
                 MountPackages(parent/path.substr(0,path.size()-2),true);
             else if (path.ends_with(".vpk"))
