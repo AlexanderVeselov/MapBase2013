@@ -35,6 +35,8 @@ struct RenderBackendResources
     gpu::ImagePtr velocity_texture;
     gpu::ImagePtr depth_texture;
     gpu::ImagePtr shared_depth_texture;
+    // r_rendernext_hdr with the native 3D skybox: Source's render target before the composite.
+    gpu::ImagePtr background_texture;
     gpu::BufferPtr camera_buffer;
     gpu::BufferPtr camera_staging_buffer;
     gpu::BufferPtr inverse_view_proj_buffer;
@@ -48,5 +50,27 @@ bool ResizeRenderTargets(RenderBackendContext& context, RenderBackendResources& 
 void EnsureRenderCommandBuffer(RenderBackendContext& context);
 void TransitionRenderImage(RenderBackendContext& context, gpu::ImagePtr const& image, gpu::ImageLayout desired_layout);
 void SubmitRenderCommandsAndWait(RenderBackendContext& context);
+// Before a shader writes a buffer: GpuApi does not track buffers bound to descriptor sets.
+void ToUnorderedAccess(RenderBackendContext& context, gpu::BufferPtr const& buffer);
+
+// Copies a GPU buffer into CPU-readable memory. GpuApi has no readback heap.
+class BufferReadback
+{
+public:
+    BufferReadback() = default;
+    BufferReadback(BufferReadback const&) = delete;
+    BufferReadback& operator=(BufferReadback const&) = delete;
+    ~BufferReadback();
+
+    void Record(RenderBackendContext& context, gpu::BufferPtr const& buffer);
+    // The copy is complete once the recorded commands have finished.
+    void const* Map();
+    void Unmap();
+
+private:
+    void* resource_ = nullptr; // ID3D12Resource on a readback heap
+    size_t size_ = 0;
+};
+
 void UploadBufferData(gpu::DevicePtr const& device, gpu::CommandBuffer& cmd_buffer, gpu::BufferPtr& staging_buffer,
     gpu::BufferPtr const& dst_buffer, void const* data, size_t data_size);

@@ -29,7 +29,9 @@ struct SharedFrame
 {
     SharedImage color;
     SharedImage depth;
+    SharedImage background;
     ComPtr<IDirect3DQuery9> finished;
+    ComPtr<IDirect3DQuery9> background_copied;
     bool pending = false;
 };
 
@@ -223,7 +225,7 @@ gpu::DevicePtr CreateD3D12DeviceForD3D9Adapter(gpu::Api& api)
     return device;
 }
 
-bool PrepareDX9Frame(gpu::Device& device, gpu::ImagePtr& color, gpu::ImagePtr& depth)
+bool PrepareDX9Frame(gpu::Device& device, gpu::ImagePtr& color, gpu::ImagePtr& depth, gpu::ImagePtr* background)
 {
     auto source_device = GetSourceDevice();
     if (!source_device)
@@ -271,7 +273,10 @@ bool PrepareDX9Frame(gpu::Device& device, gpu::ImagePtr& color, gpu::ImagePtr& d
         {
             frame.color = CreateSharedImage(d3d12_device, viewport.Width, viewport.Height);
             frame.depth = CreateSharedImage(d3d12_device, viewport.Width, viewport.Height);
+            frame.background = CreateSharedImage(d3d12_device, viewport.Width, viewport.Height);
             Check(source_device->CreateQuery(D3DQUERYTYPE_EVENT, &frame.finished), "Create DX9 completion query");
+            Check(source_device->CreateQuery(D3DQUERYTYPE_EVENT, &frame.background_copied),
+                "Create DX9 background query");
         }
         interop.frames = std::move(frames);
         interop.width = viewport.Width;
@@ -282,6 +287,27 @@ bool PrepareDX9Frame(gpu::Device& device, gpu::ImagePtr& color, gpu::ImagePtr& d
     WaitForDX9(frame);
     color = frame.color.image;
     depth = frame.depth.image;
+    if (background)
+    {
+        // DX12 reads the copy right after this: wait until DX9 has made it.
+        ComPtr<IDirect3DSurface9> surface;
+        Check(frame.background.texture->GetSurfaceLevel(0, &surface), "Get DX9 background surface");
+        RECT const source_rect = {static_cast<LONG>(viewport.X), static_cast<LONG>(viewport.Y),
+            static_cast<LONG>(viewport.X + viewport.Width), static_cast<LONG>(viewport.Y + viewport.Height)};
+        Check(source_device->StretchRect(target.Get(), &source_rect, surface.Get(), nullptr, D3DTEXF_NONE),
+            "Copy Source background");
+        Check(frame.background_copied->Issue(D3DISSUE_END), "Issue DX9 background query");
+        ULONGLONG const start = GetTickCount64();
+        HRESULT result;
+        while ((result = frame.background_copied->GetData(nullptr, 0, D3DGETDATA_FLUSH)) == S_FALSE)
+        {
+            if (GetTickCount64() - start >= 1000)
+                throw std::runtime_error("Timed out waiting for the DX9 background copy");
+            Sleep(0);
+        }
+        Check(result, "Wait for the DX9 background copy");
+        *background = frame.background.image;
+    }
     return true;
 }
 

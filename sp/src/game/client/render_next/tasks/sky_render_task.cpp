@@ -10,6 +10,8 @@ void SkyRenderTask::Initialize(gpu::DevicePtr const& device, RenderBackendResour
     RenderScene const& scene, SourceTextureManager const& texture_manager)
 {
     pipeline_ = device->CreateComputePipeline("render_sky.cs");
+    background_pipeline_ = device->CreateComputePipeline("copy_background.cs");
+    background_descriptor_set_ = background_pipeline_->CreateDescriptorSet();
 
     gpu::SamplerDesc sampler_desc;
     sampler_desc.min_filter = gpu::SamplerFilter::kLinear;
@@ -42,6 +44,19 @@ char const* SkyRenderTask::GetName() const
 
 void SkyRenderTask::Execute(RenderTaskContext& context)
 {
+    if (context.preserve_background && context.hdr && !context.debug_view && context.backend_resources.background_texture)
+    {
+        // The native 3D skybox Source drew before RenderNext, decoded into the linear scene color.
+        TransitionRenderImage(context.backend, context.backend_resources.background_texture, gpu::ImageLayout::kShaderRead);
+        TransitionRenderImage(context.backend, context.backend_resources.scene_color_texture, gpu::ImageLayout::kShaderReadWrite);
+        background_descriptor_set_->BindImage(*context.backend_resources.background_texture, 0);
+        background_descriptor_set_->BindImage(*context.backend_resources.scene_color_texture, 1);
+        context.backend.cmd_buffer->BindPipeline(background_pipeline_);
+        context.backend.cmd_buffer->BindDescriptorSet(background_descriptor_set_);
+        context.backend.cmd_buffer->Dispatch((context.viewport_width + 15) / 16, (context.viewport_height + 15) / 16, 1);
+        context.backend.cmd_buffer->StorageBarrier(context.backend_resources.scene_color_texture);
+        return;
+    }
     if (context.preserve_background || context.debug_view)
     {
         TransitionRenderImage(context.backend, context.backend_resources.scene_color_texture, gpu::ImageLayout::kRenderTarget);

@@ -3,12 +3,15 @@
 
 #pragma push_macro("Verify")
 #undef Verify
+#include "d3d12_buffer.hpp"
 #include "d3d12_command_buffer.hpp"
+#include "d3d12_device.hpp"
 #include "d3d12_image.hpp"
 #pragma pop_macro("Verify")
 #include "dx9_interop.h"
 
 #include <cstring>
+#include <stdexcept>
 
 namespace
 {
@@ -137,6 +140,84 @@ void SubmitRenderCommandsAndWait(RenderBackendContext& context)
 
     context.graphics_queue->Submit(std::move(context.cmd_buffer));
     context.graphics_queue->WaitIdle();
+}
+
+namespace
+{
+void TransitionBuffer(RenderBackendContext& context, gpu::BufferPtr const& buffer, D3D12_RESOURCE_STATES state)
+{
+    EnsureRenderCommandBuffer(context);
+    auto& d3d12_buffer = static_cast<gpu::D3D12Buffer&>(*buffer);
+    D3D12_RESOURCE_STATES const before = d3d12_buffer.GetCurrentState();
+    if (before == state)
+        return;
+    D3D12_RESOURCE_BARRIER barrier = {};
+    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    barrier.Transition.pResource = d3d12_buffer.GetResource();
+    barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    barrier.Transition.StateBefore = before;
+    barrier.Transition.StateAfter = state;
+    static_cast<gpu::D3D12CommandBuffer&>(*context.cmd_buffer).GetCommandList()->ResourceBarrier(1, &barrier);
+    d3d12_buffer.SetCurrentState(state);
+}
+}
+
+void ToUnorderedAccess(RenderBackendContext& context, gpu::BufferPtr const& buffer)
+{
+    TransitionBuffer(context, buffer, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+}
+
+BufferReadback::~BufferReadback()
+{
+    if (resource_)
+        static_cast<ID3D12Resource*>(resource_)->Release();
+}
+
+void BufferReadback::Record(RenderBackendContext& context, gpu::BufferPtr const& buffer)
+{
+    size_t const size = buffer->GetSize();
+    if (!resource_ || size_ < size)
+    {
+        if (resource_)
+            static_cast<ID3D12Resource*>(resource_)->Release();
+        resource_ = nullptr;
+        D3D12_HEAP_PROPERTIES heap = {};
+        heap.Type = D3D12_HEAP_TYPE_READBACK;
+        D3D12_RESOURCE_DESC desc = {};
+        desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        desc.Width = size;
+        desc.Height = 1;
+        desc.DepthOrArraySize = 1;
+        desc.MipLevels = 1;
+        desc.SampleDesc.Count = 1;
+        desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        ID3D12Resource* resource = nullptr;
+        if (FAILED(static_cast<gpu::D3D12Device&>(*context.device).GetD3D12Device()->CreateCommittedResource(&heap,
+            D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&resource))))
+            throw std::runtime_error("BufferReadback: failed to create a readback buffer");
+        resource_ = resource;
+        size_ = size;
+    }
+    TransitionBuffer(context, buffer, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    static_cast<gpu::D3D12CommandBuffer&>(*context.cmd_buffer).GetCommandList()->CopyBufferRegion(
+        static_cast<ID3D12Resource*>(resource_), 0, static_cast<gpu::D3D12Buffer&>(*buffer).GetResource(), 0, size);
+}
+
+void const* BufferReadback::Map()
+{
+    if (!resource_)
+        return nullptr;
+    D3D12_RANGE range = {0, size_};
+    void* data = nullptr;
+    if (FAILED(static_cast<ID3D12Resource*>(resource_)->Map(0, &range, &data)))
+        return nullptr;
+    return data;
+}
+
+void BufferReadback::Unmap()
+{
+    D3D12_RANGE range = {0, 0};
+    static_cast<ID3D12Resource*>(resource_)->Unmap(0, &range);
 }
 
 void UploadBufferData(gpu::DevicePtr const& device, gpu::CommandBuffer& cmd_buffer, gpu::BufferPtr& staging_buffer,

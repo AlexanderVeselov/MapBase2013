@@ -16,6 +16,19 @@ public:
     virtual bool DrawsEntity(IClientRenderable const* renderable) const = 0;
     virtual void ReloadPipelines() = 0;
     virtual void PresentDebugView() {}
+    enum class AutoExposure
+    {
+        kNone,        // Source measures the frame itself
+        kTargetRatio, // r_rendernext_autoexposure 1: Source's target as a factor of the current scale
+        kExposure,    // r_rendernext_autoexposure 2: the adapted exposure to use as the scale
+    };
+    // Called once per frame by Source's tone mapping, with its exposure range and current scale.
+    virtual AutoExposure UpdateAutoExposure(float min_exposure, float max_exposure, float current_exposure,
+        float* value)
+    {
+        (void)min_exposure; (void)max_exposure; (void)current_exposure; (void)value;
+        return AutoExposure::kNone;
+    }
 };
 
 RenderNext* GetRenderNextInstance();

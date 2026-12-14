@@ -21,6 +21,8 @@ public:
 private:
     gpu::ComputePipelinePtr pipeline_;
     gpu::DescriptorSetPtr descriptor_set_;
+    gpu::ComputePipelinePtr background_pipeline_;
+    gpu::DescriptorSetPtr background_descriptor_set_;
     gpu::SamplerPtr sky_sampler_;
 };
 

@@ -28,6 +28,7 @@ set(CLIENT_HL2_RENDER_NEW_SOURCES
     "${SOURCE_SDK_ROOT}/game/client/render_next/tasks/sky_render_task.cpp"
     "${SOURCE_SDK_ROOT}/game/client/render_next/tasks/taa_task.cpp"
     "${SOURCE_SDK_ROOT}/game/client/render_next/tasks/post_process_task.cpp"
+    "${SOURCE_SDK_ROOT}/game/client/render_next/tasks/auto_exposure_task.cpp"
 )
 
 set(CLIENT_HL2_REPLAY_SOURCES

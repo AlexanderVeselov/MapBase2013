@@ -15,6 +15,7 @@
 #include "tasks/draw_scene_task.h"
 #include "tasks/taa_task.h"
 #include "tasks/post_process_task.h"
+#include "tasks/auto_exposure_task.h"
 #include "tasks/copy_depth_task.h"
 #include "dx9_interop.h"
 #include "mathlib/vmatrix.h"
@@ -51,6 +52,27 @@ ConVar r_rendernext("r_rendernext", "1", 0,
 static ConVar r_rendernext_hdr("r_rendernext_hdr", "0", FCVAR_ARCHIVE,
     "RenderNext: render into a linear 16-bit float target and encode it in a post-processing pass "
     "(the new post-processing pipeline). 0 = 8-bit sRGB scene target, as Source.", true, 0.0f, true, 1.0f);
+static ConVar r_rendernext_autoexposure("r_rendernext_autoexposure", "2", FCVAR_ARCHIVE,
+    "RenderNext with r_rendernext_hdr 1 and mat_hdr_level 2: meter auto exposure on the HDR scene color. "
+    "0 = Source's histogram of the 8-bit framebuffer, 1 = Source's algorithm on the HDR color, "
+    "2 = modern: center-weighted log histogram, percentile window average, adaptation in EV.",
+    true, 0.0f, true, 2.0f);
+static ConVar r_rendernext_exposure_compensation("r_rendernext_exposure_compensation", "0", FCVAR_ARCHIVE,
+    "RenderNext auto exposure 2: exposure compensation in EV (stops) over middle grey.");
+static ConVar r_rendernext_exposure_speed_bright("r_rendernext_exposure_speed_bright", "3", FCVAR_ARCHIVE,
+    "RenderNext auto exposure 2: adaptation rate (1/s) towards a brighter view (exposure going down).",
+    true, 0.01f, false, 0.0f);
+static ConVar r_rendernext_exposure_speed_dark("r_rendernext_exposure_speed_dark", "1", FCVAR_ARCHIVE,
+    "RenderNext auto exposure 2: adaptation rate (1/s) towards a darker view (exposure going up).",
+    true, 0.01f, false, 0.0f);
+static ConVar r_rendernext_exposure_dark_ev("r_rendernext_exposure_dark_ev", "-4", FCVAR_ARCHIVE,
+    "RenderNext auto exposure 2: average scene log2 luminance below which views adapt only partly.");
+static ConVar r_rendernext_exposure_dark_adaptation("r_rendernext_exposure_dark_adaptation", "0.5", FCVAR_ARCHIVE,
+    "RenderNext auto exposure 2: fraction of the luminance drop below r_rendernext_exposure_dark_ev that is "
+    "compensated, so dark places stay dark. 1 = full adaptation.", true, 0.0f, true, 1.0f);
+static ConVar r_rendernext_exposure_debug("r_rendernext_exposure_debug", "0", 0,
+    "RenderNext auto exposure: 1 = show the metering on screen, 2 = also print it to the console once a second.",
+    true, 0.0f, true, 2.0f);
 static ConVar r_rendernext_taa("r_rendernext_taa", "1", FCVAR_ARCHIVE,
     "Enable RenderNext temporal anti-aliasing (sub-pixel projection jitter and history resolve).", true, 0.0f, true, 1.0f);
 
@@ -110,6 +132,9 @@ public:
     void Shutdown() override;
     void LoadLevel(char const* level_name) override;
     bool RenderView(CViewSetup const& view_setup, float fog_max_density, bool flashlight_on, bool preserve_background, CClientRenderablesList const* renderables) override;
+    AutoExposure UpdateAutoExposure(float min_exposure, float max_exposure, float current_exposure,
+        float* value) override;
+
     bool DrawsEntity(IClientRenderable const* renderable) const override
     {
         return engine_adapter_.renderable_entity_adapter_.DrawsEntity(renderable);
@@ -144,6 +169,7 @@ private:
     DrawSceneTask draw_translucent_scene_task_;
     TaaTask taa_task_;
     PostProcessTask post_process_task_;
+    AutoExposureTask auto_exposure_task_;
     CopyDepthTask copy_depth_task_;
     RenderScene scene_;
     SourceTextureManager texture_manager_;
@@ -166,6 +192,14 @@ private:
     int debug_frame_ = -1;
     bool taa_enabled_ = false;
     bool hdr_ = false;
+    uint32_t auto_exposure_ = 0;
+    float frame_exposure_ = 1.0f;
+    int exposure_frame_ = -1;
+    AutoExposureTask::Measurement exposure_measurement_;
+    double exposure_print_time_ = 0.0;
+    double exposure_update_time_ = 0.0;
+    int exposure_adapted_frame_ = -1;
+    float adapted_exposure_ = 1.0f;
     Vector2D tan_half_fov_;
     Vector camera_origin_;
     Vector camera_forward_;
@@ -262,6 +296,7 @@ void RenderImpl::Initialize()
     draw_translucent_scene_task_.Initialize(backend_.device, backend_resources_.camera_buffer, scene_, DrawSceneTask::PassType::kTranslucent);
     taa_task_.Initialize(backend_.device);
     post_process_task_.Initialize(backend_.device);
+    auto_exposure_task_.Initialize(backend_.device);
     copy_depth_task_.Initialize(backend_.device);
     UploadSkyboxTextures();
     SubmitRenderCommandsAndWait(backend_);
@@ -278,6 +313,7 @@ void RenderImpl::Initialize()
     render_graph_.AddTask(draw_translucent_scene_task_);
     render_graph_.AddTask(taa_task_);
     render_graph_.AddTask(post_process_task_);
+    render_graph_.AddTask(auto_exposure_task_);
     render_graph_.AddTask(copy_depth_task_);
 }
 
@@ -309,14 +345,17 @@ bool RenderImpl::RenderView(CViewSetup const& view_setup, float fog_max_density,
 
     try
     {
-        if (!PrepareDX9Frame(*backend_.device, backend_resources_.color_texture, backend_resources_.shared_depth_texture))
+        // HDR: the native 3D skybox becomes part of the scene color, so exposure, TAA and the
+        // post-processing see the whole view.
+        hdr_ = r_rendernext_hdr.GetBool();
+        if (!PrepareDX9Frame(*backend_.device, backend_resources_.color_texture, backend_resources_.shared_depth_texture,
+            hdr_ && preserve_background ? &backend_resources_.background_texture : nullptr))
         {
             has_previous_view_projection_ = false;
             taa_task_.ResetHistory(backend_);
             return false;
         }
 
-        hdr_ = r_rendernext_hdr.GetBool();
         if (ResizeRenderTargets(backend_, backend_resources_, backend_resources_.color_texture->GetWidth(),
             backend_resources_.color_texture->GetHeight(), hdr_))
         {
@@ -346,6 +385,11 @@ bool RenderImpl::RenderView(CViewSetup const& view_setup, float fog_max_density,
             taa_task_.ResetHistory(backend_);
         debug_view_ = view;
         taa_enabled_ = r_rendernext_taa.GetBool() && !debug_view_;
+        static ConVarRef mat_dynamic_tonemapping("mat_dynamic_tonemapping");
+        auto_exposure_ = hdr_ && !debug_view_
+            && mat_dynamic_tonemapping.IsValid() && mat_dynamic_tonemapping.GetBool()
+            && g_pMaterialSystemHardwareConfig->GetHDRType() == HDR_TYPE_INTEGER
+            ? static_cast<uint32_t>(r_rendernext_autoexposure.GetInt()) : 0u;
         PrepareFrame(view_setup, fog_max_density);
         DrawScene(preserve_background);
         FinalizeFrame(preserve_background);
@@ -386,12 +430,77 @@ void RenderImpl::PresentDebugView()
     }
 }
 
+RenderNext::AutoExposure RenderImpl::UpdateAutoExposure(float min_exposure, float max_exposure,
+    float current_exposure, float* value)
+{
+    if (exposure_frame_ != gpGlobals->framecount)
+        return AutoExposure::kNone;
+    if (exposure_measurement_.mode == 1)
+    {
+        *value = exposure_measurement_.target_ratio;
+        return AutoExposure::kTargetRatio;
+    }
+    // Source can post-process more than once a frame: adapt once and repeat the result.
+    if (exposure_adapted_frame_ == exposure_frame_)
+    {
+        *value = adapted_exposure_;
+        return AutoExposure::kExposure;
+    }
+    exposure_adapted_frame_ = exposure_frame_;
+
+    // Exposure compensation curve: below the dark threshold the view adapts only partly.
+    float scene_ev = exposure_measurement_.average_ev;
+    float const dark_ev = r_rendernext_exposure_dark_ev.GetFloat();
+    if (scene_ev < dark_ev)
+        scene_ev = dark_ev + (scene_ev - dark_ev) * r_rendernext_exposure_dark_adaptation.GetFloat();
+
+    // Map the metered average to middle grey, within the map's (env_tonemap_controller) range.
+    float const middle_grey_ev = std::log2(0.18f);
+    float target_ev = middle_grey_ev + r_rendernext_exposure_compensation.GetFloat() - scene_ev;
+    target_ev = (std::max)(std::log2((std::max)(min_exposure, 1e-3f)),
+        (std::min)(std::log2((std::max)(max_exposure, 1e-3f)), target_ev));
+
+    // Frame-rate independent exponential adaptation in EV, faster towards bright views. The material
+    // system drifts slightly from the scale set on it, so adapt from the last result and follow
+    // Source's scale only when it was reset (level load, spawn) or forced.
+    if (!(adapted_exposure_ > 0.0f) || std::fabs(std::log2((std::max)(current_exposure, 1e-3f) / adapted_exposure_)) > 0.25f)
+        adapted_exposure_ = (std::max)(current_exposure, 1e-3f);
+    float const current_ev = std::log2(adapted_exposure_);
+    float const rate = target_ev < current_ev ? r_rendernext_exposure_speed_bright.GetFloat()
+        : r_rendernext_exposure_speed_dark.GetFloat();
+    // Real time between updates; the first update after a pause adapts by at most a quarter second.
+    double const now = Plat_FloatTime();
+    float const dt = exposure_update_time_ > 0.0 ? static_cast<float>((std::min)(now - exposure_update_time_, 0.25)) : 0.0f;
+    exposure_update_time_ = now;
+    float const exposure_ev = current_ev + (target_ev - current_ev) * (1.0f - std::exp(-dt * rate));
+    *value = std::exp2(exposure_ev);
+    adapted_exposure_ = *value;
+
+    int const debug = r_rendernext_exposure_debug.GetInt();
+    if (debug != 0)
+    {
+        engine->Con_NPrintf(20, "RenderNext exposure: scene %.2f EV (compensated %.2f), target %.3f, exposure %.3f, "
+            "range %.2f - %.2f", exposure_measurement_.average_ev, scene_ev, std::exp2(target_ev), *value,
+            min_exposure, max_exposure);
+        if (debug == 2 && now >= exposure_print_time_)
+        {
+            exposure_print_time_ = now + 1.0;
+            Msg("RenderNext exposure: scene %.2f EV, target %.3f, exposure %.3f -> %.3f (dt %.4f), range %.2f - %.2f\n",
+                exposure_measurement_.average_ev, std::exp2(target_ev), current_exposure, *value, dt,
+                min_exposure, max_exposure);
+        }
+    }
+    return AutoExposure::kExposure;
+}
+
 void RenderImpl::ClearSharedTargets()
 {
     backend_.image_layouts.erase(backend_resources_.color_texture.get());
     backend_.image_layouts.erase(backend_resources_.shared_depth_texture.get());
+    backend_.image_layouts.erase(backend_resources_.background_texture.get());
     backend_resources_.color_texture.reset();
     backend_resources_.shared_depth_texture.reset();
+    backend_resources_.background_texture.reset();
 }
 
 void RenderImpl::ReloadPipelines()
@@ -666,6 +775,7 @@ void RenderImpl::PrepareFrame(CViewSetup const& view_setup, float fog_max_densit
     }
 
     scene_.sky_exposure = camera_frame_data.linear_tone_scale;
+    frame_exposure_ = camera_frame_data.linear_tone_scale;
     UploadBufferData(backend_.device, *backend_.cmd_buffer, backend_resources_.camera_staging_buffer,
         backend_resources_.camera_buffer, &camera_frame_data, sizeof(camera_frame_data));
     UploadBufferData(backend_.device, *backend_.cmd_buffer, backend_resources_.inverse_view_proj_staging_buffer,
@@ -683,6 +793,8 @@ void RenderImpl::DrawScene(bool preserve_background)
     task_context.rt_sun_shadows = rt_sun_shadows_;
     task_context.rt_reflections = rt_reflections_;
     task_context.hdr = hdr_;
+    task_context.auto_exposure = auto_exposure_;
+    task_context.exposure = frame_exposure_;
     render_graph_.Execute(task_context);
 }
 
@@ -691,7 +803,10 @@ void RenderImpl::FinalizeFrame(bool preserve_background)
     // GpuApi maps kUndefined to DX12 COMMON. Return both imports to it before the DX9 reads.
     TransitionRenderImage(backend_, backend_resources_.color_texture, gpu::ImageLayout::kUndefined);
     TransitionRenderImage(backend_, backend_resources_.shared_depth_texture, gpu::ImageLayout::kUndefined);
+    if (backend_resources_.background_texture)
+        TransitionRenderImage(backend_, backend_resources_.background_texture, gpu::ImageLayout::kUndefined);
     SubmitRenderCommandsAndWait(backend_);
+    exposure_frame_ = auto_exposure_task_.Resolve(&exposure_measurement_) ? gpGlobals->framecount : -1;
     previous_view_projection_matrix_ = current_view_projection_matrix_;
     has_previous_view_projection_ = true;
     CompositeDX9Frame(preserve_background);

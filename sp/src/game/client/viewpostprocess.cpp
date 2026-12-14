@@ -25,6 +25,7 @@
 #include "tier0/vprof.h"
 
 #include "proxyentity.h"
+#include "render_next/render_next.h"
 
 //-----------------------------------------------------------------------------
 // Globals
@@ -1803,15 +1804,37 @@ static void DoPreBloomTonemapping( IMatRenderContext *pRenderContext, int nX, in
 			s_bScreenEffectTextureIsUpdated = true;
 		}
 
-		g_HDR_HistogramSystem.Update();
+		// RenderNext measures its HDR scene color instead, without the occlusion query latency: either
+		// Source's target (a ratio to the current scale) or its own adapted exposure.
+		float flRenderNextValue = 1.0f;
+		RenderNext::AutoExposure eRenderNext = GetRenderNextInstance()->UpdateAutoExposure(
+			flAutoExposureMin, flAutoExposureMax, pRenderContext->GetToneMappingScaleLinear().x, &flRenderNextValue );
+		if ( eRenderNext == RenderNext::AutoExposure::kNone )
+			g_HDR_HistogramSystem.Update();
 		if ( mat_dynamic_tonemapping.GetInt() || mat_show_histogram.GetInt() )
 		{
 			float flTargetScalar = g_HDR_HistogramSystem.GetTargetTonemapScalar();
+			if ( eRenderNext == RenderNext::AutoExposure::kTargetRatio )
+				flTargetScalar = MAX( 0.001f, flRenderNextValue * pRenderContext->GetToneMappingScaleLinear().x );
+			else if ( eRenderNext == RenderNext::AutoExposure::kExposure )
+				flTargetScalar = flRenderNextValue;
 			float flTargetScalarClamped = MAX( flAutoExposureMin, MIN( flAutoExposureMax, flTargetScalar ) );
 			flTargetScalarClamped = MAX( 0.001f, flTargetScalarClamped ); // Don't let this go to 0!
 			if ( mat_dynamic_tonemapping.GetInt() )
 			{
-				SetToneMapScale( pRenderContext, flTargetScalarClamped, flAutoExposureMin, flAutoExposureMax );
+				if ( eRenderNext == RenderNext::AutoExposure::kExposure && mat_force_tonemap_scale.GetFloat() <= 0.0f
+					&& mat_fullbright.GetInt() != 1 )
+				{
+					// Already adapted over time: skip Source's moving average and goal interpolation. The
+					// material system keeps chasing its goal after a reset, so set both.
+					mat_hdr_tonemapscale.SetValue( flTargetScalarClamped );
+					pRenderContext->SetGoalToneMappingScale( flTargetScalarClamped );
+					pRenderContext->ResetToneMappingScale( flTargetScalarClamped );
+				}
+				else
+				{
+					SetToneMapScale( pRenderContext, flTargetScalarClamped, flAutoExposureMin, flAutoExposureMax );
+				}
 			}
 			
 			if ( mat_debug_autoexposure.GetInt() || mat_show_histogram.GetInt() )
