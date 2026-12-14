@@ -5,6 +5,7 @@
 #include "source_light_adapter.h"
 #include "source_model_manager.h"
 #include "bspfile.h"
+#include "rt_lightmaps.h"
 #include "builddisp.h"
 #include "collisionutils.h"
 #include "engine/IEngineTrace.h"
@@ -658,6 +659,22 @@ int LeafFlagsAt(Vector const& point)
     return leaf >= 0 && leaf < int(g_world.leafs.size()) ? g_world.leafs[leaf].flags : 0;
 }
 
+bool IsRuntimeLocalLight(dworldlight_t const& light)
+{
+    return !light.style && (light.type == emit_point || light.type == emit_spotlight || light.type == emit_surface);
+}
+
+// The share of a static local light that RenderNext lights per pixel at this
+// distance (VradRuntimeWeight). Models keep the rest in their Source lighting.
+// WORLDLIGHTS has no fade interval; the radius is then at most slightly larger.
+float RuntimeLocalWeight(dworldlight_t const& light, Vector const& origin)
+{
+    float peak = (std::max)({light.intensity.x, light.intensity.y, light.intensity.z});
+    float radius = rtlight::RuntimeRadius(light.type, peak, light.constant_attn, light.linear_attn,
+        light.quadratic_attn, 0, 0, 0);
+    return rtlight::RuntimeWeight(light.origin.DistTo(origin), radius);
+}
+
 // AddWorldLightToLightingState; a null pvs skips the visibility test (bIgnoreVis).
 void AddWorldLightToLightingState(int light_index, StaticPropLightingState& state, Vector const& origin,
     std::vector<uint8_t> const* pvs, bool dynamic)
@@ -737,6 +754,8 @@ void AddWorldLightToLightingState(int light_index, StaticPropLightingState& stat
     AddWorldLightToLightCube(*light, state.cube, direction, ratio * angular);
     if (light->type == emit_skylight)
         AddWorldLightToLightCube(*light, state.sky_cube, direction, ratio * angular);
+    else if (IsRuntimeLocalLight(*light))
+        AddWorldLightToLightCube(*light, state.local_cube, direction, ratio * angular * RuntimeLocalWeight(*light, origin));
 }
 
 // ComputeLightRadius (engine/gl_drawlights.cpp).
@@ -1098,12 +1117,13 @@ void ApplyAmbientBoost(StaticPropLightingState& state, Vector const& model_origi
         {
             state.cube[i] *= boost;
             state.sky_cube[i] *= boost;
+            state.local_cube[i] *= boost;
         }
     }
 }
 
 uint32_t EmitLightingState(StaticPropLightingState state, Vector const& lighting_origin, Vector const& model_origin,
-    bool ambient_boost, bool dynamic_lights, RenderScene& io_scene)
+    bool ambient_boost, bool dynamic_lights, RenderScene& io_scene, bool leaf_ambient = false)
 {
     if (dynamic_lights && engine)
     {
@@ -1139,7 +1159,30 @@ uint32_t EmitLightingState(StaticPropLightingState state, Vector const& lighting
         for (int j = 0; j < 6; ++j)
             state.cube[j] = (state.cube[j] - state.sky_cube[j]).Max(vec3_origin);
     }
-    return AppendLightingBlock(state.cube, selected, colors, count, io_scene, state.has_skylight);
+    uint32_t offset = AppendLightingBlock(state.cube, selected, colors, count, io_scene, state.has_skylight);
+    if (io_scene.local_atlas)
+    {
+        // Preserve the Source block for RT reflection hits. The primary pass
+        // uses a second block without the share of static lamps that the
+        // pixel shader lights within their runtime radius.
+        for (int j = 0; j < 6; ++j)
+            state.cube[j] = (state.cube[j] - state.local_cube[j]).Max(vec3_origin);
+        int keep = 0;
+        for (int i = 0; i < count; ++i)
+        {
+            auto const& light = *selected[i];
+            float rest = IsRuntimeLocalLight(light) ? 1 - RuntimeLocalWeight(light, lighting_origin) : 1;
+            if (rest <= 0)
+                continue;
+            selected[keep] = selected[i];
+            colors[keep++] = colors[i] * rest;
+        }
+        auto pixel = AppendLightingBlock(state.cube, selected, colors, keep, io_scene, state.has_skylight, false);
+        // Offsets must stay relative when the static-prop cache replays this block.
+        io_scene.ambient_cubes.Data()[offset+2].color[3] = float(pixel-offset);
+        io_scene.ambient_cubes.Data()[offset+3].color[3] = leaf_ambient ? 1.f : 0.f;
+    }
+    return offset;
 }
 
 }
@@ -1379,6 +1422,7 @@ DynamicCacheEntry CreateDynamicCacheEntry(Vector const& lighting_origin, int ori
     {
         precalc.cube[j] += stat.cube[j];
         precalc.sky_cube[j] += stat.sky_cube[j];
+        precalc.local_cube[j] += stat.local_cube[j];
     }
     return entry;
 }
@@ -1442,6 +1486,6 @@ bool AppendDynamicModelLighting(Vector const& lighting_origin, bool ambient_boos
         }
     }
 
-    out_offset = EmitLightingState(state, entry.lighting_origin, lighting_origin, ambient_boost, dynamic_lights, io_scene);
+    out_offset = EmitLightingState(state, entry.lighting_origin, lighting_origin, ambient_boost, dynamic_lights, io_scene, origin_leaf >= 0);
     return true;
 }

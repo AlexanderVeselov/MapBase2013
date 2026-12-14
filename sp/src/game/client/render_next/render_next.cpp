@@ -40,9 +40,13 @@
 #include <string>
 
 ConVar r_dynamic_shadows("r_dynamic_shadows", "0", FCVAR_ARCHIVE,
-    "RenderNext: replace baked direct sun with dynamic shadows (requires RT and NoSun lightmaps). "
+    "RenderNext: dynamic sun and local shadows (r_dynamic_shadows_local). Sun mode: "
     "1 = cascaded shadow maps, 2 = ray traced with RadeonRays (experimental).",
     true, 0.0f, true, 2.0f);
+static ConVar r_dynamic_shadows_local_debug("r_dynamic_shadows_local_debug", "0", 0,
+    "Display the RGB fraction blocked by local shadows (black = unchanged).");
+static ConVar r_dynamic_shadows_local("r_dynamic_shadows_local", "1", FCVAR_ARCHIVE,
+    "Evaluate local BSP lights per pixel with static and dynamic shadow maps. Requires r_dynamic_shadows.");
 static ConVar r_rendernext_rt_reflections("r_rendernext_rt_reflections", "0", FCVAR_ARCHIVE,
     "RenderNext: replace the cubemap reflections of opaque surfaces with mirror rays traced with RadeonRays, "
     "shaded with static lighting (experimental). 2 = show only the traced reflections (purple: cubemap kept).",
@@ -67,6 +71,13 @@ static ConVar r_rendernext_exposure_speed_bright("r_rendernext_exposure_speed_br
 static ConVar r_rendernext_exposure_speed_dark("r_rendernext_exposure_speed_dark", "1", FCVAR_ARCHIVE,
     "RenderNext auto exposure 2: adaptation rate (1/s) towards a darker view (exposure going up).",
     true, 0.01f, false, 0.0f);
+static ConVar r_rendernext_exposure_min("r_rendernext_exposure_min", "0", FCVAR_ARCHIVE,
+    "RenderNext auto exposure 2: lowest exposure, in place of the map's env_tonemap_controller minimum. "
+    "0 keeps the map's value. Physically scaled sunlight needs a wider range than Source's maps set.",
+    true, 0.0f, false, 0.0f);
+static ConVar r_rendernext_exposure_max("r_rendernext_exposure_max", "0", FCVAR_ARCHIVE,
+    "RenderNext auto exposure 2: highest exposure, in place of the map's env_tonemap_controller maximum. "
+    "0 keeps the map's value.", true, 0.0f, false, 0.0f);
 static ConVar r_rendernext_exposure_dark_ev("r_rendernext_exposure_dark_ev", "-4", FCVAR_ARCHIVE,
     "RenderNext auto exposure 2: average scene log2 luminance below which views adapt only partly.");
 static ConVar r_rendernext_exposure_dark_adaptation("r_rendernext_exposure_dark_adaptation", "0.5", FCVAR_ARCHIVE,
@@ -208,6 +219,8 @@ private:
     Vector2D tan_half_fov_;
     Vector camera_origin_;
     Vector camera_forward_;
+    Vector camera_right_;
+    Vector camera_up_;
     VMatrix previous_view_projection_matrix_ = {};
     VMatrix current_view_projection_matrix_ = {};
     VMatrix clip_reprojection_matrix_ = {};
@@ -287,6 +300,9 @@ void RenderImpl::Initialize()
     scene_.static_colors.Sync(backend_.device, *backend_.cmd_buffer);
     scene_.ambient_cubes.Sync(backend_.device, *backend_.cmd_buffer);
     scene_.lights.Sync(backend_.device, *backend_.cmd_buffer);
+    scene_.local_bindings.Sync(backend_.device, *backend_.cmd_buffer);
+    scene_.light_grid = backend_.device->CreateBuffer(sizeof(uint32_t), sizeof(uint32_t),
+        gpu::BufferFlags::kShaderResource);
     scene_.shadow_matrices.Append(MakeIdentityShadowMatrix());
     scene_.shadow_matrices.Sync(backend_.device, *backend_.cmd_buffer);
     scene_.instances.Sync(backend_.device, *backend_.cmd_buffer);
@@ -384,7 +400,7 @@ bool RenderImpl::RenderView(CViewSetup const& view_setup, float fog_max_density,
         rt_sun_shadows_ = shadowmaps_enabled_ && r_dynamic_shadows.GetInt() == 2 && ray_tracing_task_.IsAvailable();
         rt_reflections_ = r_rendernext_rt_reflections.GetBool() && ray_tracing_task_.IsAvailable();
         static ConVarRef debug("r_rendernext_rt_reflections_debug");
-        int const view = !rt_reflections_ ? 0 : debug.GetInt() ? debug.GetInt() + 1
+        int const view = scene_.local_atlas && r_dynamic_shadows_local_debug.GetBool() ? 10 : !rt_reflections_ ? 0 : debug.GetInt() ? debug.GetInt() + 1
             : r_rendernext_rt_reflections.GetInt() == 2 ? 1 : 0;
         if (view != debug_view_)
             taa_task_.ResetHistory(backend_);
@@ -462,6 +478,10 @@ RenderNext::AutoExposure RenderImpl::UpdateAutoExposure(float min_exposure, floa
         scene_ev = dark_ev + (scene_ev - dark_ev) * r_rendernext_exposure_dark_adaptation.GetFloat();
 
     // Map the metered average to middle grey, within the map's (env_tonemap_controller) range.
+    if (r_rendernext_exposure_min.GetFloat() > 0.0f)
+        min_exposure = r_rendernext_exposure_min.GetFloat();
+    if (r_rendernext_exposure_max.GetFloat() > 0.0f)
+        max_exposure = r_rendernext_exposure_max.GetFloat();
     float const middle_grey_ev = std::log2(0.18f);
     float target_ev = middle_grey_ev + r_rendernext_exposure_compensation.GetFloat() - scene_ev;
     target_ev = (std::max)(std::log2((std::max)(min_exposure, 1e-3f)),
@@ -519,6 +539,7 @@ void RenderImpl::ReloadPipelines()
     }
 
     gpu::PipelineReloadResult result = backend_.device->ReloadPipelines();
+    scene_.local_static_key.clear();
     UpdateDrawBindings();
 
     if (result.success)
@@ -558,7 +579,8 @@ void RenderImpl::SyncSceneToGpu()
     UpdateDynamicLights();
     shadow_warning_ = false;
     shadowmaps_enabled_ = r_dynamic_shadows.GetBool() && scene_.no_sun_texture && scene_.lights.Size() == 1;
-    ConfigureShadowmaps(backend_.device, *backend_.cmd_buffer, backend_.image_layouts, scene_, shadowmaps_enabled_);
+    ConfigureShadowmaps(backend_.device, *backend_.cmd_buffer, backend_.image_layouts, scene_, shadowmaps_enabled_,
+        r_dynamic_shadows.GetBool() && r_dynamic_shadows_local.GetBool() && scene_.has_light_grid);
     if (shadowmaps_enabled_)
         Msg("RenderNext CSM: .nosun near, .rt far, %u cascades at %u x %u.\n",
             RenderScene::kMaxShadowmaps, RenderScene::kShadowmapResolution, RenderScene::kShadowmapResolution);
@@ -580,26 +602,26 @@ void RenderImpl::RefreshShadowmaps()
 {
     bool requested = r_dynamic_shadows.GetBool();
     bool enabled = requested && scene_.no_sun_texture && scene_.lights.Size() == 1;
-    if (requested && !enabled && !shadow_warning_)
-        Warning("RenderNext CSM: need one sun and a valid .rt/.nosun pair. Keeping baked light.\n");
-    shadow_warning_ = requested && !enabled;
-    if (enabled == shadowmaps_enabled_)
+    bool local = requested && r_dynamic_shadows_local.GetBool() && scene_.has_light_grid;
+    if (requested && !enabled && !local && !shadow_warning_)
+        Warning("RenderNext: no usable dynamic lighting layers. Keeping baked light.\n");
+    shadow_warning_ = requested && !enabled && !local;
+    if (enabled == shadowmaps_enabled_ && local == bool(scene_.local_atlas))
         return;
 
     EnsureRenderCommandBuffer(backend_);
-    ConfigureShadowmaps(backend_.device, *backend_.cmd_buffer, backend_.image_layouts, scene_, enabled);
+    ConfigureShadowmaps(backend_.device, *backend_.cmd_buffer, backend_.image_layouts, scene_, enabled, local);
     shadowmaps_enabled_ = enabled;
     UpdateDrawBindings();
     taa_task_.ResetHistory(backend_);
-    Msg("RenderNext shadow maps %s (%u active).\n", enabled ? "enabled" : "disabled",
-        static_cast<unsigned>(scene_.shadowmap_textures.size()));
+    Msg("RenderNext shadows: sun %s, local %s.\n", enabled ? "on" : "off", local ? "on" : "off");
 }
 
 void RenderImpl::UpdateDrawBindings()
 {
     draw_opaque_scene_task_.UpdateSceneBindings(backend_resources_.camera_buffer, scene_, texture_manager_);
     draw_translucent_scene_task_.UpdateSceneBindings(backend_resources_.camera_buffer, scene_, texture_manager_);
-    if (shadowmaps_enabled_)
+    if (shadowmaps_enabled_ || scene_.local_atlas)
         render_shadowmaps_task_.UpdateSceneBindings(scene_, texture_manager_);
     ray_tracing_task_.UpdateSceneBindings(backend_resources_.camera_buffer, scene_, texture_manager_);
 }
@@ -696,7 +718,7 @@ void RenderImpl::PrepareFrame(CViewSetup const& view_setup, float fog_max_densit
         uint32_t sun_shadow_mode;
         uint32_t rt_reflections;
         uint32_t hdr_output;
-        uint32_t padding;
+        uint32_t local_flags;
     };
 
     viewport_width_ = backend_resources_.color_texture->GetWidth();
@@ -713,7 +735,7 @@ void RenderImpl::PrepareFrame(CViewSetup const& view_setup, float fog_max_densit
     tan_half_fov_.Init(1.f / Max(fabsf(projection_matrix[0][0]), .01f),
         1.f / Max(fabsf(projection_matrix[1][1]), .01f));
     camera_origin_ = view_setup.origin;
-    AngleVectors(view_setup.angles, &camera_forward_);
+    AngleVectors(view_setup.angles, &camera_forward_, &camera_right_, &camera_up_);
 
     VMatrix inverse_view_projection_matrix;
     MatrixInverseGeneral(view_projection_matrix, inverse_view_projection_matrix);
@@ -750,6 +772,8 @@ void RenderImpl::PrepareFrame(CViewSetup const& view_setup, float fog_max_densit
         : r_rendernext_rt_reflections_debug.GetInt() != 0 ? 3u
         : static_cast<uint32_t>(r_rendernext_rt_reflections.GetInt());
     camera_frame_data.hdr_output = hdr_ ? 1u : 0u;
+    camera_frame_data.local_flags = scene_.local_atlas ? scene_.lightmap_atlas.world_light_count : 0;
+    if (debug_view_ == 10) camera_frame_data.local_flags |= 65536u;
     CMatRenderContextPtr render_context(materials);
     camera_frame_data.fog_mode = render_context->GetFogMode();
     render_context->GetFogDistances(&camera_frame_data.fog_start, &camera_frame_data.fog_end, &camera_frame_data.fog_z);
@@ -795,6 +819,7 @@ void RenderImpl::DrawScene(bool preserve_background)
 {
     RenderTaskContext task_context{backend_, backend_resources_, scene_, tan_half_fov_,
         viewport_width_, viewport_height_, shadowmaps_enabled_, preserve_background, camera_origin_, camera_forward_,
+        camera_right_, camera_up_,
         &clip_reprojection_matrix_, jitter_ndc_, taa_enabled_};
     task_context.debug_view = debug_view_ != 0;
     task_context.rt_sun_shadows = rt_sun_shadows_;
@@ -819,6 +844,7 @@ void RenderImpl::FinalizeFrame(bool preserve_background)
     bloom_frame_ = bloom_enabled_ ? gpGlobals->framecount : -1;
     previous_view_projection_matrix_ = current_view_projection_matrix_;
     has_previous_view_projection_ = true;
+    scene_.grid_staging.reset();
     CompositeDX9Frame(preserve_background);
 }
 

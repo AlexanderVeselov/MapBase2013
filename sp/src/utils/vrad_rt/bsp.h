@@ -149,5 +149,5 @@ Layout BuildScene(Bsp& bsp, Scene& scene, bool external);
 MaterialLibrary LoadMaterials(Bsp const& bsp, Options const& options);
 uint32_t DecodeTexture(std::span<uint8_t const> bytes, std::vector<uint32_t>& pixels);
 void Export(Bsp& bsp, Layout const& layout, std::vector<Light> const& lights, std::vector<Lighting> const& result,
-    Options const& options);
+    Options const& options, std::vector<uint32_t>& depths);
 }  // namespace bake

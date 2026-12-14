@@ -455,6 +455,7 @@ Layout BuildScene(Bsp& bsp, Scene& scene, bool external)
         Check(!bsp.hdr, "HDR lighting requires HDR world lights");
         scene.lights = ParseLights(text);
     }
+    RestoreFades(text, scene.lights);
     bool brushes = BuildBrushes(bsp, scene, models[0], planes, textures);
     Layout layout;
     auto smoothing = PairEdges(bsp.faces, vertices, edges, indices, planes);

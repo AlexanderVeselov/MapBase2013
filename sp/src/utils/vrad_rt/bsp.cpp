@@ -213,24 +213,25 @@ static void UpdateMap(Bsp& bsp, Layout const& layout, std::vector<Light> const& 
 }
 
 void Export(Bsp& bsp, Layout const& layout, std::vector<Light> const& lights, std::vector<Lighting> const& result,
-    Options const& options)
+    Options const& options, std::vector<uint32_t>& depths)
 {
     if (!options.external)
         UpdateMap(bsp, layout, lights, result, options);
     uint64_t hash = rtlight::Hash(bsp.bytes.data(), bsp.bytes.size());
-    auto sidecar = [&](Mode mode)
+    auto writeLayer = [&](Mode mode, auto const& layer)
     {
-        auto layer = Pack(layout, bsp, result, mode);
         rtlight::Header header;
         header.mode = rtlight::FileMode(mode, bsp.hdr);
-        header.bytes = uint32_t(layer.size() * sizeof(Color));
+        header.bytes = uint32_t(layer.size() * sizeof(layer[0]));
         header.bspHash = hash;
         header.lightingHash = rtlight::Hash(layer.data(), header.bytes);
         Bytes file(sizeof(header) + header.bytes);
         std::memcpy(file.data(), &header, sizeof(header));
         std::memcpy(file.data() + sizeof(header), layer.data(), header.bytes);
         Write(fs::path(options.output).replace_extension(rtlight::Suffix(mode, bsp.hdr)), file);
+        return header.lightingHash;
     };
+    auto sidecar = [&](Mode mode) { return writeLayer(mode, Pack(layout, bsp, result, mode)); };
     if (options.indirectFile)
         sidecar(Mode::Indirect);
     if (options.noEnvFile)
@@ -239,6 +240,13 @@ void Export(Bsp& bsp, Layout const& layout, std::vector<Light> const& lights, st
     {
         sidecar(Mode::NoSun);
         sidecar(Mode::Full);
+        if (options.external)
+        {
+            uint64_t bounce = sidecar(Mode::BounceSky);
+            depths[0] = uint32_t(bounce);
+            depths[1] = uint32_t(bounce >> 32);
+            writeLayer(Mode::Depth, depths);
+        }
     }
     if (!options.external)
         Write(options.output, bsp.bytes);

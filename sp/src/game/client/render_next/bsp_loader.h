@@ -2,6 +2,7 @@
 
 #include "mathlib/mathlib.h"
 #include "mirrored_buffer.h"
+#include "rt_lightmaps.h"
 #include "source_adapter/source_material_manager.h"
 #include "source_adapter/source_texture_manager.h"
 
@@ -50,6 +51,16 @@ struct FaceLightmap
     uint32_t ldr_transfer = 0;
 };
 
+struct LocalSource
+{
+    Vector origin, direction;
+    float radius, outer, peak;
+    uint32_t type, id;
+    Vector intensity, attenuation;
+    float inner, exponent;
+    uint32_t in_ambient;
+};
+
 struct LightmapAtlas
 {
     std::string source_path;
@@ -62,6 +73,11 @@ struct LightmapAtlas
     int height = 1;
     std::vector<uint16_t> pixels;
     std::vector<uint16_t> no_sun_pixels;
+    std::vector<uint16_t> bounce_pixels;
+    std::vector<uint32_t> static_depths;
+    Vector world_min, world_max;
+    std::vector<LocalSource> local_sources;
+    uint32_t world_light_count = 0;
     std::bitset<kStyleCount> styles;
 };
 

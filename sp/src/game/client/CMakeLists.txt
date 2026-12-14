@@ -167,7 +167,7 @@ if(SOURCE_SDK_RENDER_NEXT)
             BUILD_COMMAND "${CMAKE_COMMAND}" --build <BINARY_DIR> --config Release --target vrad_rt
             BUILD_ALWAYS TRUE
             INSTALL_COMMAND "")
-        set(baker_files "${baker_build}/Release/vrad_rt.exe" "${baker_build}/Release/bake.hlsl"
+        set(baker_files "${baker_build}/Release/vrad_rt.exe" "${baker_build}/Release/bake.hlsl" "${baker_build}/Release/vrad_light.hlsli"
             "${baker_build}/Release/dxcompiler.dll" "${baker_build}/Release/dxil.dll")
         add_custom_target(stage_vrad_rt
             COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:client>/vrad_rt"

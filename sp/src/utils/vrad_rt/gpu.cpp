@@ -92,7 +92,7 @@ std::vector<CacheEntry> BuildLightCache(Scene const& scene, std::vector<Lighting
 }
 }  // namespace
 
-std::vector<Lighting> Trace(Scene const& scene, Options const& options)
+std::vector<Lighting> Trace(Scene const& scene, Options const& options, std::vector<uint32_t>& depths)
 {
     using namespace gpu;
     std::unique_ptr<Api> api(Api::Create(ApiType::kD3D12));
@@ -151,6 +151,87 @@ std::vector<Lighting> Trace(Scene const& scene, Options const& options)
         queue.WaitIdle();
     }
 
+    // The shadow pass shares the light pass TLAS and alpha-test logic.
+    // Allocate complete cubes, reducing the larger resolutions first.
+    // A point or spot light gets about one texel per world unit at a quarter
+    // of the radius RenderNext lights per pixel: d2_prison_02 wall lamps cast
+    // pipe shadows a few units wide, which 256 texels turned into steps.
+    std::vector<uint32_t> edges(scene.lights.size());
+    size_t words = 0;
+    unsigned largest = 0;
+    for (unsigned i = 0; i < edges.size(); ++i)
+    {
+        auto const& l = scene.lights[i];
+        if (l.type > Spot) continue;
+        float peak = std::max({l.intensity.x,l.intensity.y,l.intensity.z});
+        unsigned edge = peak > 16384 ? 64 : peak > 512 ? 32 : 16;
+        if (l.type != Emitter)
+        {
+            float radius = rtlight::RuntimeRadius(uint32_t(l.type), peak / 255, l.attenuation.x, l.attenuation.y,
+                l.attenuation.z, l.fade.x, l.fade.y, l.fade.z);
+            for (edge = 128; edge < 1024 && edge < radius / 2; edge *= 2) {}
+        }
+        edges[i] = edge;
+        largest = std::max(largest, edge);
+        words += 3 * edge * edge;
+    }
+    for (unsigned edge = largest; words > (24u << 20); edge /= 2)
+    {
+        Check(edge > 8, "Static shadow atlas overflow");
+        for (auto& size : edges)
+            if (size == edge)
+            {
+                size /= 2;
+                words -= 9 * size * size;
+            }
+    }
+    auto depth = device->CreateBuffer(options.external && words ? words * 4 : 4, 4, BufferFlags::kStorage);
+    if (options.external)
+    {
+        size_t directory = rtlight::depthStride * (edges.size()+1);
+        depths.resize(directory + words);
+        depths[2] = uint32_t(edges.size());
+        if (words)
+        {
+            auto cmd = queue.CreateCommandBuffer();
+            Uploads upload{*device, *cmd};
+            auto samples = upload.Copy<Sample>(std::span(scene.samples).first(1));
+            auto cache = upload.Copy<CacheEntry>(std::vector<CacheEntry>(1));
+            auto dummy = device->CreateBuffer(sizeof(Lighting), sizeof(Lighting), BufferFlags::kStorage);
+            Transition(*cmd, *depth, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            Transition(*cmd, *dummy, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            auto bindings = pipeline->CreateDescriptorSet();
+            bindings->BindAccelerationStructure(*tlas, 0);
+            bindings->BindBuffer(*surfaces, 1);
+            bindings->BindBuffer(*lights, 2);
+            bindings->BindBuffer(*samples, 3);
+            bindings->BindBuffer(*dummy, 4);
+            bindings->BindBuffer(*materials, 6);
+            bindings->BindBuffer(*pixels, 7);
+            bindings->BindBuffer(*cache, 8);
+            bindings->BindBuffer(*depth, 9);
+            cmd->BindPipeline(pipeline);
+            cmd->BindDescriptorSet(bindings);
+            uint32_t offset = 0;
+            for (unsigned i = 0; i < edges.size(); ++i)
+            {
+                uint32_t edge = edges[i];
+                if (!edge) continue;
+                auto record = depths.data() + rtlight::depthStride * (i+1);
+                record[0] = uint32_t(directory) + offset;
+                record[1] = edge;
+                std::memcpy(record + 2, &scene.lights[i].fade, sizeof(Vec));
+                uint32_t count = 3 * edge * edge;
+                uint32_t constants[16] = {count, uint32_t(edges.size()), edge, i, 0,0,0,0, opaqueCount,0,2,offset};
+                cmd->SetRootConstants(constants, sizeof(constants));
+                cmd->Dispatch((count+63)/64,1,1);
+                offset += count;
+            }
+            SubmitAndRead(*device, queue, std::move(cmd), *depth, std::span(depths).subspan(directory));
+            depth = device->CreateBuffer(4,4,BufferFlags::kStorage);
+        }
+    }
+
     std::vector<Lighting> result(scene.samples.size());
     // A fixed work budget can starve the GPU: d1_trainstation_02 used just
     // two thread groups per synchronous readback. Start conservatively, then
@@ -195,6 +276,8 @@ std::vector<Lighting> Trace(Scene const& scene, Options const& options)
             bindings->BindBuffer(*lights, 2);
             bindings->BindBuffer(*samples, 3);
             bindings->BindBuffer(*output, 4);
+            Transition(*cmd, *depth, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            bindings->BindBuffer(*depth, 9);
             bindings->BindBuffer(*materials, 6);
             bindings->BindBuffer(*pixels, 7);
             bindings->BindBuffer(*cache, 8);

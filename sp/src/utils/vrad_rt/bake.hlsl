@@ -1,4 +1,5 @@
 // All quantities are linear, in VRAD's 0..255 light units until RGBExp32 export.
+#include "vrad_light.hlsli"
 struct SamplePoint
 {
     float3 position;
@@ -39,7 +40,7 @@ struct Light
     float3 attenuation;
     float outer;
     float exponent;
-    float3 padding;
+    float3 fade;
 };
 struct Lighting
 {
@@ -47,12 +48,14 @@ struct Lighting
     float3 environment;
     float3 indirect;
     float3 sky;
+    float3 far;
 };
 
 RaytracingAccelerationStructure world : register(t0);
 StructuredBuffer<Surface> surfaces : register(t1);
 StructuredBuffer<Light> lights : register(t2);
 StructuredBuffer<SamplePoint> samples : register(t3);
+RWStructuredBuffer<uint> outputDepth : register(u9);
 RWStructuredBuffer<Lighting> outputLight : register(u4);
 StructuredBuffer<ShadingMaterial> materials : register(t6);
 StructuredBuffer<uint> pixels : register(t7);
@@ -242,29 +245,22 @@ Lighting Direct(float3 p, float3 normal, float3 basis, uint seed, uint skyCount,
         else
         {
             float3 delta = l.origin - p;
-            float dist = length(delta);
-            if (dist <= 0.01 || (l.radius > 0 && dist > l.radius)) continue;
+            float d2 = dot(delta, delta);
+            if (d2 <= 1.e-8) continue;
+            float dist = sqrt(d2);
             float3 d = delta / dist;
             float weight = saturate(dot(basis, d));
             if (dot(normal, d) <= 0 || weight <= 0) continue;
-            if (l.type == 0) // .rad light-emitting patch
-            {
-                weight *= saturate(dot(-d, l.direction));
-                if (weight <= 0) continue;
-                l.attenuation = float3(0,0,1);
-            }
-            if (l.type == 2)
-            {
-                float cone = dot(-d, l.direction);
-                if (cone <= l.outer) continue;
-                float fade = saturate((cone-l.outer) / max(l.inner-l.outer, 1e-6));
-                weight *= cone * pow(fade, l.exponent > 0 ? l.exponent : 1);
-            }
+            weight *= VradFalloff(l.type, d2, dot(-d,l.direction), l.attenuation,
+                l.inner, l.outer, l.exponent, l.fade);
+            if (weight <= 0) continue;
             float t;
             float endBias = l.type == 0 ? 0.03125 : 0.001;
             if (shadows && Trace(p, d, max(0.002, dist - endBias), t) != miss) continue;
-            float r = max(1.0, dist);
-            result.local += l.intensity * (weight / max(1e-8, dot(l.attenuation, float3(1,r,r*r))));
+            result.local += l.intensity * weight;
+            float peak = max(l.intensity.x, max(l.intensity.y, l.intensity.z)) / 255;
+            result.far += l.intensity * (weight
+                * (1 - VradRuntimeWeight(dist, VradRuntimeRadius(l.type, peak, l.attenuation, l.fade))));
         }
     }
     return result;
@@ -319,6 +315,26 @@ bool CachedDirect(float3 position, float3 n, uint seed, out float3 irradiance)
 void main(uint3 id : SV_DispatchThreadID)
 {
     if (id.x >= sampleCount) return;
+    // Static visibility is light-space depth, independent of luxel density,
+    // intensity and camera. Each dispatch writes one cube of FP16 pairs.
+    if (passMode == 2)
+    {
+        uint edge = bounceRays;
+        Light light = lights[skyRays];
+        float3 origin = light.origin + (light.type == 0 ? light.direction * .03125 : 0);
+        uint pair = 0;
+        [unroll] for (uint k = 0; k < 2; ++k)
+        {
+            uint i = id.x * 2 + k;
+            float2 uv = (float2(i % edge, (i / edge) % edge) + .5) * (2.0 / edge) - 1;
+            float3 ray = VradCubeRay(i / (edge * edge), uv);
+            float distance;
+            Trace(origin, ray, 65504, distance);
+            pair |= f32tof16(distance) << (16 * k);
+        }
+        outputDepth[cacheMask + id.x] = pair;
+        return;
+    }
     SamplePoint s = samples[id.x];
     if (s.flags & 8)
     {

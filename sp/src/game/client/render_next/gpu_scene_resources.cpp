@@ -1,7 +1,12 @@
 #include "cbase.h"
 #include "gpu_scene_resources.h"
+#include "render_backend.h"
 
+#include "mathlib/compressed_vector.h"
+#include "bspfile.h"
 #include <algorithm>
+#include <cmath>
+#include <cstring>
 #include <array>
 #include <unordered_map>
 #include <vector>
@@ -73,6 +78,120 @@ void UploadSkyboxTexturesToGpu(gpu::DevicePtr const& device, gpu::CommandBuffer&
     }
 }
 
+// Static lights never move. Project conservative blocks of each depth cube
+// into a world-space grid once, so the pixel loop has no fixed light limit.
+// Lists contain IDs, not radiance. PCF and attenuation are evaluated at p.
+static bool BuildLightGrid(LightmapAtlas& atlas, float cell)
+{
+    auto& data = atlas.static_depths;
+    Vector origin = atlas.world_min - Vector(1,1,1);
+    Vector extent = atlas.world_max - origin + Vector(1,1,1);
+    int dims[3];
+    auto cells = [&]() {
+        for (int i = 0; i < 3; ++i)
+            dims[i] = (std::max)(1, int(ceilf(extent[i] / cell)));
+        return size_t(dims[0])*dims[1]*dims[2];
+    };
+    while (cells() > 131072) cell *= 2;
+    std::vector<std::vector<uint32_t>> lists(cells());
+    size_t entries = 0;
+    for (auto& light : atlas.local_sources)
+    {
+        auto record = data.data() + rtlight::depthStride * light.id;
+        int edge = int(record[1]);
+        if (!edge) continue;
+        auto depths = data.data() + record[0];
+        // Beyond the runtime radius vrad_rt baked this light into BounceSky.
+        float fade[3];
+        std::memcpy(fade, record + 2, sizeof(fade));
+        float runtime = rtlight::RuntimeRadius(light.type, (std::max)({light.intensity.x, light.intensity.y,
+            light.intensity.z}), light.attenuation.x, light.attenuation.y, light.attenuation.z, fade[0], fade[1],
+            fade[2]) * 1.01f + 1.f;
+        Vector center = light.origin - origin;
+        if (light.type == emit_surface) center += light.direction * .03125f;
+        int block = edge / 8;
+        float reach = 0;
+        for (int face = 0; face < 6; ++face)
+        {
+            int z = face / 2, x = (z+1)%3, y = (z+2)%3;
+            float sign = (face & 1) ? -1.f : 1.f;
+            for (int v = 0; v < edge; v += block)
+            for (int u = 0; u < edge; u += block)
+            {
+                // Expand by a texel for the four bilinear comparisons.
+                float u0 = 2.f*(u-1)/edge-1, u1 = 2.f*(u+block+1)/edge-1;
+                float v0 = 2.f*(v-1)/edge-1, v1 = 2.f*(v+block+1)/edge-1;
+                if (light.type != emit_point)
+                {
+                    Vector const& n = light.direction;
+                    float cone = sign*n[z] + (std::max)(u0*n[x],u1*n[x]) + (std::max)(v0*n[y],v1*n[y]);
+                    if (cone <= (light.type == emit_surface ? 0.f : light.outer)) continue;
+                }
+                uint16_t peak = 0;
+                for (int j = v; j < v+block; ++j)
+                for (int i = u; i < u+block; ++i)
+                {
+                    int k = (face*edge+j)*edge+i;
+                    peak = (std::max)(peak, uint16_t(depths[k/2] >> ((k&1)*16)));
+                }
+                float16 d;
+                std::memcpy(&d, &peak, sizeof(peak));
+                float end = (std::min)(runtime, d.GetFloat()*1.02f + 2.f);
+                reach = (std::max)(reach, end);
+                float limit = sign > 0 ? extent[z]-center[z] : center[z];
+                end = (std::min)(end, limit);
+                for (float a = 0; a < end; a += cell)
+                {
+                    float b = (std::min)(a+cell, end);
+                    Vector lo, hi;
+                    lo[z] = sign > 0 ? a : -b;
+                    hi[z] = sign > 0 ? b : -a;
+                    lo[x] = (std::min)(a*u0,b*u0);
+                    hi[x] = (std::max)(a*u1,b*u1);
+                    lo[y] = (std::min)(a*v0,b*v0);
+                    hi[y] = (std::max)(a*v1,b*v1);
+                    int first[3], last[3];
+                    for (int i = 0; i < 3; ++i)
+                    {
+                        first[i] = (std::max)(0,int(floorf((lo[i]+center[i])/cell)));
+                        last[i] = (std::min)(dims[i]-1,int(floorf((hi[i]+center[i])/cell)));
+                    }
+                    for (int k = first[2]; k <= last[2]; ++k)
+                    for (int j = first[1]; j <= last[1]; ++j)
+                    for (int i = first[0]; i <= last[0]; ++i)
+                    {
+                        auto& ids = lists[(k*dims[1]+j)*dims[0]+i];
+                        if (ids.empty() || ids.back() != light.id)
+                        {
+                            ids.push_back(light.id);
+                            // Keep address-space use bounded in the 32-bit client.
+                            if (++entries > 4u*1024*1024) return false;
+                        }
+                    }
+                }
+            }
+        }
+        light.radius = (std::max)(2.f, (std::min)(runtime, reach*1.733f));
+    }
+    // Record zero is only used for hashes on disk. Reuse it for grid lookup.
+    uint32_t base = uint32_t(data.size());
+    data[0] = base;
+    data.resize(base + 7 + lists.size()+1);
+    std::memcpy(&data[base], &origin, 12);
+    std::memcpy(&data[base+3], &cell, 4);
+    for (int i = 0; i < 3; ++i) data[base+4+i] = dims[i];
+    data.reserve(data.size()+entries);
+    for (size_t i = 0; i < lists.size(); ++i)
+    {
+        data[base+7+i] = uint32_t(data.size());
+        data.insert(data.end(), lists[i].begin(), lists[i].end());
+    }
+    data[base+7+lists.size()] = uint32_t(data.size());
+    Msg("RenderNext light grid: %u cells, %u references, %.1f MiB including depth.\n",
+        unsigned(lists.size()), unsigned(entries), data.size()/262144.f);
+    return true;
+}
+
 void UploadLightmapPair(gpu::DevicePtr const& device, gpu::CommandBuffer& cmd_buffer,
     std::unordered_map<gpu::Image*, gpu::ImageLayout>& image_layouts, RenderScene& scene)
 {
@@ -88,6 +207,23 @@ void UploadLightmapPair(gpu::DevicePtr const& device, gpu::CommandBuffer& cmd_bu
     };
     upload(scene.lightmap_texture, atlas.pixels);
     upload(scene.no_sun_texture, atlas.no_sun_pixels);
+    upload(scene.bounce_texture, atlas.bounce_pixels);
+    auto& grid = atlas.static_depths;
+    scene.has_light_grid = !grid.empty() && scene.bounce_texture && !atlas.local_sources.empty()
+        && grid[2] == atlas.world_light_count && atlas.world_light_count <= 8192;
+    if (scene.has_light_grid)
+    {
+        // Retry with larger cells on particularly dense maps. No light is
+        // discarded to meet the reference budget.
+        float cell = 128;
+        while (!BuildLightGrid(atlas, cell)) cell *= 2;
+    }
+    else grid.assign(1, 0);
+    size_t bytes = grid.size() * sizeof(uint32_t);
+    scene.light_grid = device->CreateBuffer(bytes, sizeof(uint32_t), gpu::BufferFlags::kShaderResource);
+    UploadBufferData(device, cmd_buffer, scene.grid_staging, scene.light_grid, grid.data(), bytes);
+    std::vector<uint32_t>().swap(grid);
+    std::vector<uint16_t>().swap(atlas.bounce_pixels);
     std::vector<uint16_t>().swap(atlas.no_sun_pixels);
 }
 
@@ -121,8 +257,34 @@ void SyncRenderSceneToGpu(gpu::DevicePtr const& device, gpu::CommandBuffer& cmd_
 }
 
 void ConfigureShadowmaps(gpu::DevicePtr const& device, gpu::CommandBuffer& cmd_buffer,
-    std::unordered_map<gpu::Image*, gpu::ImageLayout>& image_layouts, RenderScene& scene, bool enabled)
+    std::unordered_map<gpu::Image*, gpu::ImageLayout>& image_layouts, RenderScene& scene, bool enabled, bool local)
 {
+    scene.local_static_key.clear();
+    if (local && !scene.local_atlas)
+    {
+        scene.local_atlas = CreateShadowmapImage(device, RenderScene::kLocalResolution);
+        scene.local_static_atlas = CreateShadowmapImage(device, RenderScene::kLocalResolution);
+    }
+    if (!local && scene.local_atlas)
+    {
+        image_layouts.erase(scene.local_atlas.get());
+        image_layouts.erase(scene.local_static_atlas.get());
+        scene.local_static_atlas.reset();
+        scene.local_atlas.reset();
+    }
+    scene.local_fades.assign(local ? scene.lightmap_atlas.world_light_count + 1 : 1, 0.f);
+    scene.local_faces.assign(6 * scene.local_fades.size(), {});
+    scene.local_bindings.Clear();
+    for (size_t i = 0; i < scene.local_fades.size(); ++i)
+        scene.local_bindings.Append(RenderScene::LocalBinding{Vector(0,0,0), 0});
+    if (local)
+        for (auto const& light : scene.lightmap_atlas.local_sources)
+            scene.local_bindings.Data()[light.id] = {light.origin,0,light.intensity,light.type,
+                light.direction,light.inner,light.attenuation,light.outer,light.exponent,light.in_ambient};
+    scene.local_bindings.Sync(device, cmd_buffer);
+    if (local)
+        Msg("RenderNext local shadows: %u BSP lights, %u x %u dynamic atlas, per-pixel WORLDLIGHTS.\n",
+            unsigned(scene.lightmap_atlas.local_sources.size()), RenderScene::kLocalResolution, RenderScene::kLocalResolution);
     uint32_t assigned_shadowmap_count = 0;
     SceneLight* lights = scene.lights.Data();
     for (uint32_t light_index = 0; light_index < scene.lights.Size(); ++light_index)
@@ -152,7 +314,7 @@ void ConfigureShadowmaps(gpu::DevicePtr const& device, gpu::CommandBuffer& cmd_b
     }
 
     scene.shadow_matrices.Reset();
-    uint32_t shadow_matrix_count = assigned_shadowmap_count > 0 ? assigned_shadowmap_count : 1;
+    uint32_t shadow_matrix_count = RenderScene::kMaxShadowmaps + (local ? RenderScene::kLocalSlots : 0);
     for (uint32_t shadowmap_index = 0; shadowmap_index < shadow_matrix_count; ++shadowmap_index)
     {
         scene.shadow_matrices.Append(MakeIdentityShadowMatrix());

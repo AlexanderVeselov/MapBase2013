@@ -19,6 +19,8 @@ struct RenderTaskContext
     bool preserve_background = false;
     Vector camera_origin;
     Vector camera_forward;
+    Vector camera_right;
+    Vector camera_up;
     VMatrix const* clip_reprojection = nullptr; // current clip -> previous clip, row-vector convention
     Vector2D jitter_ndc = Vector2D(0.0f, 0.0f);
     bool taa_enabled = false;

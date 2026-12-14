@@ -15,7 +15,7 @@ struct dworldlight_t;
 // Six ambient cube faces (first w = local light count, second w = baked sun visibility),
 // then four float4 per local light; returns its offset.
 uint32_t AppendLightingBlock(Vector const (&cube)[6], dworldlight_t const* const* lights, Vector const* colors,
-    int count, RenderScene& io_scene, bool sun_visible);
+    int count, RenderScene& io_scene, bool sun_visible, bool tag_local_ids = true);
 
 class SourceModelManager
 {

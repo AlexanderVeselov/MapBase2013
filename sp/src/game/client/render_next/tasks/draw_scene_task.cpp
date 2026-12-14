@@ -143,12 +143,16 @@ void DrawSceneTask::UpdateSceneBindings(gpu::BufferPtr const& camera_buffer, Ren
     descriptor_set_->BindBuffer(*scene.face_lightmaps.GpuBuffer(), 10);
     descriptor_set_->BindBuffer(*scene.light_styles, 11);
     descriptor_set_->BindBuffer(*scene.runtime_lights, 12);
+    descriptor_set_->BindBuffer(*scene.light_grid, 14);
+    descriptor_set_->BindBuffer(*scene.local_bindings.GpuBuffer(), 15);
+    descriptor_set_->BindImage(*(scene.local_atlas ? scene.local_atlas : scene.fallback_shadowmap_texture), 4, 3);
     descriptor_set_->BindImageArray(image_descriptors, 0, 1);
     descriptor_set_->BindSampler(*texture_sampler_, 0, 2);
     texture_manager.BindMaterialSamplers(*descriptor_set_);
     descriptor_set_->BindSampler(*lightmap_sampler_, 1, 2);
     descriptor_set_->BindSampler(*shadowmap_sampler_, 2, 2);
     descriptor_set_->BindImage(*(scene.lightmap_texture ? scene.lightmap_texture : scene.fallback_lightmap_texture), 0, 3);
+    descriptor_set_->BindImage(*(scene.bounce_texture ? scene.bounce_texture : scene.fallback_lightmap_texture), 5, 3);
     descriptor_set_->BindImage(*(scene.no_sun_texture ? scene.no_sun_texture : scene.fallback_lightmap_texture), 1, 3);
     descriptor_set_->BindImageArray(shadowmap_descriptors, 0, 4);
     descriptor_set_->BindImageArray(cubemap_descriptors, 0, 5);

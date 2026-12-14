@@ -23,8 +23,11 @@ cbuffer CameraCB : register(b0)
     float g_fog_depth_scale;
     uint g_sun_shadow_mode; // 0: baked sun, 1: cascaded shadow maps, 2: ray traced visibility mask
     uint g_rt_reflections;  // 1: the opaque pass reads ray traced reflections instead of the cubemaps
-    uint g_hdr_output;      // r_rendernext_hdr: write linear, unclamped color; the post-processing pass encodes it
+    uint g_hdr_output;       // HDR linear scene color before post-processing
+    uint g_local_flags;      // low 16 bits: light count, bit 16: visualize shadow loss
 };
+
+uint LocalLightCount() { return g_local_flags & 65535u; }
 
 StructuredBuffer<MaterialData> g_scene_materials : register(t8);
 
@@ -42,7 +45,9 @@ struct RuntimeLight
 StructuredBuffer<RuntimeLight> g_runtime_lights : register(t12);
 
 // Model lighting state (source_model_manager.cpp AppendAmbientCube): 6 ambient cube faces, the
-// first one's w holding the local light count, then 4 float4 per local light:
+// first one's w holding the local light count. The third w is a relative
+// offset to a second block excluding local direct, the fourth marks leaf
+// ambient containing emitters. Each block ends with 4 float4 per local light:
 // color.rgb + type (0 point, 1 spot, 2 directional), position + spot falloff exponent,
 // direction + cos(outer), attenuation (constant, linear, quadratic) + 1 / (cos(inner) - cos(outer)).
 StructuredBuffer<float4> g_scene_ambient_cubes : register(t5);
@@ -52,6 +57,8 @@ float3 EvaluateModelLocalLight(uint light_offset, float3 position, float3 normal
     out float3 to_light)
 {
     float4 color_type = g_scene_ambient_cubes[light_offset];
+    uint light_id = (uint)color_type.w >> 2;
+    color_type.w = (uint)color_type.w & 3;
     float4 position_falloff = g_scene_ambient_cubes[light_offset + 1];
     float4 direction_outer = g_scene_ambient_cubes[light_offset + 2];
     float4 attenuation = g_scene_ambient_cubes[light_offset + 3];
@@ -76,6 +83,12 @@ float3 EvaluateModelLocalLight(uint light_offset, float3 position, float3 normal
         }
     }
 
+#ifdef RN_LOCAL_SHADOWS
+    if (light_id && LocalLightCount())
+    {
+        atten = ModelFalloff(light_id,position,s_local_plane_normal,to_light);
+    }
+#endif
     float cosine = dot(normal, to_light);
     if (half_lambert)
     {

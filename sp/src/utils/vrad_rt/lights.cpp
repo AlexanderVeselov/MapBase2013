@@ -106,6 +106,38 @@ void FindSkyCamera(std::string const& entities, Scene& scene)
         }
 }
 
+// VRAD exports the polynomial to WORLDLIGHTS, but not its optional fade
+// interval. Recover hard falloff from the matching Hammer entity when present.
+void RestoreFades(std::string const& text, std::vector<Light>& lights)
+{
+    for (auto& light : lights)
+    {
+        if (light.type != Point && light.type != Spot) continue;
+        float q = light.attenuation.z;
+        if (q != 0)
+        {
+            float cap = -light.attenuation.y / (2 * q);
+            if (cap > 0) light.fade = {cap, 10 * cap, cap};
+        }
+    }
+    for (auto& e : Parse(text))
+    {
+        if ((e["classname"] != "light" && e["classname"] != "light_spot")
+            || Number(e["style"]) != 0 || !Number(e["_hardfalloff"])) continue;
+        float half = Number(e["_fifty_percent_distance"]);
+        if (half <= 0) continue;
+        float end = Number(e["_zero_percent_distance"]);
+        if (end < half) end = 2 * half;
+        Vec p = Vector(e["origin"]);
+        for (auto& light : lights)
+        {
+            if (light.type != (e["classname"] == "light" ? Point : Spot)) continue;
+            if (Dot(light.origin - p, light.origin - p) < .001f)
+                light.fade = {.75f * end + .25f * half, end, 0};
+        }
+    }
+}
+
 std::vector<Light> ParseLights(std::string const& entities)
 {
     auto all = Parse(entities);
@@ -156,15 +188,27 @@ std::vector<Light> ParseLights(std::string const& entities)
             float d0 = coefficient("_zero_percent_distance");
             if (d0 <= d50)
                 d0 = 2 * d50;
-            float a = std::clamp((255.f / d0 - 1.f / d50) / (d0 - d50), 0.f, 1.f / (d50 * d50));
-            l.attenuation = {1, 1.f / d50 - a * d50, a};
-            if (Number(e["_hardfalloff"]))
-                l.radius = d0;
+            // SolveInverseQuadraticMonotonic for (0,1), (d50,2), (d0,256).
+            // VRAD nudges the middle ordinate towards the line, then rescales
+            // all three coefficients to recover half intensity at d50.
+            float a = 0, b = 0;
+            float det = d50 * d0 * (d50-d0);
+            for (float blend = 0; blend <= 1; blend += .05f)
+            {
+                float y = (1-blend)*2 + blend*(1 + 255*d50/d0);
+                a = (d0*(y-1) - 255*d50) / det;
+                b = (d0*d0*(1-y) + 255*d50*d50) / det;
+                if (2*a + b >= 0) break;
+            }
+            l.attenuation = Vec{1,b,a} * (2 / (1 + d50*(b + d50*a)));
         }
         else
         {
             l.attenuation = {
                 coefficient("_constant_attn"), coefficient("_linear_attn"), coefficient("_quadratic_attn")};
+            if (l.attenuation.x < .001f) l.attenuation.x = 0;
+            if (l.attenuation.y < .001f) l.attenuation.y = 0;
+            if (l.attenuation.z < .001f) l.attenuation.z = 0;
             if (Dot(l.attenuation, l.attenuation) == 0)
                 l.attenuation.x = 1;
             l.intensity = l.intensity * Dot(l.attenuation, {1, 100, 10000});

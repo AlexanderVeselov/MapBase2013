@@ -1825,7 +1825,9 @@ static void DoPreBloomTonemapping( IMatRenderContext *pRenderContext, int nX, in
 				flTargetScalar = MAX( 0.001f, flRenderNextValue * pRenderContext->GetToneMappingScaleLinear().x );
 			else if ( eRenderNext == RenderNext::AutoExposure::kExposure )
 				flTargetScalar = flRenderNextValue;
-			float flTargetScalarClamped = MAX( flAutoExposureMin, MIN( flAutoExposureMax, flTargetScalar ) );
+			// RenderNext's adapted exposure is already within its range, which may be wider than the map's.
+			float flTargetScalarClamped = eRenderNext == RenderNext::AutoExposure::kExposure ? flTargetScalar
+				: MAX( flAutoExposureMin, MIN( flAutoExposureMax, flTargetScalar ) );
 			flTargetScalarClamped = MAX( 0.001f, flTargetScalarClamped ); // Don't let this go to 0!
 			if ( mat_dynamic_tonemapping.GetInt() )
 			{

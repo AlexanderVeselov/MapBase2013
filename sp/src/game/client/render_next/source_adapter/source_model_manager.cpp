@@ -378,7 +378,7 @@ uint32_t AppendAmbientCube(Vector const& world_position, bool ambient_boost, Ren
 }
 
 uint32_t AppendLightingBlock(Vector const (&cube)[6], dworldlight_t const* const* lights, Vector const* colors,
-    int count, RenderScene& io_scene, bool sun_visible)
+    int count, RenderScene& io_scene, bool sun_visible, bool tag_local_ids)
 {
     // Layout: 6 cube faces (w of the first = local light count), then 4 float4 per local light.
     MirroredBuffer<AmbientCubeColorData>& out = io_scene.ambient_cubes;
@@ -417,6 +417,13 @@ uint32_t AppendLightingBlock(Vector const (&cube)[6], dworldlight_t const* const
         float const theta_dot = cosf(theta * 0.5f);
         float const phi_dot = cosf(phi * 0.5f);
         float const spot_scale = theta_dot > phi_dot ? 1.0f / (theta_dot - phi_dot) : 0.0f;
+        // Keep the original material-light type in the low two bits. Static
+        // lighting blocks can outlive an atlas assignment, so store a BSP ID.
+        if (tag_local_ids && light.style == 0 && light.type != emit_skylight)
+        {
+            auto id = io_scene.local_ids.find(std::make_tuple(light.origin.x, light.origin.y, light.origin.z, int(light.type)));
+            if (id != io_scene.local_ids.end()) type += float(id->second * 4);
+        }
         AppendFloat4(out, color.x, color.y, color.z, type);
         AppendFloat4(out, light.origin.x, light.origin.y, light.origin.z, falloff);
         AppendFloat4(out, light.normal.x, light.normal.y, light.normal.z, phi_dot);

@@ -1,9 +1,10 @@
 #define RN_SURFACE_COMPUTE
 #include "render_surface.hlsli"
+#include "vrad_light.hlsli"
 
 RWStructuredBuffer<float2> results : register(u0);
 
-[numthreads(8, 1, 1)]
+[numthreads(12, 1, 1)]
 void main(uint id : SV_GroupIndex)
 {
     if (id < 3)
@@ -26,6 +27,18 @@ void main(uint id : SV_GroupIndex)
         PackLdrLightmap(samples, true);
         results[id] = float2(samples[0].r, samples[1].r);
     }
-    else
+    else if (id == 7)
         results[id] = SunProjections(float3(1, 0, 0)).yz;
+    else if (id == 8)
+        results[id] = float2(VradFalloff(1,100,.2,float3(1,2,3),0,0,0,0),
+            VradFalloff(1,.25,.5,float3(1,2,3),0,0,0,0));
+    else if (id == 9)
+        results[id] = float2(VradFalloff(2,4,.75,float3(0,0,1),1,.5,2,0),
+            VradFalloff(2,4,.75,float3(0,0,1),1,.5,0,0));
+    else if (id == 10)
+        results[id] = float2(VradFalloff(0,.25,.4,0,0,0,0,0),
+            VradFalloff(2,4,.5,float3(0,0,1),.5,.5,1,0));
+    else
+        results[id] = float2(VradFalloff(1,100,0,float3(0,1,0),0,0,0,float3(5,15,5)),
+            VradFalloff(1,225,0,float3(0,1,0),0,0,0,float3(5,15,5)));
 }

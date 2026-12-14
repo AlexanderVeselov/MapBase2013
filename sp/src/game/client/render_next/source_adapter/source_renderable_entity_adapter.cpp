@@ -79,6 +79,7 @@ void SourceRenderableEntityAdapter::UpdateRenderableEntities(RenderScene& scene,
     scene.instances.Clear();
     scene.instances.Append(build_cache.static_instances);
     scene.static_instance_count = scene.instances.Size();
+    scene.static_casters.resize(scene.static_instance_count);
 
     auto bind_reflections = [&](uint32_t first_instance, Vector const& lighting_origin)
     {
@@ -194,6 +195,7 @@ void SourceRenderableEntityAdapter::UpdateRenderableEntities(RenderScene& scene,
             hash(bits);
         }
         hash(scene.shadowmap_textures.empty() ? 0u : 1u);
+        hash(scene.local_atlas ? 1u : 0u);
         dlight_t* active_dlights[MAX_DLIGHTS];
         bool const dynamic_lights = effects && effects->CL_GetActiveDLights(active_dlights) != 0;
 
@@ -212,7 +214,7 @@ void SourceRenderableEntityAdapter::UpdateRenderableEntities(RenderScene& scene,
                 SourceSceneBuildCache::PropRange& range = it->second;
                 // VHV contains inseparable baked sun. Use Source's light cache
                 // while CSM is active and restore VHV on the next static frame.
-                bool const use_cache = range.ambient_lit || !scene.shadowmap_textures.empty();
+                bool const use_cache = range.ambient_lit || scene.local_atlas || !scene.shadowmap_textures.empty();
                 if (use_cache && opacity > 0.0f && draw)
                 {
                     ambient_cube_offset = scene.ambient_cubes.Size();
@@ -261,7 +263,7 @@ void SourceRenderableEntityAdapter::UpdateRenderableEntities(RenderScene& scene,
 
     // Keep the BSP policy in the cache. Only change shadow visibility for
     // this frame, including off-screen fences that cast onto visible surfaces.
-    if (!scene.shadowmap_textures.empty() && r_dynamic_shadows_grates.GetBool())
+    if ((scene.local_atlas || !scene.shadowmap_textures.empty()) && r_dynamic_shadows_grates.GetBool())
     {
         for (uint32_t index : build_cache.disabled_grate_instances)
         {
@@ -468,6 +470,15 @@ void SourceRenderableEntityAdapter::UpdateRenderableEntities(RenderScene& scene,
         else
         {
             continue;
+        }
+
+        if (scene.local_atlas)
+        {
+            Vector lo, hi;
+            renderable->GetRenderBoundsWorldspace(lo, hi);
+            scene.static_casters.resize(scene.instances.Size());
+            for (uint32_t i = first_instance; i < scene.instances.Size(); ++i)
+                scene.static_casters[i] = {(hi + lo) * .5f, (hi - lo) * .5f};
         }
 
         // A model's mesh ranges share a transform and palette. Preserve gaps

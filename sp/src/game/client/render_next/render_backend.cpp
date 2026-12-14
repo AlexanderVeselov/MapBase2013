@@ -31,6 +31,10 @@ D3D12_RESOURCE_STATES DepthState(gpu::ImageLayout layout)
 {
     switch (layout)
     {
+    case gpu::ImageLayout::kCopySrc:
+        return D3D12_RESOURCE_STATE_COPY_SOURCE;
+    case gpu::ImageLayout::kCopyDst:
+        return D3D12_RESOURCE_STATE_COPY_DEST;
     case gpu::ImageLayout::kRenderTarget:
         return D3D12_RESOURCE_STATE_DEPTH_WRITE;
     case gpu::ImageLayout::kShaderRead:

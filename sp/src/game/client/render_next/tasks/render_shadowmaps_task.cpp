@@ -2,9 +2,12 @@
 #include "render_shadowmaps_task.h"
 
 #include "../render_backend.h"
+#include "../local_shadow_budget.h"
 #include "mathlib/vmatrix.h"
 
+#include <algorithm>
 #include <cmath>
+#include "bspfile.h"
 #include <cstring>
 
 namespace
@@ -25,6 +28,568 @@ bool OutsideCascade(RenderScene::CasterBounds const& bounds, ShadowMatrix const&
             return true;
     }
     return false;
+}
+
+// The static depth cubes already contain the BSP. The atlas adds props and
+// moving entities to the selected lights, so each projection only has to
+// cover those casters: it is aimed at them and narrowed to their angular size,
+// and a face without casters gets no tile. A receiver outside the projection
+// cannot be occluded by them, its light ray passes no caster.
+ConVar local_budget("r_dynamic_shadows_local_faces", "64", FCVAR_ARCHIVE,
+    "Local shadow tile budget. A spot needs one tile, a point light one per cube face with shadow casters.",
+    true, 6, true, RenderScene::kLocalTiles);
+ConVar local_fit("r_dynamic_shadows_local_fit", "1", FCVAR_ARCHIVE,
+    "Aim each local shadow tile at its casters and narrow it to them (0: cover the whole face or cone).");
+ConVar local_only("r_dynamic_shadows_local_only", "-1", FCVAR_CHEAT,
+    "Debug: give dynamic local shadows only to this WORLDLIGHT index (-1: all).");
+ConVar local_stats("r_dynamic_shadows_local_stats", "0", 0,
+    "Report local shadow atlas occupancy and draws. 2 also lists every tile.");
+
+// Tiles are 128 to 2048 texels, aligned to their size on a grid of 128.
+constexpr int kMinTile = 128;
+constexpr int kLevels = 5;
+constexpr int kCells = int(RenderScene::kLocalResolution) / kMinTile;
+ConVar local_quality("r_dynamic_shadows_local_quality", "1", FCVAR_ARCHIVE,
+    "Local shadow texels per screen pixel at the casters. Tiles are 128 to 2048 texels; when the 4096 atlas is "
+    "full, all of them drop a size.", true, .125f, true, 4);
+// Caster rectangles snap outward to this many cells across the full face.
+constexpr int kRectCells = 32;
+
+struct LocalTile
+{
+    Vector origin, forward, right, up;
+    float tangent, range;
+};
+
+struct Frame
+{
+    Vector forward, right, up;
+    float tangent;  // half extent of the full face or cone in tangent space
+};
+
+void Basis(Vector const& forward, Vector& right, Vector& up)
+{
+    Vector axis = std::abs(forward.z) < .95f ? Vector(0,0,1) : Vector(0,1,0);
+    right = forward.Cross(axis);
+    VectorNormalize(right);
+    up = right.Cross(forward);
+}
+
+// A spot up to 55 degrees off axis renders one perspective over its cone.
+// Wider ones use the cube: a single 140 degree cone (d2_prison_02 wall lamps)
+// spreads each texel 2.8 times wider at its centre than a cube face does,
+// and grazing walls stretch that into steps several units long.
+bool SingleProjection(LocalSource const& light)
+{
+    return light.type == emit_spotlight && light.outer > .5736f && light.direction.LengthSqr() > .001f;
+}
+
+// Whether a sphere can reach the cone of a spotlight rendered as a cube.
+bool InsideCone(LocalSource const& light, Vector const& delta, float radius)
+{
+    if (light.type != emit_spotlight || light.direction.LengthSqr() <= .001f)
+        return true;
+    float distance = delta.Length();
+    if (distance <= radius)
+        return true;
+    Vector axis = light.direction;
+    VectorNormalize(axis);
+    float sine = radius / distance, cosine = std::sqrt(1 - sine * sine);
+    float outer = std::clamp(light.outer, -1.f, 1.f), outer_sine = std::sqrt(1 - outer * outer);
+    // cos(outer angle + angular radius of the sphere)
+    float limit = outer * cosine - outer_sine * sine;
+    return DotProduct(delta, axis) >= limit * distance;
+}
+
+Frame FaceFrame(LocalSource const& light, int face, bool cube)
+{
+    Frame f;
+    f.tangent = 1.f;
+    if (cube)
+    {
+        f.forward.Init();
+        f.forward[face / 2] = (face & 1) ? -1.f : 1.f;
+    }
+    else
+    {
+        f.forward = light.direction;
+        VectorNormalize(f.forward);
+        float cosine = std::clamp(light.outer, .1f, .99999f);
+        f.tangent = std::sqrt(1 - cosine*cosine) / cosine;
+    }
+    Basis(f.forward, f.right, f.up);
+    return f;
+}
+
+bool OutsideTile(RenderScene::CasterBounds const& bounds, LocalTile const& tile)
+{
+    Vector delta = bounds.center - tile.origin;
+    float radius = bounds.extent.Length();
+    float z = DotProduct(tile.forward, delta);
+    if (z + radius < 0.5f || z - radius > tile.range)
+        return true;
+    float extent = tile.tangent * z + radius * std::sqrt(1 + tile.tangent * tile.tangent);
+    return std::abs(DotProduct(tile.right, delta)) > extent || std::abs(DotProduct(tile.up, delta)) > extent;
+}
+
+// Tangent-space rectangle of a convex solid with box topology (corner i and
+// i ^ (1 << axis) share an edge), corners given relative to the light, in
+// cells of the face grid [0, kRectCells]. The part in front of the near plane
+// is the hull of the front corners and of the points where edges cross the
+// plane, so their projections bound it exactly. Returns false if the solid
+// misses the face.
+bool HullRect(Frame const& f, Vector const (&points)[8], int16_t (&rect)[4])
+{
+    constexpr float near_z = .5f;
+    float lo[2] = {FLT_MAX, FLT_MAX}, hi[2] = {-FLT_MAX, -FLT_MAX};
+    Vector corner[8];
+    for (int i = 0; i < 8; ++i)
+        corner[i] = Vector(DotProduct(f.right, points[i]), DotProduct(f.up, points[i]),
+            DotProduct(f.forward, points[i]));
+    auto add = [&](Vector const& v) {
+        float w = (std::max)(v.z, near_z);
+        for (int i = 0; i < 2; ++i)
+        {
+            lo[i] = (std::min)(lo[i], v[i] / w);
+            hi[i] = (std::max)(hi[i], v[i] / w);
+        }
+    };
+    for (int i = 0; i < 8; ++i)
+    {
+        if (corner[i].z >= near_z)
+            add(corner[i]);
+        for (int axis = 0; axis < 3; ++axis)
+        {
+            int j = i ^ (1 << axis);
+            if (j < i || (corner[i].z >= near_z) == (corner[j].z >= near_z))
+                continue;
+            float t = (near_z - corner[i].z) / (corner[j].z - corner[i].z);
+            add(corner[i] + (corner[j] - corner[i]) * t);
+        }
+    }
+    if (lo[0] > hi[0])
+        return false;
+    float scale = kRectCells / (2 * f.tangent);
+    for (int i = 0; i < 2; ++i)
+    {
+        int first = (std::max)(0, int(std::floor((lo[i] + f.tangent) * scale)));
+        int last = (std::min)(kRectCells, int(std::ceil((hi[i] + f.tangent) * scale)));
+        if (first >= last)
+            return false;
+        rect[i] = int16_t(first);
+        rect[i + 2] = int16_t(last);
+    }
+    return true;
+}
+
+// Rectangle of a world AABB. A long thin caster such as a pipe along a wall
+// stays narrow, unlike its bounding sphere.
+bool CasterRect(Frame const& f, Vector const& delta, Vector const& extent, int16_t (&rect)[4])
+{
+    if (std::abs(delta.x) <= extent.x && std::abs(delta.y) <= extent.y && std::abs(delta.z) <= extent.z)
+    {
+        // The light is inside the box: it may cover the whole face.
+        rect[0] = rect[1] = 0;
+        rect[2] = rect[3] = kRectCells;
+        return true;
+    }
+    Vector corner[8];
+    for (int i = 0; i < 8; ++i)
+        corner[i] = delta + Vector(i & 1 ? extent.x : -extent.x, i & 2 ? extent.y : -extent.y,
+            i & 4 ? extent.z : -extent.z);
+    return HullRect(f, corner, rect);
+}
+
+// The camera frustum up to the light's reach, relative to the light. A caster
+// can only darken a visible receiver if both project into the same part of
+// the face, so the tile needs no more than the caster rectangle clipped to
+// this one: a spot down a long corridor keeps its texels near the player.
+struct ViewVolume
+{
+    Vector corner[8];
+};
+
+ViewVolume MakeViewVolume(RenderTaskContext const& context, LocalSource const& light)
+{
+    ViewVolume v;
+    float far_distance = (std::min)(context.camera_origin.DistTo(light.origin) + light.radius, 16384.f);
+    float distances[2] = {4.f, (std::max)(far_distance, 8.f)};
+    for (int i = 0; i < 8; ++i)
+    {
+        float d = distances[i >> 2];
+        Vector p = context.camera_origin + context.camera_forward * d
+            + context.camera_right * ((i & 1 ? 1.f : -1.f) * context.tan_half_fov.x * d)
+            + context.camera_up * ((i & 2 ? 1.f : -1.f) * context.tan_half_fov.y * d);
+        v.corner[i] = p - light.origin;
+    }
+    return v;
+}
+
+// A symmetric perspective aimed at the centre of the caster rectangle, wide
+// enough for its corners. The shader's receiver-plane bias assumes this form.
+void FitProjection(Frame const& f, int16_t const (&rect)[4], Vector& forward, Vector& right, Vector& up,
+    float& tangent)
+{
+    float cell = 2 * f.tangent / kRectCells;
+    float x0 = rect[0] * cell - f.tangent, y0 = rect[1] * cell - f.tangent;
+    float x1 = rect[2] * cell - f.tangent, y1 = rect[3] * cell - f.tangent;
+    forward = f.forward + f.right * (.5f * (x0 + x1)) + f.up * (.5f * (y0 + y1));
+    VectorNormalize(forward);
+    Basis(forward, right, up);
+    tangent = 0;
+    for (float x : {x0, x1})
+        for (float y : {y0, y1})
+        {
+            Vector corner = f.forward + f.right * x + f.up * y;
+            float z = DotProduct(forward, corner);
+            tangent = (std::max)({tangent, std::abs(DotProduct(right, corner)) / z,
+                std::abs(DotProduct(up, corner)) / z});
+        }
+}
+
+float FitTangent(Frame const& f, int16_t const (&rect)[4])
+{
+    Vector forward, right, up;
+    float tangent;
+    FitProjection(f, rect, forward, right, up, tangent);
+    return tangent;
+}
+
+LocalTile MakeTile(LocalSource const& light, Frame const& f, int16_t const (&rect)[4], float fade, int size,
+    uint32_t atlas_tile, ShadowMatrix& dst)
+{
+    Vector forward, right, up;
+    float tangent;
+    FitProjection(f, rect, forward, right, up, tangent);
+    // Border texels hold casters just outside so PCF never crosses tiles.
+    tangent *= size / (size - 6.f);
+    float const near_z = .5f;
+    float a = light.radius / (light.radius - near_z);
+    // Row-vector, left handed, D3D depth [0,1]. w is distance along the axis.
+    Vector rows[] = {right / tangent, up / tangent, forward * a, forward};
+    for (int j = 0; j < 4; ++j)
+    {
+        for (int i = 0; i < 3; ++i) dst.m[i][j] = rows[j][i];
+        dst.m[3][j] = -DotProduct(rows[j], light.origin);
+    }
+    dst.m[3][2] -= near_z * a;
+    dst.split = light.radius;
+    dst.fade_start = fade;
+    dst.texel_size = 2.f * tangent / size;
+    dst.inv_resolution = 1.f / size;
+    dst.atlas_tile = atlas_tile;
+    return {light.origin, forward, right, up, tangent, light.radius};
+}
+
+bool CastsLocalShadow(RenderScene const& scene, uint32_t index)
+{
+    RenderInstance const& instance = scene.instances[index];
+    if (instance.index_count == 0 || instance.is_visible == RenderInstance::kHidden
+        || instance.is_visible == RenderInstance::kColorOnly || instance.is_visible == RenderInstance::kDecal)
+        return false;
+    return instance.material_index >= scene.materials.Size()
+        || scene.materials[instance.material_index].blend == Material::kOpaque;
+}
+
+struct LocalSelection
+{
+    struct Tile
+    {
+        uint32_t slot;  // shadow matrix
+        int x, y, size; // texels in the atlas
+        LocalTile frustum;
+    };
+    std::vector<Tile> tiles;
+    uint64_t texels = 0;
+    uint32_t lights = 0, casters = 0, unbounded = 0;
+};
+
+void SelectLocalLights(RenderTaskContext& context, LocalSelection& out)
+{
+    auto& scene = context.scene;
+    auto const& bounds = scene.static_casters;
+
+    // Casters with known bounds, one sphere per run of instances that share them.
+    struct Caster { Vector center, extent; float radius; };
+    std::vector<Caster> casters;
+    for (uint32_t i = scene.world_instance_count; i < scene.instances.Size(); ++i)
+    {
+        if (!CastsLocalShadow(scene, i))
+            continue;
+        if (i >= bounds.size() || bounds[i].extent.LengthSqr() <= 0)
+        {
+            ++out.unbounded;
+            continue;
+        }
+        Caster c{bounds[i].center, bounds[i].extent, bounds[i].extent.Length()};
+        if (casters.empty() || casters.back().center != c.center || casters.back().extent != c.extent)
+            casters.push_back(c);
+    }
+    out.casters = uint32_t(casters.size());
+
+    // Face rectangles of every candidate. Faces keep their previous rectangle
+    // while the casters stay inside it and fill a quarter of it, so the static
+    // prop cache survives small motion.
+    std::vector<local_shadows::Candidate> candidates;
+    std::vector<Caster> near;
+    for (auto const& light : scene.lightmap_atlas.local_sources)
+    {
+        auto* state = &scene.local_faces[6 * light.id];
+        Vector delta = light.origin - context.camera_origin;
+        float dist = delta.Length();
+        bool spot = SingleProjection(light);
+        float importance = 0;
+        float selection_range = (std::min)(light.radius, 2048.f);
+        if (dist - selection_range <= 2048.f && DotProduct(delta, context.camera_forward) >= -selection_range - 64.f)
+        {
+            float radius = (std::min)(light.radius, 768.f);
+            importance = radius / (dist + 64.f) * std::sqrt((std::min)(light.peak, 4.f));
+            if (spot) importance *= 1.6f;
+            if (light.type == emit_surface) importance *= .5f;
+            if (local_only.GetInt() >= 0 && int(light.id) != local_only.GetInt()) importance = 0;
+        }
+        uint32_t cost = 0;
+        if (importance > .001f || scene.local_fades[light.id] > 0)
+        {
+            near.clear();
+            for (auto const& c : casters)
+                if ((c.center - light.origin).LengthSqr() < Square(light.radius + c.radius)
+                    && (spot || InsideCone(light, c.center - light.origin, c.radius)))
+                    near.push_back(c);
+            ViewVolume view = MakeViewVolume(context, light);
+            for (int face = 0; face < (spot ? 1 : 6); ++face)
+            {
+                Frame f = FaceFrame(light, face, !spot);
+                int16_t rect[4] = {kRectCells, kRectCells, 0, 0};
+                // Visible receivers on this face, grown by two cells so that
+                // small camera motion keeps the rectangle and the prop cache.
+                int16_t visible[4] = {0, 0, 0, 0};
+                if (local_fit.GetBool() && HullRect(f, view.corner, visible))
+                    for (int i = 0; i < 2; ++i)
+                    {
+                        visible[i] = int16_t((std::max)(visible[i] - 2, 0));
+                        visible[i + 2] = int16_t((std::min)(visible[i + 2] + 2, kRectCells));
+                    }
+                else if (!local_fit.GetBool())
+                {
+                    visible[2] = visible[3] = kRectCells;
+                }
+                // The caster closest to the camera relative to the light sets
+                // the density: the shadow of a pipe next to the player matters
+                // more than the mean of a corridor full of props.
+                float ratio = 0;
+                for (auto const& c : near)
+                {
+                    int16_t r[4];
+                    if (!CasterRect(f, c.center - light.origin, c.extent, r))
+                        continue;
+                    for (int i = 0; i < 2; ++i)
+                    {
+                        r[i] = (std::max)(r[i], visible[i]);
+                        r[i + 2] = (std::min)(r[i + 2], visible[i + 2]);
+                    }
+                    if (r[0] >= r[2] || r[1] >= r[3])
+                        continue;
+                    float to_camera = (std::max)(context.camera_origin.DistTo(c.center) - c.radius, 16.f);
+                    ratio = (std::max)(ratio, light.origin.DistTo(c.center) / to_camera);
+                    for (int i = 0; i < 2; ++i)
+                    {
+                        rect[i] = (std::min)(rect[i], r[i]);
+                        rect[i + 2] = (std::max)(rect[i + 2], r[i + 2]);
+                    }
+                }
+                bool empty = rect[0] >= rect[2];
+                state[face].ratio = ratio;
+                if (!empty && !local_fit.GetBool())
+                {
+                    rect[0] = rect[1] = 0;
+                    rect[2] = rect[3] = kRectCells;
+                }
+                auto& prev = state[face].rect;
+                bool inside = !empty && prev[0] < prev[2] && rect[0] >= prev[0] && rect[1] >= prev[1]
+                    && rect[2] <= prev[2] && rect[3] <= prev[3];
+                int area = (rect[2] - rect[0]) * (rect[3] - rect[1]);
+                int prev_area = (prev[2] - prev[0]) * (prev[3] - prev[1]);
+                if (empty)
+                    prev[0] = prev[1] = prev[2] = prev[3] = 0;
+                else if (!inside || 4 * area < prev_area)
+                    std::copy(rect, rect + 4, prev);
+                cost += empty ? 0 : 1;
+            }
+        }
+        else
+        {
+            for (int face = 0; face < 6; ++face)
+                std::fill_n(state[face].rect, 4, int16_t(0));
+        }
+        if (!cost)
+        {
+            // Nothing to shadow: release the tiles immediately.
+            scene.local_fades[light.id] = 0;
+            continue;
+        }
+        candidates.push_back({light.id, cost, importance > .001f ? importance : 0.f});
+    }
+    float step = std::clamp(gpGlobals->frametime * 6.f, 0.f, 1.f);
+    local_shadows::Schedule(candidates, scene.local_fades, local_budget.GetInt(), step);
+
+    std::vector<float> priority(scene.local_fades.size(), 0.f);
+    for (auto const& c : candidates)
+        priority[c.id] = c.priority;
+
+    // Faces that keep casters keep their place and size unless the wanted
+    // size moved a whole level away. Everything else is released first.
+    auto* bindings = scene.local_bindings.Data();
+    auto* matrices = scene.shadow_matrices.Data();
+    struct Request { LocalSource const* light; int face; uint32_t slot; float want; };
+    std::vector<Request> requests;
+    float const pixels = context.viewport_height * local_quality.GetFloat()
+        / (std::max)(context.tan_half_fov.y, .01f);
+    uint32_t slot = RenderScene::kMaxShadowmaps;
+    for (auto const& light : scene.lightmap_atlas.local_sources)
+    {
+        float fade = scene.local_fades[light.id];
+        auto& binding = bindings[light.id];
+        binding.faces = 0;
+        bool spot = SingleProjection(light);
+        for (int face = 0; face < 6; ++face)
+        {
+            auto& state = scene.local_faces[6 * light.id + face];
+            if (fade <= 0 || state.rect[0] >= state.rect[2] || (spot && face))
+                state.level = -1;
+        }
+        if (fade <= 0)
+            continue;
+        binding.origin = light.origin;
+        binding.faces = slot | (spot ? 0u : RenderScene::kLocalCubeFlag);
+        ++out.lights;
+        for (int face = 0; face < (spot ? 1 : 6); ++face, ++slot)
+        {
+            auto& state = scene.local_faces[6 * light.id + face];
+            matrices[slot] = MakeIdentityShadowMatrix();
+            matrices[slot].atlas_tile = RenderScene::kNoTile;
+            if (state.rect[0] >= state.rect[2])
+                continue;
+            // A shadow texel at the casters should cover about one screen pixel.
+            float tangent = FitTangent(FaceFrame(light, face, !spot), state.rect);
+            float texels = tangent * state.ratio * pixels;
+            float want = std::clamp(std::log2((std::max)(texels, 1.f) / kMinTile), 0.f, float(kLevels - 1));
+            requests.push_back({&light, face, slot, want});
+        }
+    }
+
+    // When the wanted area exceeds 90% of the atlas, the least important
+    // lights drop a level first, one face at a time, so the lamp next to the
+    // camera keeps its resolution.
+    std::vector<int> levels(requests.size());
+    std::vector<size_t> order(requests.size());
+    uint64_t area = 0;
+    for (size_t i = 0; i < requests.size(); ++i)
+    {
+        auto const& r = requests[i];
+        // Hysteresis acts on the unconstrained level. Starting from last
+        // frame's reduced level made the reduction alternate between frames
+        // and rebuild the prop cache every frame on d1_town_01.
+        auto& state = scene.local_faces[6 * r.light->id + r.face];
+        if (state.desired < 0 || std::abs(r.want - state.desired) >= 1.f)
+            state.desired = int16_t(r.want + .5f);
+        levels[i] = state.desired;
+        area += uint64_t(1) << (2 * levels[i]);
+        order[i] = i;
+    }
+    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        return priority[requests[a].light->id] < priority[requests[b].light->id];
+    });
+    uint64_t const capacity = uint64_t(kCells * kCells) * 9 / 10;
+    for (bool reduced = true; area > capacity && reduced;)
+    {
+        reduced = false;
+        for (size_t i : order)
+        {
+            if (area <= capacity)
+                break;
+            if (levels[i] == 0)
+                continue;
+            area -= uint64_t(3) << (2 * (levels[i] - 1));
+            --levels[i];
+            reduced = true;
+        }
+    }
+    auto target = [&](Request const& r) { return levels[&r - requests.data()]; };
+    bool occupied[kCells][kCells] = {};
+    auto mark = [&](int x, int y, int level, bool value) {
+        for (int j = 0; j < 1 << level; ++j)
+            for (int i = 0; i < 1 << level; ++i)
+                occupied[y + j][x + i] = value;
+    };
+    std::vector<Request*> pending;
+    for (auto& r : requests)
+    {
+        auto& state = scene.local_faces[6 * r.light->id + r.face];
+        if (state.level >= 0 && state.level == target(r))
+            mark(state.x, state.y, state.level, true);
+        else
+        {
+            state.level = -1;
+            pending.push_back(&r);
+        }
+    }
+    std::stable_sort(pending.begin(), pending.end(), [&](Request const* a, Request const* b) {
+        return priority[a->light->id] > priority[b->light->id];
+    });
+    for (Request* r : pending)
+    {
+        auto& state = scene.local_faces[6 * r->light->id + r->face];
+        for (int level = target(*r); level >= 0 && state.level < 0; --level)
+        {
+            int size = 1 << level;
+            for (int y = 0; y < kCells && state.level < 0; y += size)
+                for (int x = 0; x < kCells && state.level < 0; x += size)
+                {
+                    bool free = true;
+                    for (int j = 0; j < size && free; ++j)
+                        for (int i = 0; i < size && free; ++i)
+                            free = !occupied[y + j][x + i];
+                    if (!free)
+                        continue;
+                    state.x = int16_t(x);
+                    state.y = int16_t(y);
+                    state.level = int16_t(level);
+                    mark(x, y, level, true);
+                }
+        }
+    }
+
+    for (auto const& r : requests)
+    {
+        auto const& state = scene.local_faces[6 * r.light->id + r.face];
+        if (state.level < 0)
+            continue;  // the atlas is full: this face has no dynamic shadows
+        LocalSelection::Tile tile;
+        tile.slot = r.slot;
+        tile.x = state.x * kMinTile;
+        tile.y = state.y * kMinTile;
+        tile.size = kMinTile << state.level;
+        tile.frustum = MakeTile(*r.light, FaceFrame(*r.light, r.face, !SingleProjection(*r.light)), state.rect,
+            scene.local_fades[r.light->id], tile.size, uint32_t(state.x) | uint32_t(state.y) << 8,
+            matrices[r.slot]);
+        out.texels += uint64_t(tile.size) * tile.size;
+        out.tiles.push_back(tile);
+        if (local_stats.GetInt() == 2 && gpGlobals->framecount % 60 == 0)
+            Msg("  light %u (%s at %.0f %.0f %.0f, %.0f from camera) face %d: want %.0f, got %d; rect %d..%d x %d..%d, "
+                "light / camera distance %.2f, tangent %.2f\n", r.light->id,
+                SingleProjection(*r.light) ? "spot" : r.light->type == emit_surface ? "surface" : "point",
+                r.light->origin.x, r.light->origin.y, r.light->origin.z, r.light->origin.DistTo(context.camera_origin),
+                r.face, kMinTile * std::exp2(r.want), tile.size, state.rect[0], state.rect[2], state.rect[1],
+                state.rect[3], state.ratio, tile.frustum.tangent);
+    }
+    std::sort(out.tiles.begin(), out.tiles.end(), [](auto const& a, auto const& b) {
+        return a.y != b.y ? a.y < b.y : a.x < b.x;
+    });
+    scene.local_bindings.MarkDirtyRange(0, scene.local_bindings.Size());
+    scene.local_bindings.Sync(context.backend.device, *context.backend.cmd_buffer);
+    if (slot > RenderScene::kMaxShadowmaps)
+        scene.shadow_matrices.MarkDirtyRange(RenderScene::kMaxShadowmaps, slot - RenderScene::kMaxShadowmaps);
 }
 
 // Fixed light basis and depth interval. Translating the view can only move
@@ -64,7 +629,6 @@ void UpdateCascades(RenderTaskContext& context)
         dst.inv_resolution = 1.f / sun_csm::resolution;
     }
     scene.shadow_matrices.MarkDirtyRange(0, sun_csm::count);
-    scene.shadow_matrices.Sync(context.backend.device, *context.backend.cmd_buffer);
 }
 }
 
@@ -116,37 +680,34 @@ char const* RenderShadowmapsTask::GetName() const
 
 void RenderShadowmapsTask::Execute(RenderTaskContext& context)
 {
-    if (!context.shadowmaps_enabled || context.rt_sun_shadows)
+    bool const sun = context.shadowmaps_enabled && !context.rt_sun_shadows;
+    bool const local = bool(context.scene.local_atlas);
+    if (!sun && !local)
     {
         return;
     }
 
     gpu::BufferPtr const& vertex_buffer = context.scene.vertices.GpuBuffer();
     gpu::BufferPtr const& index_buffer = context.scene.indices.GpuBuffer();
-    if (!vertex_buffer || !index_buffer || context.scene.instances.Size() == 0 || context.scene.shadowmap_textures.empty())
+    if (!vertex_buffer || !index_buffer || context.scene.instances.Size() == 0)
     {
         return;
     }
 
-    UpdateCascades(context);
+    LocalSelection selection;
+    if (local) SelectLocalLights(context, selection);
+    if (sun) UpdateCascades(context);
+    context.scene.shadow_matrices.Sync(context.backend.device, *context.backend.cmd_buffer);
     context.backend.cmd_buffer->BindPipeline(pipeline_);
     context.backend.cmd_buffer->BindDescriptorSet(descriptor_set_);
     context.backend.cmd_buffer->SetVertexBuffer(vertex_buffer, sizeof(Vertex));
     context.backend.cmd_buffer->SetIndexBuffer(index_buffer);
 
-    for (uint32_t cascade = 0; cascade < RenderScene::kMaxShadowmaps; ++cascade)
+    auto& commands = *context.backend.cmd_buffer;
+    uint32_t local_draws = 0;
+    auto draw = [&](uint32_t matrix, LocalTile const* tile, uint32_t first, uint32_t end)
     {
-        gpu::ImagePtr const& shadowmap = context.scene.shadowmap_textures[cascade];
-        TransitionRenderImage(context.backend, shadowmap, gpu::ImageLayout::kRenderTarget);
-        context.backend.cmd_buffer->SetViewport(gpu::Viewport{0.0f, 0.0f,
-            static_cast<float>(RenderScene::kShadowmapResolution), static_cast<float>(RenderScene::kShadowmapResolution),
-            0.0f, 1.0f});
-        context.backend.cmd_buffer->SetScissor(gpu::Rect{0, 0,
-            static_cast<int32_t>(RenderScene::kShadowmapResolution), static_cast<int32_t>(RenderScene::kShadowmapResolution)});
-        context.backend.cmd_buffer->SetRenderTargets({}, shadowmap);
-        context.backend.cmd_buffer->ClearDepthImage(shadowmap, 1.0f);
-
-        for (uint32_t instance_index = 0; instance_index < context.scene.instances.Size(); ++instance_index)
+        for (uint32_t instance_index = first; instance_index < end; ++instance_index)
         {
             RenderInstance const& instance = context.scene.instances[instance_index];
             if (instance.index_count == 0 || instance.is_visible == RenderInstance::kHidden
@@ -162,17 +723,127 @@ void RenderShadowmapsTask::Execute(RenderTaskContext& context)
 
             auto const& bounds = context.scene.static_casters;
             if (instance_index < bounds.size() && bounds[instance_index].extent.LengthSqr() > 0
-                && OutsideCascade(bounds[instance_index], context.scene.shadow_matrices[cascade]))
+                && (tile ? OutsideTile(bounds[instance_index], *tile)
+                    : OutsideCascade(bounds[instance_index], context.scene.shadow_matrices[matrix])))
                 continue;
-            uint32_t constants[] = {instance_index, cascade};
+            uint32_t first_draw = instance_index;
+            uint32_t count = instance.index_count;
+            if (instance_index >= context.scene.static_instance_count && !instance.bone_count
+                && instance.ambient_cube_offset == RenderInstance::kInvalidAmbientCubeOffset
+                && !context.scene.materials[instance.material_index].alpha_test)
+            {
+                while (instance_index + 1 < end)
+                {
+                    auto const& next = context.scene.instances[instance_index + 1];
+                    if (next.transform_index != instance.transform_index || next.vertex_offset != instance.vertex_offset
+                        || next.index_offset != instance.index_offset + count || next.is_visible != instance.is_visible
+                        || next.bone_count || next.ambient_cube_offset != RenderInstance::kInvalidAmbientCubeOffset
+                        || context.scene.materials[next.material_index].alpha_test
+                        || context.scene.materials[next.material_index].blend != Material::kOpaque)
+                        break;
+                    count += next.index_count;
+                    ++instance_index;
+                }
+            }
+            if (tile) ++local_draws;
+            uint32_t constants[] = {first_draw, matrix};
             context.backend.cmd_buffer->SetRootConstants(constants, sizeof(constants));
-            context.backend.cmd_buffer->DrawIndexed(instance.index_count, 1, instance.index_offset,
-                static_cast<int32_t>(instance.vertex_offset), instance_index);
+            context.backend.cmd_buffer->DrawIndexed(count, 1, instance.index_offset,
+                static_cast<int32_t>(instance.vertex_offset), first_draw);
         }
 
-        TransitionRenderImage(context.backend, shadowmap, gpu::ImageLayout::kShaderRead);
+    };
+    auto target = [&](gpu::ImagePtr const& image)
+    {
+        TransitionRenderImage(context.backend, image, gpu::ImageLayout::kRenderTarget);
+        commands.SetRenderTargets({}, image);
+        commands.ClearDepthImage(image, 1.f);
+    };
+    auto viewport = [&](int x, int y, int size)
+    {
+        commands.SetViewport(gpu::Viewport{float(x), float(y), float(size), float(size), 0.f, 1.f});
+        commands.SetScissor(gpu::Rect{x, y, size, size});
+    };
+    if (sun)
+    {
+        viewport(0, 0, RenderScene::kShadowmapResolution);
+        for (uint32_t i = 0; i < RenderScene::kMaxShadowmaps; ++i)
+        {
+            auto const& image = context.scene.shadowmap_textures[i];
+            target(image);
+            draw(i, nullptr, 0, context.scene.instances.Size());
+            TransitionRenderImage(context.backend, image, gpu::ImageLayout::kShaderRead);
+        }
     }
-
+    if (local)
+    {
+        auto& scene = context.scene;
+        auto const& image = scene.local_atlas;
+        auto const& cached = scene.local_static_atlas;
+        // The BSP is immutable. A change of atlas assignment, caster policy or
+        // animated cutout frame invalidates the static-prop depth. Changes from
+        // shadow-only to visible, camera motion and fade weights do not.
+        std::vector<uint32_t> key{scene.static_instance_count};
+        for (auto const& tile : selection.tiles)
+        {
+            // Matrices are exactly determined by light, face, rectangle and size.
+            uint32_t words[16];
+            std::memcpy(words, scene.shadow_matrices[tile.slot].m, sizeof(words));
+            key.push_back(uint32_t(tile.x) | uint32_t(tile.y) << 16);
+            key.push_back(uint32_t(tile.size));
+            key.insert(key.end(), words, words + 16);
+        }
+        key.push_back(0);
+        for (uint32_t i = scene.world_instance_count; i < scene.static_instance_count; ++i)
+        {
+            auto const& instance = scene.instances[i];
+            if (instance.is_visible != RenderInstance::kVisible && instance.is_visible != RenderInstance::kShadowOnly)
+                continue;
+            key.push_back(i);
+            auto const& material = scene.materials[instance.material_index];
+            if (material.alpha_test)
+            {
+                key.push_back(material.albedo_texture_id);
+                key.push_back(material.albedo2_texture_id);
+                key.push_back(material.detail_texture_id);
+            }
+        }
+        auto draw_tiles = [&](uint32_t first, uint32_t end) {
+            for (auto const& tile : selection.tiles)
+            {
+                viewport(tile.x, tile.y, tile.size);
+                draw(tile.slot, &tile.frustum, first, end);
+            }
+        };
+        bool rebuild = key != scene.local_static_key;
+        if (rebuild)
+        {
+            target(cached);
+            draw_tiles(scene.world_instance_count, scene.static_instance_count);
+            TransitionRenderImage(context.backend, cached, gpu::ImageLayout::kCopySrc);
+            scene.local_static_key.swap(key);
+        }
+        uint32_t static_draws = local_draws;
+        TransitionRenderImage(context.backend, image, gpu::ImageLayout::kCopyDst);
+        commands.CopyImage(image, cached);
+        TransitionRenderImage(context.backend, image, gpu::ImageLayout::kRenderTarget);
+        commands.SetRenderTargets({}, image);
+        draw_tiles(scene.static_instance_count, scene.instances.Size());
+        TransitionRenderImage(context.backend, image, gpu::ImageLayout::kShaderRead);
+        if (local_stats.GetBool() && (rebuild || gpGlobals->framecount % 60 == 0))
+        {
+            int sizes[kLevels] = {};
+            for (auto const& tile : selection.tiles)
+                for (int level = 0; level < kLevels; ++level)
+                    sizes[level] += tile.size == kMinTile << level;
+            Msg("Local shadows: %u lights, %u tiles (128..2048: %d %d %d %d %d, %.0f%% of atlas), %u casters "
+                "(%u without bounds), %u static draws (%s), %u dynamic draws.\n", selection.lights,
+                unsigned(selection.tiles.size()), sizes[0], sizes[1], sizes[2], sizes[3], sizes[4],
+                100.0 * selection.texels / (double(RenderScene::kLocalResolution) * RenderScene::kLocalResolution),
+                selection.casters, selection.unbounded, static_draws,
+                rebuild ? "rebuild" : "cached", local_draws - static_draws);
+        }
+    }
 
     context.backend.cmd_buffer->SetViewport(gpu::Viewport{0.0f, 0.0f, static_cast<float>(context.viewport_width),
         static_cast<float>(context.viewport_height), 0.0f, 1.0f});

@@ -22,6 +22,13 @@ struct PSInput
 static const uint RENDER_NEW_MAX_TEXTURES = 2048;
 static const uint RENDER_NEXT_MAX_SHADOWMAPS = 4;
 
+#if !defined(RN_SURFACE_COMPUTE) && !defined(RN_PREPASS)
+#define RN_LOCAL_SHADOWS
+float ModelFalloff(uint id, float3 p, float3 normal, float3 L);
+float4 SunProjections(float3 local);
+static float3 s_local_loss = 0;
+static float3 s_local_plane_normal = 0;
+#endif
 #include "scene_lighting.hlsli"
 
 struct Light
@@ -86,6 +93,9 @@ static float3 s_position_y = 0;
 SamplerState g_sampler : register(s0, space2);
 SamplerState g_lightmap_sampler : register(s1, space2);
 SamplerComparisonState g_shadowmap_sampler : register(s2, space2);
+#ifdef RN_LOCAL_SHADOWS
+#include "local_shadows.hlsli"
+#endif
 
 #include "material_sampling.hlsli"
 
@@ -259,7 +269,7 @@ void PackLdrLightmap(inout float3 sums[4], bool bumped)
 }
 
 float3 ReadLightSample(Texture2D atlas, float2 uv, FaceLightmap face, float3 weights, bool use_bump,
-    bool pack_ldr, float3 sun, float4 projection)
+    bool pack_ldr, float3 direct[4], float baked_sun)
 {
     if ((face.styles & 255u) == 255u)
         return 1.0f;
@@ -279,20 +289,23 @@ float3 ReadLightSample(Texture2D atlas, float2 uv, FaceLightmap face, float3 wei
             continue;
 
         float2 sample_uv = uv + float2(0, face.style_stride * slot);
-        sums[0] += intensity * atlas.SampleLevel(g_lightmap_sampler, sample_uv, 0).rgb;
-        if (use_bump && bumped)
+        [unroll] for (int i = 0; i < 4; ++i)
         {
-            [unroll]
-            for (int i = 1; i < 4; ++i)
-            {
-                float2 bump_uv = sample_uv + float2(face.direction_stride * i, 0);
-                sums[i] += intensity * atlas.SampleLevel(g_lightmap_sampler, bump_uv, 0).rgb;
-            }
+            if (i && !(use_bump && bumped)) continue;
+            float2 tap = sample_uv + float2(face.direction_stride * i, 0);
+            float3 value = atlas.SampleLevel(g_lightmap_sampler,tap,0).rgb;
+#ifdef RN_LOCAL_SHADOWS
+            // Outside the CSM range recover only the sun. All three pages are
+            // linear here, even in LDR. Never fade local lights to baked direct.
+            [branch] if (baked_sun > 0 && slot == 0 && style == 0)
+                value += baked_sun * max(0, g_lightmap.SampleLevel(g_lightmap_sampler,tap,0).rgb
+                    - g_no_sun.SampleLevel(g_lightmap_sampler,tap,0).rgb);
+#endif
+            sums[i] += intensity * value;
         }
     }
 
-    [unroll] for (int j = 0; j < 4; ++j)
-        sums[j] += sun * projection[j];
+    [unroll] for (int j = 0; j < 4; ++j) sums[j] += direct[j];
     if (pack_ldr)
         PackLdrLightmap(sums, use_bump && bumped);
     else if (face.ldr_transfer == 0 && use_bump && bumped)
@@ -314,13 +327,14 @@ float3 ReadLightSample(Texture2D atlas, float2 uv, FaceLightmap face, float3 wei
 }
 
 float3 ReadBakedLight(Texture2D atlas, float2 uv, FaceLightmap face, float3 weights, bool bumped,
-    bool no_sun, float3 sun, float4 projection)
+    bool no_sun, float3 direct[4], float baked_sun)
 {
     bool pack_ldr = face.ldr_transfer == 1 || (face.ldr_transfer == 2 && no_sun);
     [branch] if (!pack_ldr)
-        return ReadLightSample(atlas, uv, face, weights, bumped, false, sun, projection);
+        return ReadLightSample(atlas,uv,face,weights,bumped,false,direct,baked_sun);
 
-    // Source sums styles per luxel, packs to LDR and only then bilinearly filters.
+    // Direct is evaluated once per pixel. Source packs each of the four
+    // neighbouring linear sums before interpolation in the LDR path.
     uint width, height;
     atlas.GetDimensions(width, height);
     float2 size = float2(width, height);
@@ -332,7 +346,7 @@ float3 ReadBakedLight(Texture2D atlas, float2 uv, FaceLightmap face, float3 weig
         float2 offset = float2(i & 1, i >> 1);
         float2 w = lerp(1.0f - f, f, offset);
         float2 center = (floor(grid) + offset + 0.5f) / size;
-        result += w.x * w.y * ReadLightSample(atlas, center, face, weights, bumped, true, sun, projection);
+        result += w.x * w.y * ReadLightSample(atlas,center,face,weights,bumped,true,direct,baked_sun);
     }
     return result;
 }
@@ -493,6 +507,9 @@ float4 ShadeSurface(PSInput input, bool translucent_pass, bool front_face)
     float3 normal = normalize(input.normal);
     float3 plane_normal = cross(position_x,position_y);
     plane_normal *= rsqrt(max(dot(plane_normal,plane_normal),1.e-24));
+#ifdef RN_LOCAL_SHADOWS
+    s_local_plane_normal = plane_normal;
+#endif
     // LightmappedGeneric reflects off the normal map texel moved to world space without
     // normalizing it or the interpolated basis.
     float3 envmap_normal = input.normal;
@@ -571,36 +588,55 @@ float4 ShadeSurface(PSInput input, bool translucent_pass, bool front_face)
             float baked = 1;
             if (g_shadow_light_count && input.lightmap_index != 0 && !s_reflection_hit)
                 baked = g_sun_shadow_mode == SUN_SHADOWS_RT ? (s_opaque_pixel ? 0 : 1) : BakedSunWeight(depth);
+            float3 direct[4] = {float3(0,0,0),float3(0,0,0),float3(0,0,0),float3(0,0,0)};
             [branch] if (baked < 1)
             {
                 Light sun = g_scene_lights[0];
                 float3 L = -sun.direction;
-                float4 projection = 0;
-                float3 direct = 0;
                 [branch] if (dot(input.normal, L) > 0)
                 {
                     float3 local = float3(dot(light_s, L), dot(light_t, L), dot(normalize(input.normal), L));
-                    projection = SunProjections(local);
-                    direct = sun.radiance * g_light_styles[0]
+                    float4 projection = SunProjections(local);
+                    float3 energy = sun.radiance * g_light_styles[0]
                         * (g_sun_shadow_mode == SUN_SHADOWS_RT ? RtSunVisibility()
                             : SunVisibility(input.world_position,plane_normal,depth));
+                    [unroll] for (int j = 0; j < 4; ++j) direct[j] = energy * projection[j];
                 }
-                lighting = ReadBakedLight(g_no_sun,input.lightmap_texcoord,face,bump_weights,bumped,true,direct,projection);
             }
-            // Cross-fade the entire result to the original full bake at the
-            // last split. This keeps distant interiors shadowed.
-            [branch] if (baked > 0)
+#ifdef RN_LOCAL_SHADOWS
+            [branch] if (LocalLightCount() && input.lightmap_index != 0 && (face.styles & 255) == 0)
             {
-                float3 full = ReadBakedLight(g_lightmap,input.lightmap_texcoord,face,bump_weights,bumped,false,0,0);
-                lighting = baked >= 1 ? full : lerp(lighting,full,baked);
+                [unroll] for (int j = 0; j < 4; ++j) direct[j] *= 1-baked;
+                float3 unused = 0;
+                AccumulateLocal(input.world_position,plane_normal,normalize(input.normal),light_s,light_t,
+                    bumped && face.samples_per_style == 4,true,false,false,false,0,1,unused,direct);
+                lighting = ReadBakedLight(g_bounce,input.lightmap_texcoord,face,bump_weights,bumped,true,
+                    direct,g_directional_light_count ? baked : 0);
+            }
+            else
+#endif
+            {
+                [branch] if (baked < 1)
+                    lighting = ReadBakedLight(g_no_sun,input.lightmap_texcoord,face,bump_weights,bumped,true,direct,0);
+                [branch] if (baked > 0)
+                {
+                    float3 zero[4] = {float3(0,0,0),float3(0,0,0),float3(0,0,0),float3(0,0,0)};
+                    float3 full = ReadBakedLight(g_lightmap,input.lightmap_texcoord,face,bump_weights,bumped,false,zero,0);
+                    lighting = baked >= 1 ? full : lerp(lighting,full,baked);
+                }
             }
         }
         bool phong = (material.flags & MATERIAL_PHONG) != 0;
         // Bump-mapped and Phong models light per pixel; the rest got their lights per vertex.
-        bool const pixel_model_lighting = input.lighting_kind == 2 && (use_bump || phong);
+        bool const pixel_model_lighting = input.lighting_kind == 2 && (use_bump || phong || (LocalLightCount() && !s_reflection_hit));
+        uint model_cube = input.ambient_cube_offset;
+#ifdef RN_LOCAL_SHADOWS
+        if (pixel_model_lighting && LocalLightCount())
+            model_cube += uint(g_scene_ambient_cubes[model_cube+2].w);
+#endif
         if (input.lighting_kind != 0)
         {
-            lighting = pixel_model_lighting ? SampleAmbientCube(input.ambient_cube_offset, normal) : input.color;
+            lighting = pixel_model_lighting ? SampleAmbientCube(model_cube, normal) : input.color;
         }
 
         float far_visibility = 1;
@@ -632,8 +668,19 @@ float4 ShadeSurface(PSInput input, bool translucent_pass, bool front_face)
             }
             if (pixel_model_lighting)
             {
-                lighting += EvaluateModelLocalLights(input.ambient_cube_offset, input.world_position, normal,
-                    (material.flags & MATERIAL_HALF_LAMBERT) != 0, phong, reflection, exponent, specular);
+                bool halfLambert = (material.flags & MATERIAL_HALF_LAMBERT) != 0;
+                lighting += EvaluateModelLocalLights(model_cube, input.world_position, normal,
+                    halfLambert, phong, reflection, exponent, specular);
+#ifdef RN_LOCAL_SHADOWS
+                if (model_cube != input.ambient_cube_offset)
+                {
+                    bool leaf = g_scene_ambient_cubes[input.ambient_cube_offset+3].w != 0;
+                    float3 sums[4] = {float3(0,0,0),float3(0,0,0),float3(0,0,0),float3(0,0,0)};
+                    AccumulateLocal(input.world_position,plane_normal,normal,0,0,false,true,
+                        leaf,halfLambert,phong,reflection,exponent,specular,sums);
+                    lighting += sums[0];
+                }
+#endif
             }
             if (phong)
             {
@@ -731,6 +778,10 @@ float4 ShadeSurface(PSInput input, bool translucent_pass, bool front_face)
     }
     if (s_reflection_hit)
         return float4(color, 1.0f);
+#ifdef RN_LOCAL_SHADOWS
+    if (g_local_flags & 65536u)
+        return float4(EncodeSceneColor(saturate(s_local_loss)), 1);
+#endif
     if (g_rt_reflections == 3 && s_opaque_pixel)
         return float4(EncodeSceneColor(g_rt_reflection.Load(int3(s_pixel, 0)).rgb), 1);
     if (g_rt_reflections == 2 && s_opaque_pixel)

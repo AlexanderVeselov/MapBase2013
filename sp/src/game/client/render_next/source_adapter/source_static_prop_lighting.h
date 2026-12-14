@@ -23,6 +23,7 @@ struct StaticPropLightingState
         {
             cube[i].Init();
             sky_cube[i].Init();
+            local_cube[i].Init();
         }
     }
 
@@ -33,6 +34,8 @@ struct StaticPropLightingState
     bool has_skylight = false;
     // The skylight's share of the cube, so a shadow-mapped sun can take it out.
     Vector sky_cube[6];
+    // Style-zero local lights folded into the cube after the Source selection limit.
+    Vector local_cube[6];
 };
 
 struct StaticPropBaseLighting

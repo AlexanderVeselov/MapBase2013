@@ -102,13 +102,17 @@ struct Light
     Vec attenuation;
     float outer;
     float exponent;
-    float padding[3];
+    Vec fade;
 };
 struct Lighting
 {
-    Vec local, environment, indirect, sky;
+    // far: the part of local that RenderNext does not evaluate per pixel
+    // (VradRuntimeWeight), already included in local.
+    Vec local, environment, indirect, sky, far;
     Vec Resolve(Mode mode) const
     {
+        if (mode == Mode::BounceSky)
+            return indirect + sky + far;
         if (mode == Mode::Indirect)
             return indirect;
         if (mode == Mode::NoEnvironmentDirect)
@@ -118,7 +122,7 @@ struct Lighting
         return indirect + local + environment;
     }
 };
-static_assert(sizeof(Sample) == 48 && sizeof(Surface) == 60 && sizeof(Light) == 80 && sizeof(Lighting) == 48);
+static_assert(sizeof(Sample) == 48 && sizeof(Surface) == 60 && sizeof(Light) == 80 && sizeof(Lighting) == 60);
 static_assert(sizeof(ShadingMaterial) == 76);
 
 struct Scene
@@ -143,7 +147,8 @@ struct Options
     unsigned bounces = 8, rays = 16, skyRays = 32;
     float cacheCell = 16;  // light cache cell for path vertices, 0 traces every light there
 };
-std::vector<Lighting> Trace(Scene const& scene, Options const& options);
+std::vector<Lighting> Trace(Scene const& scene, Options const& options, std::vector<uint32_t>& depths);
+void RestoreFades(std::string const& entities, std::vector<Light>& lights);
 std::vector<Light> ParseLights(std::string const& entities);
 void FindSkyCamera(std::string const& entities, Scene& scene);
 }  // namespace bake

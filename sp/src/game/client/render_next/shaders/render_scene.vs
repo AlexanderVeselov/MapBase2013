@@ -179,7 +179,7 @@ VSOutput main(VSInput input, uint vertex_id : SV_VertexID)
         vertex_color = VertexShaderAmbientLight(output.normal, instance_data.ambient_cube_offset);
         MaterialData material = g_scene_materials[instance_data.material_index];
         // VertexLitGeneric without a bump map lights the local lights per vertex (DoLighting).
-        if (material.bump_texture_id == 0 && (material.flags & (MATERIAL_PHONG | MATERIAL_UNLIT)) == 0)
+        if (!LocalLightCount() && material.bump_texture_id == 0 && (material.flags & (MATERIAL_PHONG | MATERIAL_UNLIT)) == 0)
         {
             float3 unused = 0.0f;
             vertex_color += EvaluateModelLocalLights(instance_data.ambient_cube_offset, output.world_position,

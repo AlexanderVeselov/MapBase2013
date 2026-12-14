@@ -31,14 +31,14 @@ extern IMaterialSystemHardwareConfig* g_pMaterialSystemHardwareConfig;
 extern ConVar r_dynamic_shadows;
 extern ConVar r_rendernext;
 static ConVar r_dynamic_shadows_autobake("r_dynamic_shadows_autobake", "1", FCVAR_ARCHIVE,
-    "Wait for vrad_rt to build missing dynamic sun lightmaps and cache them for later loads.");
+    "Wait for vrad_rt to build missing dynamic shadow lightmaps and cache them for later loads.");
 
 static ConVar r_dynamic_shadows_bake_rays("r_dynamic_shadows_bake_rays", "64", FCVAR_ARCHIVE,
-    "Indirect light paths per lightmap sample when vrad_rt builds dynamic sun lightmaps. More paths bake "
+    "Indirect light paths per lightmap sample when vrad_rt builds dynamic shadow lightmaps. More paths bake "
     "longer with less noise; each value is cached separately and applies on the next map load.",
     true, 1.0f, true, 1024.0f);
 
-static bool ShouldBakeSun()
+static bool ShouldBakeShadows()
 {
     return r_rendernext.GetBool() && r_dynamic_shadows.GetBool() && r_dynamic_shadows_autobake.GetBool();
 }
@@ -305,7 +305,7 @@ struct BspLoadData
     std::vector<CDispVert> dispverts;
     std::vector<CDispTri> disptris;
     std::vector<ColorRGBExp32> lighting;
-    std::vector<ColorRGBExp32> no_sun_lighting;
+    std::vector<ColorRGBExp32> no_sun_lighting, bounce_lighting;
     std::vector<int32_t> texdata_string_table;
     std::vector<char> texdata_string_data;
     std::vector<dplane_t> planes;
@@ -445,8 +445,30 @@ bool LoadBspLightingLumps(uint8_t const* file_data, size_t file_size, dheader_t 
             atlas.hdr = true;
         }
     }
+    // Keep exactly vrad_rt's indexing, including style-zero sky and sun entries.
+    std::vector<dworldlight_t> world;
+    if (ReadLump(file_data, file_size, header.lumps[atlas.hdr ? LUMP_WORLDLIGHTS_HDR : LUMP_WORLDLIGHTS], world))
+    {
+        for (auto const& light : world)
+        {
+            if (light.style != 0) continue;
+            uint32_t id = ++atlas.world_light_count;
+            if (light.type != emit_point && light.type != emit_spotlight && light.type != emit_surface) continue;
+            float peak = (std::max)({light.intensity.x, light.intensity.y, light.intensity.z});
+            if (!(peak > 0) || !light.origin.IsValid() || !light.normal.IsValid()) continue;
+            // VRAD uses _distance for the model light cache. The dynamic
+            // shadow frustum is tightened to the static depth cube at upload.
+            float radius = 65536.f;
+            float q = light.type == emit_surface ? 1.f : light.quadratic_attn;
+            atlas.local_sources.push_back({light.origin, light.normal, radius, light.stopdot2,
+                peak / (std::max)(1.f, light.constant_attn + 128.f * light.linear_attn + 16384.f*q),
+                uint32_t(light.type), id, light.intensity,
+                Vector(light.constant_attn,light.linear_attn,light.quadratic_attn), light.stopdot, light.exponent,
+                uint32_t((light.flags & DWL_FLAGS_INAMBIENTCUBE) != 0)});
+        }
+    }
     atlas.requested_mode = RequestedLightmaps();
-    atlas.autobake_requested = ShouldBakeSun();
+    atlas.autobake_requested = ShouldBakeShadows();
     auto load = [&](rtlight::Mode mode, std::vector<ColorRGBExp32>& target)
     {
         std::string path = atlas.source_path.substr(0, atlas.source_path.rfind('.')) + rtlight::Suffix(mode, atlas.hdr);
@@ -472,28 +494,41 @@ bool LoadBspLightingLumps(uint8_t const* file_data, size_t file_size, dheader_t 
             // an automatically generated NoSun (their indirect light may differ).
             auto& no_sun = out_data.no_sun_lighting;
             no_sun.resize(out_data.lighting.size());
+            auto& bounce = out_data.bounce_lighting;
+            bounce.resize(out_data.lighting.size());
             if (loaded && load(rtlight::Mode::NoSun, no_sun))
-                return true;
-            bool bake = atlas.autobake_requested;
-            if (bake)
             {
-                std::vector<dworldlight_t> lights;
-                int lump = atlas.hdr ? LUMP_WORLDLIGHTS_HDR : LUMP_WORLDLIGHTS;
-                bake = ReadLump(file_data, file_size, header.lumps[lump], lights)
-                    && std::count_if(lights.begin(), lights.end(), [](dworldlight_t const& light) {
-                        return light.type == emit_skylight && light.normal.LengthSqr() >= 1e-10f;
-                    }) == 1 && std::none_of(lights.begin(), lights.end(), [](dworldlight_t const& light) {
-                        return light.type == emit_skylight && light.style != 0;
-                    });
-                if (!bake)
-                    Msg("RenderNext lightmaps: skipping automatic bake, need one sun in the active layout.\n");
+                auto path = atlas.source_path.substr(0, atlas.source_path.rfind('.'))
+                    + rtlight::Suffix(rtlight::Mode::Depth, atlas.hdr);
+                CUtlBuffer data(0, 0, CUtlBuffer::READ_ONLY);
+                if (load(rtlight::Mode::BounceSky, bounce)
+                    && g_pFullFileSystem->Size(path.c_str(), "GAME") <= rtlight::maxDepthBytes
+                    && g_pFullFileSystem->ReadFile(path.c_str(), "GAME", data)
+                    && rtlight::LoadDepth(data.Base(), data.TellPut(), atlas.hdr, atlas.source_hash,
+                        bounce.data(), bounce.size()*sizeof(ColorRGBExp32), atlas.static_depths))
+                    return true;
+                bounce.clear();
+                Msg("RenderNext: manual pair without matching per-light depths, using baked local lighting.\n");
+                return true;
             }
+            int suns = 0;
+            bool unsupported = false;
+            for (auto const& light : world)
+                if (light.type == emit_skylight)
+                {
+                    ++suns;
+                    unsupported |= light.style != 0 || light.normal.LengthSqr() < 1e-10f;
+                }
+            bool bake = atlas.autobake_requested && !unsupported
+                && (suns == 1 || (suns == 0 && !atlas.local_sources.empty()));
             if ((!loaded || r_dynamic_shadows.GetBool()) && engine
-                && LoadOrBakeSunLightmaps(engine->GetGameDirectory(), atlas.source_hash, atlas.hdr,
+                && LoadOrBakeShadowLightmaps(engine->GetGameDirectory(), atlas.source_hash, atlas.hdr,
                     file_data, file_size, out_data.lighting.size() * sizeof(ColorRGBExp32),
-                    out_data.lighting.data(), no_sun.data(), bake, r_dynamic_shadows_bake_rays.GetInt()))
+                    out_data.lighting.data(), no_sun.data(), bake, r_dynamic_shadows_bake_rays.GetInt(),
+                    bounce.data(), atlas.static_depths))
                 return true;
             no_sun.clear();
+            bounce.clear();
         }
         if (loaded) return true;
         if (atlas.requested_mode != 3)
@@ -562,6 +597,8 @@ std::vector<PackedLightmapRect> BuildLightmapAtlas(BspLoadData const& bsp, Light
     atlas.pixels.resize(size_t(atlas.width) * atlas.height * 4, EncodeLightmapComponent(1.0f));
     if (!bsp.no_sun_lighting.empty())
         atlas.no_sun_pixels = atlas.pixels;
+    if (!bsp.bounce_lighting.empty())
+        atlas.bounce_pixels = atlas.pixels;
     bool const ldr = g_pMaterialSystemHardwareConfig->GetHDRType() == HDR_TYPE_NONE;
     for (size_t i = 0; i < rects.size(); ++i)
     {
@@ -576,8 +613,9 @@ std::vector<PackedLightmapRect> BuildLightmapAtlas(BspLoadData const& bsp, Light
         int const directions = lightmap.samples_per_style;
         int const style_count = rect.height / (height + 2);
         int const luxel_count = width * height;
-        // Source blends animated styles in linear space before packing. Style zero can be packed once.
-        bool const pack_ldr = ldr && style_count == 1 && face.styles[0] == 0;
+        // Keep all pages linear when runtime locals can be switched on.
+        // The distant solar term is recovered from Full minus NoSun.
+        bool const pack_ldr = ldr && atlas.local_sources.empty() && style_count == 1 && face.styles[0] == 0;
         // 1: styled LDR. 2: full page already packed, NoSun still linear
         // so the shader can insert direct sun before the nonlinear transfer.
         lightmap.ldr_transfer = !ldr ? 0u : pack_ldr ? 2u : 1u;
@@ -615,6 +653,8 @@ std::vector<PackedLightmapRect> BuildLightmapAtlas(BspLoadData const& bsp, Light
         pack(bsp.lighting, atlas.pixels);
         if (!atlas.no_sun_pixels.empty())
             pack(bsp.no_sun_lighting, atlas.no_sun_pixels);
+        if (!atlas.bounce_pixels.empty())
+            pack(bsp.bounce_lighting, atlas.bounce_pixels);
     }
 
     return rects;
@@ -623,7 +663,7 @@ std::vector<PackedLightmapRect> BuildLightmapAtlas(BspLoadData const& bsp, Light
 bool RefreshLightmapAtlas(LightmapAtlas& atlas, bool has_sun_pair)
 {
     int requested = RequestedLightmaps();
-    bool const bake = ShouldBakeSun();
+    bool const bake = ShouldBakeShadows();
     // The CPU copy of NoSun is released on upload. Test the GPU texture.
     bool const retry = bake && !atlas.autobake_requested && !has_sun_pair;
     atlas.autobake_requested = bake;
@@ -657,6 +697,8 @@ bool RefreshLightmapAtlas(LightmapAtlas& atlas, bool has_sun_pair)
         return false;
     atlas.pixels.swap(next.pixels);
     atlas.no_sun_pixels.swap(next.no_sun_pixels);
+    atlas.bounce_pixels.swap(next.bounce_pixels);
+    atlas.static_depths.swap(next.static_depths);
     return true;
 }
 
@@ -1491,9 +1533,15 @@ struct BspGeometryBuilder
 
     void BuildBrushModelGeometry(int submodel_index, std::vector<BrushModelSourceRange>& out_brush_model_ranges)
     {
+        // Use one base vertex for the entire brush. Its opaque ranges can
+        // then be submitted as a single depth draw while color and RT keep
+        // the per-face material, lightmap and triangle records.
+        uint32_t base = uint32_t(out_vertices.size());
         BuildModelGeometry(bsp.models[submodel_index], false, [&](uint32_t first_vertex, uint32_t first_index, uint32_t index_count, uint32_t material_index, uint32_t lightmap_index)
         {
-            out_brush_model_ranges.push_back({submodel_index, first_vertex, first_index, index_count, material_index, lightmap_index});
+            for (uint32_t j = 0; j < index_count; ++j)
+                out_indices[first_index + j] += first_vertex - base;
+            out_brush_model_ranges.push_back({submodel_index, base, first_index, index_count, material_index, lightmap_index});
         });
     }
 };
@@ -1825,6 +1873,9 @@ void LoadBsp(char const* filename, RenderScene& io_scene, gpu::DevicePtr const& 
     if (!LoadBspGeometryLumps(bsp_bytes, bsp_size, hdr, bsp)) return;
     if (!LoadBspMaterialLumps(bsp_bytes, bsp_size, hdr, bsp)) return;
     if (!LoadBspDisplacementLumps(bsp_bytes, bsp_size, hdr, bsp)) return;
+    if (bsp.models.empty()) return;
+    out_lightmap_atlas.world_min = bsp.models[0].mins;
+    out_lightmap_atlas.world_max = bsp.models[0].maxs;
     out_lightmap_atlas.source_hash = rtlight::Hash(bsp_bytes, bsp_size);
     if (!LoadBspLightingLumps(bsp_bytes, bsp_size, hdr, bsp, out_lightmap_atlas)) return;
 

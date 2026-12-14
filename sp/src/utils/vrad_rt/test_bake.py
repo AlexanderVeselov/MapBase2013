@@ -322,7 +322,22 @@ with tempfile.TemporaryDirectory() as temp:
         assert progress[0].startswith('DXR: 0% (0/') and progress[-1].startswith('DXR: 100% (')
         tag = '.hdr' if kind == 'hdr' else ''
         assert sorted(p.name for p in cache.iterdir()) == [
-            f'dual.nosun{tag}.lmp', f'dual.rt{tag}.lmp']
+            f'dual.bounce{tag}.lmp', f'dual.depth{tag}.lmp', f'dual.nosun{tag}.lmp', f'dual.rt{tag}.lmp']
+        depths = (cache/f'dual.depth{tag}.lmp').read_bytes()
+        bounce = (cache/f'dual.bounce{tag}.lmp').read_bytes()[32:]
+        assert struct.unpack_from('<4sIIIQQ', depths) == (
+            b'RTLM', 1, 6 + (256 if tag else 0), len(depths)-32, fnv(dual), fnv(depths[32:]))
+        assert struct.unpack_from('<QI', depths, 32) == (fnv(bounce), 4)
+        # +X sees the wall, -Z the floor. Neither local direct nor the sun
+        # survives in the diffuse sky + GI layer at zero bounces.
+        for light, height in [(1,32), (2,64)]:
+            start, edge = struct.unpack_from('<2I', depths, 32+20*light)
+            def axis(face):
+                return struct.unpack_from('<e', depths, 32+4*start+2*(edge*edge*face+edge*(edge//2)+edge//2))[0]
+            assert axis(0) == 32 and axis(5) == height
+        if tag:
+            bounce = bounce[324:]+bounce[:324]
+        assert rgb(bounce,12)[:2] == (0,0) and rgb(bounce,14) == rgb(no_sun,14)
         for p in cache.iterdir():
             assert p.read_bytes() == (root/p.name).read_bytes()
 

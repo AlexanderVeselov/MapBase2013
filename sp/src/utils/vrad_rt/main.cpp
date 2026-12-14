@@ -107,6 +107,7 @@ void Gather(Bsp const& bsp, Layout const& layout, Scene const& scene, std::vecto
         to.environment = to.environment + v.environment * k;
         to.sky = to.sky + v.sky * k;
         to.indirect = to.indirect + v.indirect * k;
+        to.far = to.far + v.far * k;
     };
     for (auto const& chart : layout.charts)
     {
@@ -174,7 +175,8 @@ void Gather(Bsp const& bsp, Layout const& layout, Scene const& scene, std::vecto
                                 }
                     }
                     float k = total > 0 ? 1.f / total : 0;
-                    result[first + idx] = {value.local * k, value.environment * k, value.indirect * k, value.sky * k};
+                    result[first + idx] = {};
+                    add(result[first + idx], value, k);
                 }
         }
     }
@@ -187,10 +189,11 @@ void Bake(Bsp& bsp, Options const& options, MaterialLibrary const& materials)
     std::cout << (bsp.hdr ? "HDR" : "LDR") << " DXR: " << scene.surfaces.size() << " triangles, "
               << scene.lights.size() << " lights, " << scene.samples.size() << " samples, "
               << options.bounces << " diffuse bounce(s)\n";
-    auto result = Trace(scene, options);
+    std::vector<uint32_t> depths;
+    auto result = Trace(scene, options, depths);
     if (bsp.header.lumps[Brushes].length)
         Gather(bsp, layout, scene, result);
-    Export(bsp, layout, scene.lights, result, options);
+    Export(bsp, layout, scene.lights, result, options, depths);
 }
 }  // namespace bake
 

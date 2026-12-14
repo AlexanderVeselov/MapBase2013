@@ -124,24 +124,27 @@ void RunBaker(fs::path const& game, fs::path const& input, bool hdr, unsigned ra
 struct BakeFiles
 {
     fs::path input;
-    fs::path full, no_sun;
+    fs::path full, no_sun, bounce, depth;
 
     BakeFiles(fs::path const& base, bool hdr)
         : input(base.string() + ".bsp"),
           full(base.string() + rtlight::Suffix(rtlight::Mode::Full, hdr)),
-          no_sun(base.string() + rtlight::Suffix(rtlight::Mode::NoSun, hdr)) {}
+          no_sun(base.string() + rtlight::Suffix(rtlight::Mode::NoSun, hdr)),
+          bounce(base.string() + rtlight::Suffix(rtlight::Mode::BounceSky, hdr)),
+          depth(base.string() + rtlight::Suffix(rtlight::Mode::Depth, hdr)) {}
 };
 }
 
-bool LoadOrBakeSunLightmaps(char const* game_dir, uint64_t hash, bool hdr, void const* bsp, size_t bsp_size,
-    size_t bytes, void* full, void* no_sun, bool allow_bake, unsigned rays)
+bool LoadOrBakeShadowLightmaps(char const* game_dir, uint64_t hash, bool hdr, void const* bsp, size_t bsp_size,
+    size_t bytes, void* full, void* no_sun, bool allow_bake, unsigned rays,
+    void* bounce, std::vector<uint32_t>& depths)
 try
 {
     if (!game_dir || !*game_dir || !bytes)
         return false;
     fs::path game = fs::absolute(game_dir).lexically_normal();
     if (game.filename().empty()) game = game.parent_path();
-    auto cache = game / "rendernext" / "lightmaps" / "v4";
+    auto cache = game / "rendernext" / "lightmaps" / "v8";
     auto key = std::to_string(hash) + "_r" + std::to_string(rays);
     BakeFiles cached(cache / key, hdr);
     auto load = [&](fs::path const& path, rtlight::Mode mode, void* target)
@@ -154,13 +157,24 @@ try
         return in.read(data.data(), data.size()) &&
             rtlight::Load(data.data(), data.size(), rtlight::FileMode(mode, hdr), hash, target, bytes);
     };
-    auto pair = [&](BakeFiles const& files)
+    auto loadSet = [&](BakeFiles const& files)
     {
-        return load(files.no_sun, rtlight::Mode::NoSun, no_sun) && load(files.full, rtlight::Mode::Full, full);
+        if (!load(files.no_sun, rtlight::Mode::NoSun, no_sun)) return false;
+        if (!load(files.bounce, rtlight::Mode::BounceSky, bounce)) return false;
+        std::ifstream in(files.depth, std::ios::binary | std::ios::ate);
+        if (!in || in.tellg() <= 0 || in.tellg() > rtlight::maxDepthBytes) return false;
+        std::vector<char> data(static_cast<size_t>(in.tellg()));
+        in.seekg(0);
+        std::vector<uint32_t> checked;
+        if (!in.read(data.data(), data.size())
+            || !rtlight::LoadDepth(data.data(), data.size(), hdr, hash, bounce, bytes, checked)
+            || !load(files.full, rtlight::Mode::Full, full)) return false;
+        depths.swap(checked);
+        return true;
     };
-    if (pair(cached))
+    if (loadSet(cached))
     {
-        Msg("RenderNext lightmaps: cached %s pair %s\n", hdr ? "HDR" : "LDR", key.c_str());
+        Msg("RenderNext lightmaps: cached %s shadow layers %s\n", hdr ? "HDR" : "LDR", key.c_str());
         return true;
     }
     if (!allow_bake)
@@ -179,6 +193,8 @@ try
             fs::remove(files.input, ec);
             fs::remove(files.full, ec);
             fs::remove(files.no_sun, ec);
+            fs::remove(files.bounce, ec);
+            fs::remove(files.depth, ec);
         }
     } cleanup{job};
     std::ofstream out(job.input, std::ios::binary);
@@ -189,15 +205,17 @@ try
     ULONGLONG start = GetTickCount64();
     Msg("RenderNext lightmaps: starting vrad_rt (%s), waiting for DXR bake...\n", hdr ? "HDR" : "LDR");
     RunBaker(game, job.input, hdr, rays);
-    if (!pair(job))
+    if (!loadSet(job))
         throw std::runtime_error("Invalid vrad_rt output");
     std::error_code ec;
-    fs::rename(job.no_sun, cached.no_sun, ec);
+    fs::rename(job.depth, cached.depth, ec);
+    if (!ec) fs::rename(job.bounce, cached.bounce, ec);
+    if (!ec) fs::rename(job.no_sun, cached.no_sun, ec);
     if (!ec) fs::rename(job.full, cached.full, ec);
     if (ec)
-        Warning("RenderNext lightmaps: failed to cache pair, using result for this session.\n");
+        Warning("RenderNext lightmaps: failed to cache shadow layers, using result for this session.\n");
     fs::remove(fs::path(job.input).replace_extension(".log"), ec);
-    Msg("RenderNext lightmaps: validated %s pair %s in %.1f s\n", hdr ? "HDR" : "LDR", key.c_str(),
+    Msg("RenderNext lightmaps: validated %s shadow layers %s in %.1f s\n", hdr ? "HDR" : "LDR", key.c_str(),
         (GetTickCount64() - start) / 1000.0);
     return true;
 }

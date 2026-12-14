@@ -13,6 +13,8 @@
 #include <array>
 #include <string>
 #include <unordered_map>
+#include <map>
+#include <tuple>
 #include <vector>
 
 struct SceneTransform
@@ -124,8 +126,10 @@ struct ShadowMatrix
 {
     float m[4][4] = {};
     float split = 0, fade_start = 0, texel_size = 0, inv_resolution = 0;
+    uint32_t atlas_tile = 0;  // local shadow tile corner x | y << 8 in 128-texel cells, kNoTile without casters
+    float padding[3] = {};
 };
-static_assert(sizeof(ShadowMatrix) == 80, "CSM buffer layout");
+static_assert(sizeof(ShadowMatrix) == 96, "CSM buffer layout");
 
 inline ShadowMatrix MakeIdentityShadowMatrix()
 {
@@ -189,6 +193,45 @@ struct RenderScene
     MotionHistory<SceneTransform, SceneBoneMatrix> motion_history;
     MirroredBuffer<AmbientCubeColorData> ambient_cubes{gpu::BufferFlags::kShaderResource};
     MirroredBuffer<SceneLight> lights{gpu::BufferFlags::kShaderResource};
+    // ShadowMatrix[0..3] are sun cascades. The remaining slots describe the
+    // projections of the resident local lights, six per cube, which point at
+    // atlas tiles. Slot zero in local_bindings is the unshadowed sentinel.
+    static constexpr uint32_t kLocalTiles = 128;
+    static constexpr uint32_t kLocalSlots = 6 * kLocalTiles;
+    static constexpr uint32_t kLocalResolution = 4096;
+    static constexpr uint32_t kNoTile = 0xffffffffu;
+    static constexpr uint32_t kLocalCubeFlag = 1u << 16;  // LocalBinding.faces: low 16 bits are the first slot
+    struct LocalFace
+    {
+        int16_t rect[4] = {};  // caster rectangle on the face grid, empty if rect[0] >= rect[2]
+        int16_t x = 0, y = 0;  // atlas position in 128-texel cells
+        int16_t level = -1;    // tile size 128 << level, -1 without a tile
+        int16_t desired = -1;  // level before the atlas budget, with hysteresis
+        float ratio = 0;       // max light / camera distance of the face's casters, sets the tile size
+    };
+    std::vector<LocalFace> local_faces;  // six per BSP light ID
+    struct LocalBinding
+    {
+        Vector origin;
+        uint32_t faces;
+        Vector intensity;
+        uint32_t type;
+        Vector direction;
+        float inner;
+        Vector attenuation;
+        float outer;
+        float exponent;
+        uint32_t in_ambient;
+    };
+    static_assert(sizeof(LocalBinding) == 72);
+    MirroredBuffer<LocalBinding> local_bindings{gpu::BufferFlags::kShaderResource};
+    std::map<std::tuple<float, float, float, int>, uint32_t> local_ids;
+    std::vector<float> local_fades;
+    uint32_t world_instance_count = 0;
+    gpu::BufferPtr light_grid, grid_staging;
+    gpu::ImagePtr local_atlas, local_static_atlas;
+    std::vector<uint32_t> local_static_key;
+    bool has_light_grid = false;
     MirroredBuffer<ShadowMatrix> shadow_matrices{gpu::BufferFlags::kShaderResource};
     MirroredBuffer<RenderInstance> instances{gpu::BufferFlags::kShaderResource};
     MirroredBuffer<Material> materials{gpu::BufferFlags::kShaderResource};
@@ -199,7 +242,7 @@ struct RenderScene
     gpu::ImagePtr fallback_lightmap_texture;
     gpu::ImagePtr fallback_shadowmap_texture;
     gpu::ImagePtr lightmap_texture;
-    gpu::ImagePtr no_sun_texture;
+    gpu::ImagePtr no_sun_texture, bounce_texture;
     std::vector<gpu::ImagePtr> shadowmap_textures;
     struct CasterBounds
     {
@@ -240,6 +283,17 @@ struct RenderScene
         ambient_cubes.Reset();
         lights.Reset();
         shadow_matrices.Reset();
+        local_bindings.Reset();
+        local_ids.clear();
+        local_fades.clear();
+        local_faces.clear();
+        world_instance_count = 0;
+        light_grid.reset();
+        grid_staging.reset();
+        local_atlas.reset();
+        local_static_atlas.reset();
+        local_static_key.clear();
+        has_light_grid = false;
         instances.Reset();
         materials.Reset();
         face_lightmaps.Reset();
@@ -250,6 +304,7 @@ struct RenderScene
         fallback_shadowmap_texture.reset();
         lightmap_texture.reset();
         no_sun_texture.reset();
+        bounce_texture.reset();
         shadowmap_textures.clear();
         static_casters.clear();
         static_instance_count = 0;
