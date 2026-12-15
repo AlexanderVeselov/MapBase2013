@@ -137,7 +137,7 @@ struct BakeFiles
 
 bool LoadOrBakeShadowLightmaps(char const* game_dir, uint64_t hash, bool hdr, void const* bsp, size_t bsp_size,
     size_t bytes, void* full, void* no_sun, bool allow_bake, unsigned rays,
-    void* bounce, std::vector<uint32_t>& depths)
+    void* bounce, std::vector<uint32_t>& depths, bool rebake)
 try
 {
     if (!game_dir || !*game_dir || !bytes)
@@ -172,7 +172,7 @@ try
         depths.swap(checked);
         return true;
     };
-    if (loadSet(cached))
+    if (!rebake && loadSet(cached))
     {
         Msg("RenderNext lightmaps: cached %s shadow layers %s\n", hdr ? "HDR" : "LDR", key.c_str());
         return true;
@@ -207,6 +207,7 @@ try
     RunBaker(game, job.input, hdr, rays);
     if (!loadSet(job))
         throw std::runtime_error("Invalid vrad_rt output");
+    // rename replaces the files of an earlier bake with the same key.
     std::error_code ec;
     fs::rename(job.depth, cached.depth, ec);
     if (!ec) fs::rename(job.bounce, cached.bounce, ec);

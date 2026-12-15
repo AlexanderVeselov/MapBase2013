@@ -42,6 +42,16 @@ static bool ShouldBakeShadows()
 {
     return r_rendernext.GetBool() && r_dynamic_shadows.GetBool() && r_dynamic_shadows_autobake.GetBool();
 }
+// Paths per sample of a pending bakemap, 0 when none. Set by the console, read by the render thread
+// on its next frame (the console runs on the main thread between frames).
+static int g_rebake_rays = 0;
+static bool g_rebake_done = false;
+
+void RequestLightmapRebake(int rays)
+{
+    g_rebake_rays = rays;
+}
+
 static ConVar r_rendernext_lightmaps("r_rendernext_lightmaps", "3", 0,
     "RenderNext world lighting: 0 BSP, 1 RT indirect, 2 RT indirect + local direct, 3 RT full.",
     true, 0.0f, true, 3.0f);
@@ -511,6 +521,8 @@ bool LoadBspLightingLumps(uint8_t const* file_data, size_t file_size, dheader_t 
                 Msg("RenderNext: manual pair without matching per-light depths, using baked local lighting.\n");
                 return true;
             }
+            if (loaded && g_rebake_rays > 0)
+                Warning("bakemap: the lightmaps next to the BSP win over the bake, remove them first.\n");
             int suns = 0;
             bool unsupported = false;
             for (auto const& light : world)
@@ -519,14 +531,21 @@ bool LoadBspLightingLumps(uint8_t const* file_data, size_t file_size, dheader_t 
                     ++suns;
                     unsupported |= light.style != 0 || light.normal.LengthSqr() < 1e-10f;
                 }
-            bool bake = atlas.autobake_requested && !unsupported
-                && (suns == 1 || (suns == 0 && !atlas.local_sources.empty()));
-            if ((!loaded || r_dynamic_shadows.GetBool()) && engine
+            bool const rebake = g_rebake_rays > 0;
+            bool const supported = !unsupported && (suns == 1 || (suns == 0 && !atlas.local_sources.empty()));
+            if (rebake && !supported)
+                Warning("bakemap: vrad_rt supports one static sun, or no sun and local lights.\n");
+            bool bake = (atlas.autobake_requested || rebake) && supported;
+            if ((!loaded || r_dynamic_shadows.GetBool() || rebake) && engine
                 && LoadOrBakeShadowLightmaps(engine->GetGameDirectory(), atlas.source_hash, atlas.hdr,
                     file_data, file_size, out_data.lighting.size() * sizeof(ColorRGBExp32),
-                    out_data.lighting.data(), no_sun.data(), bake, r_dynamic_shadows_bake_rays.GetInt(),
-                    bounce.data(), atlas.static_depths))
+                    out_data.lighting.data(), no_sun.data(), bake,
+                    rebake ? g_rebake_rays : r_dynamic_shadows_bake_rays.GetInt(),
+                    bounce.data(), atlas.static_depths, rebake && bake))
+            {
+                g_rebake_done = rebake && bake;
                 return true;
+            }
             no_sun.clear();
             bounce.clear();
         }
@@ -667,7 +686,11 @@ bool RefreshLightmapAtlas(LightmapAtlas& atlas, bool has_sun_pair)
     // The CPU copy of NoSun is released on upload. Test the GPU texture.
     bool const retry = bake && !atlas.autobake_requested && !has_sun_pair;
     atlas.autobake_requested = bake;
-    if ((atlas.requested_mode == requested && !retry) || atlas.pixels.empty() || atlas.source_path.empty())
+    bool const rebake = g_rebake_rays > 0;
+    // One attempt per bakemap: clear the request whatever the outcome.
+    struct ClearRebake { ~ClearRebake() { g_rebake_rays = 0; } } clear_rebake;
+    g_rebake_done = false;
+    if ((atlas.requested_mode == requested && !retry && !rebake) || atlas.pixels.empty() || atlas.source_path.empty())
         return false;
     // Retry only on the next change, never once per frame on an I/O failure.
     atlas.requested_mode = requested;
@@ -689,6 +712,9 @@ bool RefreshLightmapAtlas(LightmapAtlas& atlas, bool has_sun_pair)
         || !ReadLump(bytes, size, header.lumps[LUMP_FACES], bsp.faces)
         || !ReadLump(bytes, size, header.lumps[LUMP_TEXINFO], bsp.texinfo)
         || !LoadBspLightingLumps(bytes, size, header, bsp, next) || next.hdr != atlas.hdr)
+        return false;
+    // A failed bakemap keeps the lighting on screen instead of the BSP fallback.
+    if (rebake && !g_rebake_done)
         return false;
     // Same BSP hash and same face lump guarantee identical UVs and descriptors.
     MirroredBuffer<FaceLightmap> temp;

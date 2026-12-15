@@ -1040,6 +1040,30 @@ CON_COMMAND_F(reloadpipelines, "Reload render_next GPU pipelines.", FCVAR_CLIENT
         renderer->ReloadPipelines();
 }
 
+CON_COMMAND_F(bakemap, "bakemap <paths>: bake the RenderNext lightmaps of this map again with vrad_rt, "
+    "<paths> indirect light paths per sample (1-1024), and reload them when done.", FCVAR_CLIENTDLL)
+{
+    int const rays = args.ArgC() == 2 ? atoi(args[1]) : 0;
+    if (rays < 1 || rays > 1024)
+    {
+        Msg("Usage: bakemap <paths per sample, 1-1024>\n");
+        return;
+    }
+    if (!renderer || !r_rendernext.GetBool() || !engine->IsInGame())
+    {
+        Warning("bakemap: load a map with r_rendernext 1 first.\n");
+        return;
+    }
+    // Later loads of this and other maps read the cache of the same path count.
+    static ConVarRef bake_rays("r_dynamic_shadows_bake_rays");
+    bake_rays.SetValue(rays);
+    // The bake writes the Full set: show it even without dynamic shadows.
+    static ConVarRef lightmaps("r_rendernext_lightmaps");
+    lightmaps.SetValue(3);
+    RequestLightmapRebake(rays);
+    Msg("bakemap: baking with %d paths per sample, the game waits for vrad_rt...\n", rays);
+}
+
 #else
 
 class RenderNull : public RenderNext

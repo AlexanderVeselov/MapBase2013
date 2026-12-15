@@ -82,6 +82,9 @@ struct LightmapAtlas
 };
 
 bool RefreshLightmapAtlas(LightmapAtlas& atlas, bool has_sun_pair);
+// Bake the shadow lightmap set of the loaded map again with 'rays' paths per sample, ignoring the
+// cache and the autobake setting. The next RefreshLightmapAtlas bakes it and reloads the atlas.
+void RequestLightmapRebake(int rays);
 
 struct StaticPropInstance
 {
