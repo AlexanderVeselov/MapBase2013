@@ -68,6 +68,16 @@ if(SOURCE_SDK_DEPLOY_MOD)
     configure_file("${source_sdk_mod_template}" "${SOURCE_SDK_MOD_DIR}/gameinfo.txt" @ONLY)
     file(MAKE_DIRECTORY "${SOURCE_SDK_MOD_DIR}/bin" "${SOURCE_SDK_MOD_DIR}/custom")
 
+    # Retail Half-Life 2 ships UI files for its newer engine: HudLayout.res
+    # uses [$DECK] conditionals this KeyValues cannot parse, and its scheme
+    # fonts miss glyphs. The mod folder comes first: use the SDK's own files.
+    set(source_sdk_mod_hl2 "${CMAKE_SOURCE_DIR}/../game/mod_hl2")
+    foreach(file IN ITEMS resource/ClientScheme.res resource/GameMenu.res resource/HL2EP2.ttf scripts/HudLayout.res)
+        configure_file("${source_sdk_mod_hl2}/${file}" "${SOURCE_SDK_MOD_DIR}/${file}" COPYONLY)
+    endforeach()
+    configure_file("${source_sdk_mod_hl2}/resource/mod_hl2_english.txt"
+        "${SOURCE_SDK_MOD_DIR}/resource/${SOURCE_SDK_MOD_NAME}_english.txt" COPYONLY)
+
     # Copy the game DLLs into the mod unless another folder was chosen.
     if(NOT SOURCE_SDK_GAME_DLL_OUTPUT_DIR)
         set(SOURCE_SDK_COPY_GAME_DLLS ON CACHE BOOL "Copy built game DLLs to SOURCE_SDK_GAME_DLL_OUTPUT_DIR after build." FORCE)
