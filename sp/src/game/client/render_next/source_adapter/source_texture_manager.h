@@ -40,6 +40,8 @@ private:
     std::array<gpu::SamplerPtr, 7> material_samplers_;
     gpu::ImagePtr fallback_cubemap_;
     bool reported_texture_limit_ = false;
+    // Staging bytes submitted since the last queue wait. Bounds the upload heap a map load keeps mapped.
+    uint64_t submitted_upload_bytes_ = 0;
 };
 
 struct SkyFaceSource

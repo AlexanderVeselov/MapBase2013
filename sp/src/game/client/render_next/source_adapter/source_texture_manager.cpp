@@ -1,5 +1,6 @@
 #include "cbase.h"
 #include "source_texture_manager.h"
+#include "gpu_queue.hpp"
 
 #include "filesystem.h"
 #include "mathlib/compressed_vector.h"
@@ -85,7 +86,7 @@ gpu::ImagePtr CreateTextureImage(gpu::DevicePtr const& device, gpu::CommandBuffe
     bool const cubemap = layer_count == 6;
     if (layer_count == 0 || mip_pixels.size() % layer_count != 0)
     {
-        Warning("render_next: texture %ux%u has %zu subresources for %u layers\n", width, height, mip_pixels.size(),
+        Warning("render_next: texture %ux%u has %u subresources for %u layers\n", width, height, unsigned(mip_pixels.size()),
             layer_count);
         return {};
     }
@@ -504,38 +505,52 @@ uint32_t SourceTextureManager::LoadTexture(gpu::DevicePtr const& device, gpu::Co
     gpu::ImagePtr texture;
     try
     {
-        texture = CreateTextureImage(device, cmd_buffer, image_layouts, texture_data.width, texture_data.height,
+        // Record each texture's upload on its own command buffer and submit it now: it runs before the frame's
+        // commands on the same queue. Kept on the frame's command buffer, a map load's staging buffers all
+        // stay alive until the frame ends and exhaust the 32-bit address space on texture-heavy maps.
+        gpu::Queue& queue = device->GetQueue(gpu::QueueType::kGraphics);
+        gpu::CommandBufferPtr upload_cmd_buffer = queue.CreateCommandBuffer();
+        texture = CreateTextureImage(device, *upload_cmd_buffer, image_layouts, texture_data.width, texture_data.height,
             // LDR envmaps are bound with sRGB reads (lightmappedgeneric_dx9_helper.cpp), so texels are
             // decoded before filtering.
             texture_data.linear_hdr ? gpu::ImageFormat::kRGBA16_Float :
                 srgb || (cubemap && !loaded_hdr) ? gpu::ImageFormat::kRGBA8_SRGB : gpu::ImageFormat::kRGBA8_UNorm, texture_data.mip_pixels,
             texture_data.layer_count);
+        queue.Submit(std::move(upload_cmd_buffer));
+        for (std::vector<uint8_t> const& subresource : texture_data.mip_pixels)
+            submitted_upload_bytes_ += subresource.size();
+        uint64_t const kUploadWaitBytes = 64ull << 20;
+        if (submitted_upload_bytes_ >= kUploadWaitBytes)
+        {
+            queue.WaitIdle();
+            submitted_upload_bytes_ = 0;
+        }
         if (texture && (loaded_hdr || usage == Usage::kSkyRGBS))
             DevMsg(2, "RenderNext %s '%s' uploaded as %s\n", loaded_hdr ? "HDR cubemap" : "RGBS sky",
                 stem.c_str(), texture_data.linear_hdr ? "RGBA16F" : "RGBA8");
     }
     catch (std::exception const& error)
     {
-        Warning("render_next: failed to create texture '%s' (%ux%u, %zu bytes): %s\n",
+        Warning("render_next: failed to create texture '%s' (%ux%u, %u bytes): %s\n",
             texture_name, texture_data.width, texture_data.height,
-            texture_data.mip_pixels.empty() ? 0 : texture_data.mip_pixels[0].size(), error.what());
+            unsigned(texture_data.mip_pixels.empty() ? 0 : texture_data.mip_pixels[0].size()), error.what());
         texture_ids_by_name_.emplace(texture_key, 0u);
         return 0;
     }
     catch (...)
     {
-        Warning("render_next: failed to create texture '%s' (%ux%u, %zu bytes): unknown exception\n",
+        Warning("render_next: failed to create texture '%s' (%ux%u, %u bytes): unknown exception\n",
             texture_name, texture_data.width, texture_data.height,
-            texture_data.mip_pixels.empty() ? 0 : texture_data.mip_pixels[0].size());
+            unsigned(texture_data.mip_pixels.empty() ? 0 : texture_data.mip_pixels[0].size()));
         texture_ids_by_name_.emplace(texture_key, 0u);
         return 0;
     }
 
     if (!texture)
     {
-        Warning("render_next: CreateTextureImage returned null for texture '%s' (%ux%u, %zu bytes)\n",
+        Warning("render_next: CreateTextureImage returned null for texture '%s' (%ux%u, %u bytes)\n",
             texture_name, texture_data.width, texture_data.height,
-            texture_data.mip_pixels.empty() ? 0 : texture_data.mip_pixels[0].size());
+            unsigned(texture_data.mip_pixels.empty() ? 0 : texture_data.mip_pixels[0].size()));
         texture_ids_by_name_.emplace(texture_key, 0u);
         return 0;
     }
