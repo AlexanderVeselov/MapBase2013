@@ -17,6 +17,7 @@ struct PSInput
     nointerpolation uint local_cubemap : TEXCOORD12;
     float4 tangent : TEXCOORD13;
     nointerpolation uint use_coverage : TEXCOORD14;
+    nointerpolation uint instance_id : TEXCOORD15;
 };
 
 static const uint RENDER_NEW_MAX_TEXTURES = 2048;

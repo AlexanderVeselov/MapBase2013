@@ -1,11 +1,6 @@
 #define RN_PREPASS
 #include "render_surface.hlsli"
 
-cbuffer g_RootConstants : register(b1)
-{
-    uint g_draw_instance_id;
-};
-
 // Depth prepass for the ray traced passes (RayTracingTask). It runs render_scene.vs and the opaque
 // pass's own alpha test (ShadeSurface's discard), so it covers the same pixels, and takes the envmap
 // reflection direction from the same code. The shading itself is dead code.
@@ -30,7 +25,7 @@ PSOutput main(PSInput input)
     PSOutput output;
     output.position = float4(input.world_position, 1);
     output.normal = float4(plane_normal, 0);
-    output.ids = uint2(g_draw_instance_id, input.material_index);
+    output.ids = uint2(input.instance_id, input.material_index);
     float length_squared = dot(s_envmap_direction, s_envmap_direction);
     output.reflection = s_envmap_active && length_squared > 1e-12f
         ? float4(s_envmap_direction * rsqrt(length_squared), 1) : 0;

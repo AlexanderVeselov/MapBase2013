@@ -1,6 +1,7 @@
 #pragma once
 
 #include "render_graph.h"
+#include "../instanced_draws.h"
 #include "../source_adapter/source_texture_manager.h"
 
 #include "gpu_buffer.hpp"
@@ -20,5 +21,8 @@ public:
 private:
     gpu::GraphicsPipelinePtr pipeline_;
     gpu::DescriptorSetPtr descriptor_set_;
+    // Every shadow target's instanced draws and the id buffer bound to t16.
+    InstancedDrawList draws_;
+    gpu::Buffer const* bound_ids_ = nullptr;
     gpu::SamplerPtr texture_sampler_;
 };

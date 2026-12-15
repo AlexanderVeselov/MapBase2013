@@ -255,6 +255,10 @@ struct RenderScene
     std::vector<CasterBounds> static_casters;
     // Instances [0, static_instance_count) are the world and static props; the rest are rebuilt every frame.
     uint32_t static_instance_count = 0;
+    // StaticInstanceOrder (instanced_draws.h): the static instances with equal geometry and material
+    // adjacent, built for static_order_count instances.
+    std::vector<uint32_t> static_order;
+    uint32_t static_order_count = UINT32_MAX;
     // World faces with SURF_SKY: a sun ray that reaches one sees the sky (VRAD's TestLine_DoesHitSky).
     std::vector<Vector> sky_triangles;
     // light_environment SunSpreadAngle in degrees (VRAD's -softsun / g_SunAngularExtent).
@@ -313,6 +317,8 @@ struct RenderScene
         shadowmap_textures.clear();
         static_casters.clear();
         static_instance_count = 0;
+        static_order.clear();
+        static_order_count = UINT32_MAX;
         sky_triangles.clear();
         sun_spread_angle = 0.0f;
         reflection_probes.clear();

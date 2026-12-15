@@ -6,6 +6,7 @@
 #include "mathlib/vmatrix.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include "bspfile.h"
 #include <cstring>
@@ -693,6 +694,7 @@ void RenderShadowmapsTask::UpdateSceneBindings(RenderScene const& scene, SourceT
     texture_manager.BuildDescriptorArray(kMaxMaterialTextures, image_descriptors);
 
     descriptor_set_->Clear();
+    bound_ids_ = nullptr;
     descriptor_set_->BindBuffer(*scene.shadow_matrices.GpuBuffer(), 9);
     descriptor_set_->BindBuffer(*scene.transforms.GpuBuffer(), 1);
     descriptor_set_->BindBuffer(*scene.instances.GpuBuffer(), 2);
@@ -731,98 +733,90 @@ void RenderShadowmapsTask::Execute(RenderTaskContext& context)
     LocalTile flashlight_tile{};
     if (flashlight) flashlight_tile = UpdateFlashlightMatrix(context.scene, *context.flashlight);
     context.scene.shadow_matrices.Sync(context.backend.device, *context.backend.cmd_buffer);
-    context.backend.cmd_buffer->BindPipeline(pipeline_);
-    context.backend.cmd_buffer->BindDescriptorSet(descriptor_set_);
-    context.backend.cmd_buffer->SetVertexBuffer(vertex_buffer, sizeof(Vertex));
-    context.backend.cmd_buffer->SetIndexBuffer(index_buffer);
-
     auto& commands = *context.backend.cmd_buffer;
-    uint32_t local_draws = 0;
-    auto draw = [&](uint32_t matrix, LocalTile const* tile, uint32_t first, uint32_t end)
+    auto& scene = context.scene;
+
+    // First the draws of every target into one id list, then one upload, then the recording.
+    struct TargetDraws
     {
-        for (uint32_t instance_index = first; instance_index < end; ++instance_index)
+        uint32_t matrix = 0;
+        uint32_t first = 0;
+        uint32_t end = 0;
+    };
+    draws_.Clear();
+    auto collect = [&](uint32_t matrix, LocalTile const* tile, uint32_t first, uint32_t end)
+    {
+        draws_.Split();
+        TargetDraws target_draws{matrix, draws_.DrawCount(), 0};
+        auto accept = [&](uint32_t instance_index)
         {
-            RenderInstance const& instance = context.scene.instances[instance_index];
+            RenderInstance const& instance = scene.instances[instance_index];
             if (instance.index_count == 0 || instance.is_visible == RenderInstance::kHidden
                 || instance.is_visible == RenderInstance::kColorOnly || instance.is_visible == RenderInstance::kDecal)
             {
-                continue;
+                return false;
             }
-            if (instance.material_index < context.scene.materials.Size()
-                && context.scene.materials[instance.material_index].blend != Material::kOpaque)
+            if (instance.material_index < scene.materials.Size()
+                && scene.materials[instance.material_index].blend != Material::kOpaque)
             {
-                continue;
+                return false;
             }
 
-            auto const& bounds = context.scene.static_casters;
-            if (instance_index < bounds.size() && bounds[instance_index].extent.LengthSqr() > 0
+            auto const& bounds = scene.static_casters;
+            return !(instance_index < bounds.size() && bounds[instance_index].extent.LengthSqr() > 0
                 && (tile ? OutsideTile(bounds[instance_index], *tile)
-                    : OutsideCascade(bounds[instance_index], context.scene.shadow_matrices[matrix])))
+                    : OutsideCascade(bounds[instance_index], scene.shadow_matrices[matrix])));
+        };
+        // Static instances with the same geometry become one instanced draw.
+        ForEachInstanceGrouped(scene, first, (std::min)(end, scene.static_instance_count), [&](uint32_t instance_index)
+        {
+            if (accept(instance_index))
+                draws_.Add(instance_index, scene.instances[instance_index]);
+        });
+        for (uint32_t instance_index = (std::max)(first, scene.static_instance_count); instance_index < end; ++instance_index)
+        {
+            if (!accept(instance_index))
                 continue;
+            RenderInstance const& instance = scene.instances[instance_index];
             uint32_t first_draw = instance_index;
             uint32_t count = instance.index_count;
-            if (instance_index >= context.scene.static_instance_count && !instance.bone_count
+            if (!instance.bone_count
                 && instance.ambient_cube_offset == RenderInstance::kInvalidAmbientCubeOffset
-                && !context.scene.materials[instance.material_index].alpha_test)
+                && !scene.materials[instance.material_index].alpha_test)
             {
                 while (instance_index + 1 < end)
                 {
-                    auto const& next = context.scene.instances[instance_index + 1];
+                    auto const& next = scene.instances[instance_index + 1];
                     if (next.transform_index != instance.transform_index || next.vertex_offset != instance.vertex_offset
                         || next.index_offset != instance.index_offset + count || next.is_visible != instance.is_visible
                         || next.bone_count || next.ambient_cube_offset != RenderInstance::kInvalidAmbientCubeOffset
-                        || context.scene.materials[next.material_index].alpha_test
-                        || context.scene.materials[next.material_index].blend != Material::kOpaque)
+                        || scene.materials[next.material_index].alpha_test
+                        || scene.materials[next.material_index].blend != Material::kOpaque)
                         break;
                     count += next.index_count;
                     ++instance_index;
                 }
             }
-            if (tile) ++local_draws;
-            uint32_t constants[] = {first_draw, matrix};
-            context.backend.cmd_buffer->SetRootConstants(constants, sizeof(constants));
-            context.backend.cmd_buffer->DrawIndexed(count, 1, instance.index_offset,
-                static_cast<int32_t>(instance.vertex_offset), first_draw);
+            draws_.Add(first_draw, instance, 0, count);
         }
+        target_draws.end = draws_.DrawCount();
+        return target_draws;
+    };
 
-    };
-    auto target = [&](gpu::ImagePtr const& image)
-    {
-        TransitionRenderImage(context.backend, image, gpu::ImageLayout::kRenderTarget);
-        commands.SetRenderTargets({}, image);
-        commands.ClearDepthImage(image, 1.f);
-    };
-    auto viewport = [&](int x, int y, int size)
-    {
-        commands.SetViewport(gpu::Viewport{float(x), float(y), float(size), float(size), 0.f, 1.f});
-        commands.SetScissor(gpu::Rect{x, y, size, size});
-    };
+    std::array<TargetDraws, RenderScene::kMaxShadowmaps> cascade_draws{};
     if (sun)
-    {
-        viewport(0, 0, RenderScene::kShadowmapResolution);
         for (uint32_t i = 0; i < RenderScene::kMaxShadowmaps; ++i)
-        {
-            auto const& image = context.scene.shadowmap_textures[i];
-            target(image);
-            draw(i, nullptr, 0, context.scene.instances.Size());
-            TransitionRenderImage(context.backend, image, gpu::ImageLayout::kShaderRead);
-        }
-    }
+            cascade_draws[i] = collect(i, nullptr, 0, scene.instances.Size());
+    TargetDraws flashlight_draws;
     if (flashlight)
     {
         // Source's flashlight depth pass: everything opaque, the world included.
-        auto const& image = context.scene.flashlight_depth;
-        viewport(0, 0, RenderScene::kFlashlightResolution);
-        target(image);
-        draw(context.scene.flashlight_slot, &flashlight_tile, 0, context.scene.instances.Size());
-        TransitionRenderImage(context.backend, image, gpu::ImageLayout::kShaderRead);
+        flashlight_draws = collect(scene.flashlight_slot, &flashlight_tile, 0, scene.instances.Size());
     }
+    bool rebuild = false;
+    std::vector<TargetDraws> local_static_draws, local_dynamic_draws;
     if (local)
     {
-        local_draws = 0;
-        auto& scene = context.scene;
-        auto const& image = scene.local_atlas;
-        auto const& cached = scene.local_static_atlas;
         // The BSP is immutable. A change of atlas assignment, caster policy or
         // animated cutout frame invalidates the static-prop depth. Changes from
         // shadow-only to visible, camera motion and fade weights do not.
@@ -851,28 +845,87 @@ void RenderShadowmapsTask::Execute(RenderTaskContext& context)
                 key.push_back(material.detail_texture_id);
             }
         }
-        auto draw_tiles = [&](uint32_t first, uint32_t end) {
+        rebuild = key != scene.local_static_key;
+        if (rebuild)
+        {
             for (auto const& tile : selection.tiles)
+                local_static_draws.push_back(collect(tile.slot, &tile.frustum, scene.world_instance_count, scene.static_instance_count));
+            scene.local_static_key.swap(key);
+        }
+        for (auto const& tile : selection.tiles)
+            local_dynamic_draws.push_back(collect(tile.slot, &tile.frustum, scene.static_instance_count, scene.instances.Size()));
+    }
+    // Targets are cleared even without draws.
+    draws_.Sync(context.backend.device, commands);
+    draws_.Bind(*descriptor_set_, bound_ids_);
+    commands.BindPipeline(pipeline_);
+    commands.BindDescriptorSet(descriptor_set_);
+    commands.SetVertexBuffer(vertex_buffer, sizeof(Vertex));
+    commands.SetIndexBuffer(index_buffer);
+
+    auto record = [&](TargetDraws const& target_draws)
+    {
+        uint32_t constants[] = {0, target_draws.matrix};
+        for (uint32_t draw_index = target_draws.first; draw_index < target_draws.end; ++draw_index)
+            draws_.Record(commands, draw_index, constants, 2);
+        return target_draws.end - target_draws.first;
+    };
+    auto target = [&](gpu::ImagePtr const& image)
+    {
+        TransitionRenderImage(context.backend, image, gpu::ImageLayout::kRenderTarget);
+        commands.SetRenderTargets({}, image);
+        commands.ClearDepthImage(image, 1.f);
+    };
+    auto viewport = [&](int x, int y, int size)
+    {
+        commands.SetViewport(gpu::Viewport{float(x), float(y), float(size), float(size), 0.f, 1.f});
+        commands.SetScissor(gpu::Rect{x, y, size, size});
+    };
+    if (sun)
+    {
+        viewport(0, 0, RenderScene::kShadowmapResolution);
+        for (uint32_t i = 0; i < RenderScene::kMaxShadowmaps; ++i)
+        {
+            auto const& image = scene.shadowmap_textures[i];
+            target(image);
+            record(cascade_draws[i]);
+            TransitionRenderImage(context.backend, image, gpu::ImageLayout::kShaderRead);
+        }
+    }
+    if (flashlight)
+    {
+        auto const& image = scene.flashlight_depth;
+        viewport(0, 0, RenderScene::kFlashlightResolution);
+        target(image);
+        record(flashlight_draws);
+        TransitionRenderImage(context.backend, image, gpu::ImageLayout::kShaderRead);
+    }
+    if (local)
+    {
+        auto const& image = scene.local_atlas;
+        auto const& cached = scene.local_static_atlas;
+        auto draw_tiles = [&](std::vector<TargetDraws> const& tile_draws)
+        {
+            uint32_t draws = 0;
+            for (size_t i = 0; i < selection.tiles.size(); ++i)
             {
-                viewport(tile.x, tile.y, tile.size);
-                draw(tile.slot, &tile.frustum, first, end);
+                viewport(selection.tiles[i].x, selection.tiles[i].y, selection.tiles[i].size);
+                draws += record(tile_draws[i]);
             }
+            return draws;
         };
-        bool rebuild = key != scene.local_static_key;
+        uint32_t static_draws = 0;
         if (rebuild)
         {
             target(cached);
-            draw_tiles(scene.world_instance_count, scene.static_instance_count);
+            static_draws = draw_tiles(local_static_draws);
             TransitionRenderImage(context.backend, cached, gpu::ImageLayout::kCopySrc);
-            scene.local_static_key.swap(key);
         }
-        uint32_t static_draws = local_draws;
         TransitionRenderImage(context.backend, image, gpu::ImageLayout::kCopyDst);
         commands.CopyImage(image, cached);
         TransitionRenderImage(context.backend, image, gpu::ImageLayout::kRenderTarget);
         commands.SetRenderTargets({}, image);
-        draw_tiles(scene.static_instance_count, scene.instances.Size());
-        TransitionRenderImage(context.backend, image, gpu::ImageLayout::kShaderRead);
+        uint32_t const dynamic_draws = draw_tiles(local_dynamic_draws);
         if (local_stats.GetBool() && (rebuild || gpGlobals->framecount % 60 == 0))
         {
             int sizes[kLevels] = {};
@@ -884,7 +937,7 @@ void RenderShadowmapsTask::Execute(RenderTaskContext& context)
                 unsigned(selection.tiles.size()), sizes[0], sizes[1], sizes[2], sizes[3], sizes[4],
                 100.0 * selection.texels / (double(RenderScene::kLocalResolution) * RenderScene::kLocalResolution),
                 selection.casters, selection.unbounded, static_draws,
-                rebuild ? "rebuild" : "cached", local_draws - static_draws);
+                rebuild ? "rebuild" : "cached", dynamic_draws);
         }
     }
 

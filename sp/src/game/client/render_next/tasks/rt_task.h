@@ -1,6 +1,7 @@
 #pragma once
 
 #include "render_graph.h"
+#include "../instanced_draws.h"
 #include "../source_adapter/source_texture_manager.h"
 
 #include "gpu_buffer.hpp"
@@ -92,6 +93,8 @@ private:
     gpu::GraphicsPipelinePtr prepass_pipeline_;
     gpu::GraphicsPipelinePtr prepass_nocull_pipeline_;
     gpu::DescriptorSetPtr prepass_set_;
+    InstancedDrawList prepass_draws_;
+    gpu::Buffer const* bound_prepass_ids_ = nullptr;
     gpu::ComputePipelinePtr rays_pipeline_;
     gpu::DescriptorSetPtr rays_set_;
     gpu::ComputePipelinePtr resolve_pipeline_;

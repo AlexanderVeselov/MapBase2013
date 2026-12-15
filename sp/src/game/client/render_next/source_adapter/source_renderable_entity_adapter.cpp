@@ -171,6 +171,7 @@ void SourceRenderableEntityAdapter::UpdateRenderableEntities(RenderScene& scene,
         build_cache.static_transforms = scene.transforms.ToVector();
         build_cache.static_instances = scene.instances.ToVector();
         scene.static_instance_count = scene.instances.Size();
+        scene.static_order_count = UINT32_MAX;
         DevMsg("RenderNext: %u/%u static props, %u VHV, %u vertex colors.\n",
             unsigned(build_cache.props.size()), unsigned(props.size()), scene.vhv_count, scene.static_colors.Size());
         build_cache.pending_props.clear();

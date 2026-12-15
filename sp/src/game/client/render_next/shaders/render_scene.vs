@@ -27,6 +27,9 @@ struct InstanceData
 
 StructuredBuffer<InstanceData> g_scene_instances : register(t2);
 
+// The scene instances of the current instanced draw, starting at g_draw_instance_id.
+StructuredBuffer<uint> g_draw_instance_ids : register(t16);
+
 StructuredBuffer<uint> g_static_colors : register(t3);
 StructuredBuffer<float4x4> g_scene_bones : register(t4);
 StructuredBuffer<float4x4> g_scene_prev_transforms : register(t6);
@@ -63,6 +66,7 @@ struct VSOutput
     nointerpolation uint local_cubemap : TEXCOORD12;
     float4 tangent : TEXCOORD13;
     nointerpolation uint use_coverage : TEXCOORD14;
+    nointerpolation uint instance_id : TEXCOORD15;
 };
 
 float3 VertexShaderAmbientLight(const float3 worldNormal, uint ambient_cube_offset)
@@ -81,10 +85,12 @@ float3 VertexShaderAmbientLight(const float3 worldNormal, uint ambient_cube_offs
         + nSquared.z * ambientCube[isNegative.z + 4];
 }
 
-VSOutput main(VSInput input, uint vertex_id : SV_VertexID)
+VSOutput main(VSInput input, uint vertex_id : SV_VertexID, uint draw_instance : SV_InstanceID)
 {
     VSOutput output;
-    InstanceData instance_data = g_scene_instances[g_draw_instance_id];
+    uint instance_id = g_draw_instance_ids[g_draw_instance_id + draw_instance];
+    InstanceData instance_data = g_scene_instances[instance_id];
+    output.instance_id = instance_id;
 
     float3 world_position_xyz;
     float3 prev_world_position_xyz;

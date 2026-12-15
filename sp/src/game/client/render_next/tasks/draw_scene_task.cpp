@@ -131,6 +131,7 @@ void DrawSceneTask::UpdateSceneBindings(gpu::BufferPtr const& camera_buffer, Ren
     }
 
     descriptor_set_->Clear();
+    bound_ids_ = nullptr;
     descriptor_set_->BindBuffer(*camera_buffer, 0);
     descriptor_set_->BindBuffer(*scene.transforms.GpuBuffer(), 1);
     descriptor_set_->BindBuffer(*scene.instances.GpuBuffer(), 2);
@@ -227,55 +228,38 @@ void DrawSceneTask::Execute(RenderTaskContext& context)
     }
 
     auto& commands = *context.backend.cmd_buffer;
-    commands.BindPipeline(pipelines.pipeline);
-    commands.BindDescriptorSet(descriptor_set_);
-    commands.SetVertexBuffer(vertex_buffer, sizeof(Vertex));
-    commands.SetIndexBuffer(index_buffer);
-
-    auto draw_instance = [&](uint32_t index)
-    {
-        RenderInstance const& instance = context.scene.instances[index];
-        commands.SetRootConstants(&index, sizeof(index));
-        commands.DrawIndexed(instance.index_count, 1, instance.index_offset,
-            static_cast<int32_t>(instance.vertex_offset), index);
-    };
+    enum Variant : uint32_t { kPlain, kNoCull, kAdditive, kAdditiveNoCull, kDecal, kDecalAdditive, kDecalModulate };
+    gpu::GraphicsPipelinePtr const* const variant_pipelines[] = {&pipelines.pipeline, &pipelines.nocull,
+        &pipelines.additive, &pipelines.additive_nocull, &pipelines.decal, &pipelines.decal_additive,
+        &pipelines.decal_modulate};
 
     struct TransparentDraw { uint32_t index; float depth; };
     std::vector<TransparentDraw> transparent_draws;
     std::vector<uint32_t> decal_draws;
-    bool nocull_bound = false;
-    for (uint32_t instance_index = 0; instance_index < context.scene.instances.Size(); ++instance_index)
+    draws_.Clear();
+    auto visit = [&](uint32_t instance_index)
     {
         RenderInstance const& instance = context.scene.instances[instance_index];
         if (instance.index_count == 0 || instance.is_visible == RenderInstance::kHidden
             || instance.is_visible == RenderInstance::kShadowOnly)
         {
-            continue;
+            return;
         }
         if (instance.is_visible == RenderInstance::kDecal)
         {
             if (pass_type_ == PassType::kTranslucent)
                 decal_draws.push_back(instance_index);
-            continue;
+            return;
         }
 
         Material const& material = context.scene.materials[instance.material_index];
         bool opaque = material.blend == Material::kOpaque && instance.color[3] >= 1.0f;
         if (pass_type_ == PassType::kOpaque)
         {
+            // Source disables culling for $nocull materials (e.g. foliage cards).
             if (opaque)
-            {
-                // Source disables culling for $nocull materials (e.g. foliage cards).
-                bool const nocull = (material.flags & Material::kNoCull) != 0;
-                if (nocull != nocull_bound)
-                {
-                    commands.BindPipeline(nocull ? pipelines.nocull : pipelines.pipeline);
-                    commands.BindDescriptorSet(descriptor_set_);
-                    nocull_bound = nocull;
-                }
-                draw_instance(instance_index);
-            }
-            continue;
+                draws_.Add(instance_index, instance, (material.flags & Material::kNoCull) ? kNoCull : kPlain);
+            return;
         }
 
         // Full coverage writes depth in the opaque pass. Only the fractional
@@ -284,7 +268,7 @@ void DrawSceneTask::Execute(RenderTaskContext& context)
             && context.scene.coverage_samples > 1;
         if (opaque && !coverage)
         {
-            continue;
+            return;
         }
 
         auto const& transform = context.scene.transforms[instance.transform_index].m;
@@ -300,56 +284,60 @@ void DrawSceneTask::Execute(RenderTaskContext& context)
                 center[axis] += local.x * transform[0][axis] + local.y * transform[1][axis] + local.z * transform[2][axis];
         }
         transparent_draws.push_back({instance_index, DotProduct(center - context.camera_origin, context.camera_forward)});
-    }
+    };
+    // Opaque draws need no order: instances with the same geometry are drawn together.
+    if (pass_type_ == PassType::kOpaque)
+        ForEachInstanceGrouped(context.scene, 0, context.scene.instances.Size(), visit);
+    else
+        for (uint32_t instance_index = 0; instance_index < context.scene.instances.Size(); ++instance_index)
+            visit(instance_index);
 
     // Source draws overlays and decals with the opaque world, in creation order.
-    gpu::GraphicsPipelinePtr const* bound_decal_pipeline = nullptr;
     for (uint32_t index : decal_draws)
     {
-        Material const& material = context.scene.materials[context.scene.instances[index].material_index];
-        gpu::GraphicsPipelinePtr const* wanted = (material.flags & Material::kDecalModulate) ? &pipelines.decal_modulate
-            : material.blend == Material::kAdditive ? &pipelines.decal_additive : &pipelines.decal;
-        if (wanted != bound_decal_pipeline)
-        {
-            bool const wants_srgb = wanted != &pipelines.decal_modulate;
-            if (wants_srgb != srgb_color)
-            {
-                set_render_targets(wants_srgb);
-                srgb_color = wants_srgb;
-            }
-            commands.BindPipeline(*wanted);
-            commands.BindDescriptorSet(descriptor_set_);
-            bound_decal_pipeline = wanted;
-        }
-        draw_instance(index);
-    }
-    if (pass_type_ == PassType::kTranslucent && !srgb_color)
-    {
-        set_render_targets(true);
-        srgb_color = true;
-    }
-    if (bound_decal_pipeline)
-    {
-        commands.BindPipeline(pipelines.pipeline);
-        commands.BindDescriptorSet(descriptor_set_);
+        RenderInstance const& instance = context.scene.instances[index];
+        Material const& material = context.scene.materials[instance.material_index];
+        draws_.Add(index, instance, (material.flags & Material::kDecalModulate) ? kDecalModulate
+            : material.blend == Material::kAdditive ? kDecalAdditive : kDecal);
     }
 
     std::stable_sort(transparent_draws.begin(), transparent_draws.end(),
         [](TransparentDraw const& a, TransparentDraw const& b) { return a.depth > b.depth; });
-    gpu::GraphicsPipelinePtr const* bound = &pipelines.pipeline;
     for (auto const& draw : transparent_draws)
     {
-        Material const& material = context.scene.materials[context.scene.instances[draw.index].material_index];
+        RenderInstance const& instance = context.scene.instances[draw.index];
+        Material const& material = context.scene.materials[instance.material_index];
         bool const nocull = (material.flags & Material::kNoCull) != 0;
-        gpu::GraphicsPipelinePtr const* wanted = material.blend == Material::kAdditive
-            ? (nocull ? &pipelines.additive_nocull : &pipelines.additive)
-            : (nocull ? &pipelines.nocull : &pipelines.pipeline);
-        if (wanted != bound)
+        draws_.Add(draw.index, instance, material.blend == Material::kAdditive
+            ? (nocull ? kAdditiveNoCull : kAdditive) : (nocull ? kNoCull : kPlain));
+    }
+    if (draws_.DrawCount() == 0)
+    {
+        return;
+    }
+
+    draws_.Sync(context.backend.device, commands);
+    draws_.Bind(*descriptor_set_, bound_ids_);
+    commands.SetVertexBuffer(vertex_buffer, sizeof(Vertex));
+    commands.SetIndexBuffer(index_buffer);
+    uint32_t bound_variant = UINT32_MAX;
+    uint32_t constants[1] = {};
+    for (uint32_t draw_index = 0; draw_index < draws_.DrawCount(); ++draw_index)
+    {
+        uint32_t const variant = draws_[draw_index].variant;
+        if (variant != bound_variant)
         {
-            commands.BindPipeline(*wanted);
+            // DecalModulate writes the gamma-space framebuffer; every other blended draw writes linear color.
+            bool const wants_srgb = variant != kDecalModulate;
+            if (pass_type_ == PassType::kTranslucent && wants_srgb != srgb_color)
+            {
+                set_render_targets(wants_srgb);
+                srgb_color = wants_srgb;
+            }
+            commands.BindPipeline(*variant_pipelines[variant]);
             commands.BindDescriptorSet(descriptor_set_);
-            bound = wanted;
+            bound_variant = variant;
         }
-        draw_instance(draw.index);
+        draws_.Record(commands, draw_index, constants, 1);
     }
 }

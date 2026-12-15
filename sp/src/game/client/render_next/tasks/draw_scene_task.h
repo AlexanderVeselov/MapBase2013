@@ -1,6 +1,7 @@
 #pragma once
 
 #include "render_graph.h"
+#include "../instanced_draws.h"
 #include "../source_adapter/source_texture_manager.h"
 
 #include "gpu_descriptor_set.hpp"
@@ -47,4 +48,7 @@ private:
     gpu::SamplerPtr shadowmap_sampler_;
     gpu::Image* bound_sun_visibility_ = nullptr;
     gpu::Image* bound_reflection_ = nullptr;
+    // This pass's instanced draws and the id buffer bound to t16.
+    InstancedDrawList draws_;
+    gpu::Buffer const* bound_ids_ = nullptr;
 };

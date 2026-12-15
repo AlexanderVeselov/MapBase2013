@@ -27,6 +27,9 @@ struct InstanceData
 };
 
 StructuredBuffer<InstanceData> g_scene_instances : register(t2);
+
+// The scene instances of the current instanced draw, starting at g_draw_instance_id.
+StructuredBuffer<uint> g_draw_instance_ids : register(t16);
 StructuredBuffer<float4x4> g_scene_bones : register(t4);
 
 struct VSInput
@@ -50,10 +53,10 @@ struct VSOutput
     nointerpolation uint model : TEXCOORD3;
 };
 
-VSOutput main(VSInput input)
+VSOutput main(VSInput input, uint draw_instance : SV_InstanceID)
 {
     VSOutput output;
-    InstanceData instance_data = g_scene_instances[g_draw_instance_id];
+    InstanceData instance_data = g_scene_instances[g_draw_instance_ids[g_draw_instance_id + draw_instance]];
 
     float3 world_position = 0.0f;
     if (instance_data.bone_count > 0 && instance_data.bone_offset != 0xFFFFFFFFu)

@@ -189,6 +189,7 @@ void RayTracingTask::UpdateSceneBindings(gpu::BufferPtr const& camera_buffer, Re
     // The prepass runs the opaque pass's shaders, so it takes the same bindings (draw_scene_task.cpp).
     gpu::DescriptorSet& prepass = *prepass_set_;
     prepass.Clear();
+    bound_prepass_ids_ = nullptr;
     TryBind([&] { prepass.BindBuffer(*camera_buffer, 0); });
     TryBind([&] { prepass.BindBuffer(*scene.transforms.GpuBuffer(), 1); });
     TryBind([&] { prepass.BindBuffer(*scene.instances.GpuBuffer(), 2); });
@@ -584,31 +585,37 @@ void RayTracingTask::DrawPrepass(RenderTaskContext& context)
     commands.ClearImage(reflection_directions_, 0.0f, 0.0f, 0.0f, 0.0f);
     commands.ClearDepthImage(depth_, 1.0f);
 
-    commands.BindPipeline(prepass_pipeline_);
-    commands.BindDescriptorSet(prepass_set_);
-    commands.SetVertexBuffer(scene.vertices.GpuBuffer(), sizeof(Vertex));
-    commands.SetIndexBuffer(scene.indices.GpuBuffer());
-    bool nocull_bound = false;
-    // DrawSceneTask's opaque selection.
-    for (uint32_t index = 0; index < scene.instances.Size(); ++index)
+    // DrawSceneTask's opaque selection; variant 1 is $nocull.
+    prepass_draws_.Clear();
+    ForEachInstanceGrouped(context.scene, 0, scene.instances.Size(), [&](uint32_t index)
     {
         RenderInstance const& instance = scene.instances[index];
         if (instance.index_count == 0 || instance.is_visible == RenderInstance::kHidden
             || instance.is_visible == RenderInstance::kShadowOnly || instance.is_visible == RenderInstance::kDecal)
-            continue;
+            return;
         Material const& material = scene.materials[instance.material_index];
         if (material.blend != Material::kOpaque || instance.color[3] < 1.0f)
-            continue;
-        bool const nocull = (material.flags & Material::kNoCull) != 0;
-        if (nocull != nocull_bound)
+            return;
+        prepass_draws_.Add(index, instance, (material.flags & Material::kNoCull) ? 1u : 0u);
+    });
+    if (prepass_draws_.DrawCount() == 0)
+        return;
+    prepass_draws_.Sync(context.backend.device, commands);
+    prepass_draws_.Bind(*prepass_set_, bound_prepass_ids_);
+    commands.SetVertexBuffer(scene.vertices.GpuBuffer(), sizeof(Vertex));
+    commands.SetIndexBuffer(scene.indices.GpuBuffer());
+    uint32_t bound_variant = UINT32_MAX;
+    uint32_t constants[1] = {};
+    for (uint32_t draw_index = 0; draw_index < prepass_draws_.DrawCount(); ++draw_index)
+    {
+        uint32_t const variant = prepass_draws_[draw_index].variant;
+        if (variant != bound_variant)
         {
-            commands.BindPipeline(nocull ? prepass_nocull_pipeline_ : prepass_pipeline_);
+            commands.BindPipeline(variant ? prepass_nocull_pipeline_ : prepass_pipeline_);
             commands.BindDescriptorSet(prepass_set_);
-            nocull_bound = nocull;
+            bound_variant = variant;
         }
-        commands.SetRootConstants(&index, sizeof(index));
-        commands.DrawIndexed(instance.index_count, 1, instance.index_offset, static_cast<int32_t>(instance.vertex_offset),
-            index);
+        prepass_draws_.Record(commands, draw_index, constants, 1);
     }
 }
 
