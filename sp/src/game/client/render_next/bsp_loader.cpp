@@ -777,6 +777,13 @@ void AppendInvisibleCasters(uint8_t const* data, size_t size, dheader_t const& h
         if (!used[id] || !(brush.contents & MASK_OPAQUE) || brush.firstside < 0 || brush.numsides < 4
             || size_t(brush.firstside)+brush.numsides > sides.size()) continue;
         int end = brush.firstside+brush.numsides;
+        // A sun ray that reaches a sky face sees the sun (VRAD's TestLine_DoesHitSky). The nodraw
+        // outer sides of a sky brush would otherwise shadow the whole map in the sun's projection.
+        bool sky = false;
+        for (int i = brush.firstside; i < end && !sky; ++i)
+            sky = sides[i].texinfo >= 0 && size_t(sides[i].texinfo) < bsp.texinfo.size()
+                && (bsp.texinfo[sides[i].texinfo].flags & (SURF_SKY | SURF_SKY2D));
+        if (sky) continue;
         for (int i = brush.firstside; i < end; ++i)
         {
             auto const& side = sides[i];
