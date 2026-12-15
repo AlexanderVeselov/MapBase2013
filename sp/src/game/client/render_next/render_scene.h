@@ -199,6 +199,7 @@ struct RenderScene
     static constexpr uint32_t kLocalTiles = 128;
     static constexpr uint32_t kLocalSlots = 6 * kLocalTiles;
     static constexpr uint32_t kLocalResolution = 4096;
+    static constexpr uint32_t kFlashlightResolution = 2048;
     static constexpr uint32_t kNoTile = 0xffffffffu;
     static constexpr uint32_t kLocalCubeFlag = 1u << 16;  // LocalBinding.faces: low 16 bits are the first slot
     struct LocalFace
@@ -231,6 +232,8 @@ struct RenderScene
     gpu::BufferPtr light_grid, grid_staging;
     gpu::ImagePtr local_atlas, local_static_atlas;
     std::vector<uint32_t> local_static_key;
+    gpu::ImagePtr flashlight_depth;  // created on first use
+    uint32_t flashlight_slot = 0;    // its matrix, after the CSM and local slots
     bool has_light_grid = false;
     MirroredBuffer<ShadowMatrix> shadow_matrices{gpu::BufferFlags::kShaderResource};
     MirroredBuffer<RenderInstance> instances{gpu::BufferFlags::kShaderResource};
@@ -293,6 +296,8 @@ struct RenderScene
         local_atlas.reset();
         local_static_atlas.reset();
         local_static_key.clear();
+        flashlight_depth.reset();
+        flashlight_slot = 0;
         has_light_grid = false;
         instances.Reset();
         materials.Reset();

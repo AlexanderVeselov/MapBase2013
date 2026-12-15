@@ -256,6 +256,14 @@ void SyncRenderSceneToGpu(gpu::DevicePtr const& device, gpu::CommandBuffer& cmd_
     scene.indices.Sync(device, cmd_buffer);
 }
 
+bool EnsureFlashlightShadowmap(gpu::DevicePtr const& device, RenderScene& scene)
+{
+    if (scene.flashlight_depth)
+        return false;
+    scene.flashlight_depth = CreateShadowmapImage(device, RenderScene::kFlashlightResolution);
+    return true;
+}
+
 void ConfigureShadowmaps(gpu::DevicePtr const& device, gpu::CommandBuffer& cmd_buffer,
     std::unordered_map<gpu::Image*, gpu::ImageLayout>& image_layouts, RenderScene& scene, bool enabled, bool local)
 {
@@ -315,6 +323,7 @@ void ConfigureShadowmaps(gpu::DevicePtr const& device, gpu::CommandBuffer& cmd_b
 
     scene.shadow_matrices.Reset();
     uint32_t shadow_matrix_count = RenderScene::kMaxShadowmaps + (local ? RenderScene::kLocalSlots : 0);
+    scene.flashlight_slot = shadow_matrix_count++;
     for (uint32_t shadowmap_index = 0; shadowmap_index < shadow_matrix_count; ++shadowmap_index)
     {
         scene.shadow_matrices.Append(MakeIdentityShadowMatrix());

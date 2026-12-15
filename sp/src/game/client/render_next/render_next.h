@@ -4,6 +4,23 @@ class CViewSetup;
 class CClientRenderablesList;
 class IClientRenderable;
 
+// The player's projected flashlight (FlashlightState_t), lit by RenderNext
+// in place of Source's additive flashlight passes.
+struct RenderNextFlashlight
+{
+    float world_to_texture[4][4]; // Source's flashlight matrix (column vectors) to [0,1] texture space and depth
+    float origin[3];
+    float forward[3], right[3], up[3];
+    float tan_half_fov[2];        // horizontal, vertical
+    float near_z, far_z;
+    float attenuation[3];         // constant, linear, quadratic
+    float color[3];
+    float shadow_atten;           // r_flashlightshadowatten
+    float shadow_filter;          // PCF disk radius in texture space (2 * m_flShadowFilterSize / resolution)
+    bool shadows;
+    char texture[260];            // spotlight cookie
+};
+
 class RenderNext
 {
 public:
@@ -16,6 +33,11 @@ public:
     virtual bool DrawsEntity(IClientRenderable const* renderable) const = 0;
     virtual void ReloadPipelines() = 0;
     virtual void PresentDebugView() {}
+    // True while RenderNext composites the main view and lights the flashlight on what it draws.
+    // Source then keeps its flashlight only for what it still draws itself, without shadows.
+    virtual bool OwnsFlashlight() const { return false; }
+    // The flashlight of this frame, published by CFlashlightEffect.
+    virtual void SetFlashlight(RenderNextFlashlight const& flashlight) { (void)flashlight; }
     // True when this frame's RenderNext post-processing applied bloom, so Source must not.
     virtual bool DrawsBloom() const { return false; }
 

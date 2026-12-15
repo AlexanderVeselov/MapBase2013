@@ -35,6 +35,7 @@
 
 #include <array>
 #include <cmath>
+#include <cstring>
 #include <exception>
 #include <memory>
 #include <string>
@@ -200,6 +201,12 @@ public:
     AutoExposure UpdateAutoExposure(float min_exposure, float max_exposure, float current_exposure,
         float* value) override;
     bool DrawsBloom() const override { return bloom_frame_ == gpGlobals->framecount; }
+    bool OwnsFlashlight() const override;
+    void SetFlashlight(RenderNextFlashlight const& flashlight) override
+    {
+        flashlight_ = flashlight;
+        flashlight_frame_ = gpGlobals->framecount;
+    }
 
     bool DrawsEntity(IClientRenderable const* renderable) const override
     {
@@ -245,6 +252,12 @@ private:
     gpu::BufferPtr light_style_staging_buffer_;
     gpu::BufferPtr dynamic_light_staging_buffer_;
     uint32_t dynamic_light_count_ = 0;
+    // The player's flashlight, published each frame by CFlashlightEffect while it is on.
+    RenderNextFlashlight flashlight_ = {};
+    int flashlight_frame_ = -1000;
+    bool flashlight_active_ = false;
+    uint32_t flashlight_texture_ = 0;
+    int composited_frame_ = -1000;
     uint32_t viewport_width_ = 0;
     uint32_t viewport_height_ = 0;
     bool initialized_ = false;
@@ -390,6 +403,13 @@ void RenderImpl::Initialize()
     render_graph_.AddTask(copy_depth_task_);
 }
 
+// RenderNext lights the world and its models with the flashlight while this
+// view composites; Source's own passes then reach only what it still draws.
+bool RenderImpl::OwnsFlashlight() const
+{
+    return ready_ && r_rendernext.GetBool() && gpGlobals->framecount - composited_frame_ <= 2;
+}
+
 void RenderImpl::LoadLevel(char const* level_name)
 {
     if (!ready_)
@@ -405,9 +425,9 @@ bool RenderImpl::RenderView(CViewSetup const& view_setup, float fog_max_density,
     if (!ready_)
         return false;
 
-    if (!r_rendernext.GetBool() || flashlight_on)
+    (void)flashlight_on; // RenderNext lights the flashlight itself (OwnsFlashlight).
+    if (!r_rendernext.GetBool())
     {
-        // The native projected flashlight needs the legacy world and model material passes.
         if (has_previous_view_projection_)
         {
             taa_task_.ResetHistory(backend_);
@@ -450,6 +470,15 @@ bool RenderImpl::RenderView(CViewSetup const& view_setup, float fog_max_density,
         { frame_timing::Scope t("RefreshShadowmaps"); RefreshShadowmaps(); }
         UpdateLightStyles();
         UpdateDynamicLights();
+        flashlight_active_ = gpGlobals->framecount - flashlight_frame_ <= 1;
+        if (flashlight_active_)
+        {
+            EnsureRenderCommandBuffer(backend_);
+            flashlight_texture_ = texture_manager_.LoadTexture(backend_.device, *backend_.cmd_buffer,
+                backend_.image_layouts, flashlight_.texture, SourceTextureManager::Usage::kSrgb);
+            if (flashlight_.shadows && EnsureFlashlightShadowmap(backend_.device, scene_))
+                UpdateDrawBindings();
+        }
         { frame_timing::Scope t("Entities"); UpdateRenderableEntities(renderables); }
         rt_sun_shadows_ = shadowmaps_enabled_ && r_dynamic_shadows.GetInt() == 2 && ray_tracing_task_.IsAvailable();
         rt_reflections_ = r_rendernext_rt_reflections.GetBool() && ray_tracing_task_.IsAvailable();
@@ -471,6 +500,7 @@ bool RenderImpl::RenderView(CViewSetup const& view_setup, float fog_max_density,
         DrawScene(preserve_background);
         { frame_timing::Scope t("Finalize+GPU wait"); FinalizeFrame(preserve_background); }
         debug_frame_ = debug_view_ ? gpGlobals->framecount : -1;
+        composited_frame_ = gpGlobals->framecount;
         ClearSharedTargets();
         if (first_frame)
             DevMsg("RenderNext: composited the first frame into Source.\n");
@@ -773,7 +803,18 @@ void RenderImpl::PrepareFrame(CViewSetup const& view_setup, float fog_max_densit
         uint32_t rt_reflections;
         uint32_t hdr_output;
         uint32_t local_flags;
+        VMatrix flashlight_matrix;
+        Vector flashlight_origin;
+        uint32_t flashlight_flags;
+        float flashlight_attenuation[4];
+        Vector flashlight_color;
+        uint32_t flashlight_texture;
+        float flashlight_shadow_atten;
+        float flashlight_filter;
+        uint32_t flashlight_slot;
+        float flashlight_padding;
     };
+    static_assert(sizeof(CameraFrameData) == 368 && sizeof(CameraFrameData) <= 512, "CameraCB layout and render_backend.cpp camera_size");
 
     viewport_width_ = backend_resources_.color_texture->GetWidth();
     viewport_height_ = backend_resources_.color_texture->GetHeight();
@@ -828,6 +869,23 @@ void RenderImpl::PrepareFrame(CViewSetup const& view_setup, float fog_max_densit
     camera_frame_data.hdr_output = hdr_ ? 1u : 0u;
     camera_frame_data.local_flags = scene_.local_atlas ? scene_.lightmap_atlas.world_light_count : 0;
     if (debug_view_ == 10) camera_frame_data.local_flags |= 65536u;
+    if (flashlight_active_)
+    {
+        VMatrix world_to_texture;
+        std::memcpy(world_to_texture.Base(), flashlight_.world_to_texture, sizeof(flashlight_.world_to_texture));
+        MatrixTranspose(world_to_texture, camera_frame_data.flashlight_matrix);
+        camera_frame_data.flashlight_origin.Init(flashlight_.origin[0], flashlight_.origin[1], flashlight_.origin[2]);
+        bool const shadows = flashlight_.shadows && scene_.flashlight_depth;
+        camera_frame_data.flashlight_flags = 1u | (shadows ? 2u : 0u);
+        for (int i = 0; i < 3; ++i)
+            camera_frame_data.flashlight_attenuation[i] = flashlight_.attenuation[i];
+        camera_frame_data.flashlight_attenuation[3] = flashlight_.far_z;
+        camera_frame_data.flashlight_color.Init(flashlight_.color[0], flashlight_.color[1], flashlight_.color[2]);
+        camera_frame_data.flashlight_texture = flashlight_texture_;
+        camera_frame_data.flashlight_shadow_atten = flashlight_.shadow_atten;
+        camera_frame_data.flashlight_filter = flashlight_.shadow_filter;
+        camera_frame_data.flashlight_slot = scene_.flashlight_slot;
+    }
     CMatRenderContextPtr render_context(materials);
     camera_frame_data.fog_mode = render_context->GetFogMode();
     render_context->GetFogDistances(&camera_frame_data.fog_start, &camera_frame_data.fog_end, &camera_frame_data.fog_z);
@@ -878,6 +936,7 @@ void RenderImpl::DrawScene(bool preserve_background)
     task_context.debug_view = debug_view_ != 0;
     task_context.rt_sun_shadows = rt_sun_shadows_;
     task_context.rt_reflections = rt_reflections_;
+    task_context.flashlight = flashlight_active_ ? &flashlight_ : nullptr;
     task_context.hdr = hdr_;
     task_context.auto_exposure = auto_exposure_;
     task_context.exposure = frame_exposure_;

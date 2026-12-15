@@ -58,7 +58,8 @@ void InitializeRenderBackend(char const* source_file_path, RenderBackendContext&
     context.device = CreateD3D12DeviceForD3D9Adapter(*context.api);
     context.graphics_queue = &context.device->GetQueue(gpu::QueueType::kGraphics);
 
-    constexpr size_t camera_size = sizeof(VMatrix) * 2 + 96;
+    // CameraFrameData in render_next.cpp, rounded up to the 256-byte constant buffer granularity.
+    constexpr size_t camera_size = 512;
     resources.camera_buffer = context.device->CreateBuffer(camera_size, camera_size,
         gpu::BufferFlags::kConstant);
     resources.inverse_view_proj_buffer = context.device->CreateBuffer(sizeof(VMatrix), sizeof(VMatrix),

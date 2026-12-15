@@ -25,6 +25,17 @@ cbuffer CameraCB : register(b0)
     uint g_rt_reflections;  // 1: the opaque pass reads ray traced reflections instead of the cubemaps
     uint g_hdr_output;       // HDR linear scene color before post-processing
     uint g_local_flags;      // low 16 bits: light count, bit 16: visualize shadow loss
+    // The player's flashlight (flashlight.hlsli).
+    float4x4 g_flashlight_matrix;      // world to Source's flashlight texture space, row vectors
+    float3 g_flashlight_origin;
+    uint g_flashlight_flags;           // bit 0: on, bit 1: shadows
+    float4 g_flashlight_attenuation;   // constant, linear, quadratic, far
+    float3 g_flashlight_color;
+    uint g_flashlight_texture;         // cookie in g_textures
+    float g_flashlight_shadow_atten;
+    float g_flashlight_filter;         // PCF disk radius in texture space
+    uint g_flashlight_slot;            // its shadow matrix in g_cascades
+    float g_flashlight_padding;
 };
 
 uint LocalLightCount() { return g_local_flags & 65535u; }

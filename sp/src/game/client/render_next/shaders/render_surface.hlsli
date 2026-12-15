@@ -95,6 +95,7 @@ SamplerState g_lightmap_sampler : register(s1, space2);
 SamplerComparisonState g_shadowmap_sampler : register(s2, space2);
 #ifdef RN_LOCAL_SHADOWS
 #include "local_shadows.hlsli"
+#include "flashlight.hlsli"
 #endif
 
 #include "material_sampling.hlsli"
@@ -647,6 +648,15 @@ float4 ShadeSurface(PSInput input, bool translucent_pass, bool front_face)
             lighting += EvaluateShadowedModelLighting(input.world_position, normal, plane_normal, far_visibility);
         }
 
+#ifdef RN_LOCAL_SHADOWS
+        // Source adds the flashlight in its own pass over the albedo.
+        bool const flashlight = (g_flashlight_flags & 1) != 0 && !s_reflection_hit;
+        [branch] if (flashlight && !phong)
+        {
+            float3 unused = 0;
+            lighting += EvaluateFlashlight(input.world_position, plane_normal, normal, false, 0, 1, unused);
+        }
+#endif
         [branch]
         if (phong || pixel_model_lighting
             || ((input.lighting_kind == 0 || (input.lighting_kind == 1 && use_bump)) && g_dynamic_light_count != 0))
@@ -661,6 +671,10 @@ float4 ShadeSurface(PSInput input, bool translucent_pass, bool front_face)
             }
 
             float3 specular = 0.0f;
+#ifdef RN_LOCAL_SHADOWS
+            [branch] if (flashlight && phong)
+                lighting += EvaluateFlashlight(input.world_position, plane_normal, normal, true, reflection, exponent, specular);
+#endif
             if (!s_reflection_hit)
             {
                 lighting += EvaluateDynamicLights(input.world_position, normal, reflection, input.lighting_kind,

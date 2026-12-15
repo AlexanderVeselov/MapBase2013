@@ -2,6 +2,7 @@
 
 #include "../render_backend.h"
 #include "../render_scene.h"
+#include "../render_next.h"
 #include "mathlib/vmatrix.h"
 
 #include <array>
@@ -40,6 +41,8 @@ struct RenderTaskContext
     // r_rendernext_rt_reflections: RayTracingTask traces mirror rays; the opaque pass reads their radiance.
     bool rt_reflections = false;
     gpu::ImagePtr rt_reflection;
+    // The player's flashlight while it is on, for its shadow map.
+    RenderNextFlashlight const* flashlight = nullptr;
 };
 
 class RenderTask

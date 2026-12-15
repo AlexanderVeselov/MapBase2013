@@ -148,6 +148,7 @@ void DrawSceneTask::UpdateSceneBindings(gpu::BufferPtr const& camera_buffer, Ren
     descriptor_set_->BindBuffer(*scene.light_grid, 14);
     descriptor_set_->BindBuffer(*scene.local_bindings.GpuBuffer(), 15);
     descriptor_set_->BindImage(*(scene.local_atlas ? scene.local_atlas : scene.fallback_shadowmap_texture), 4, 3);
+    descriptor_set_->BindImage(*(scene.flashlight_depth ? scene.flashlight_depth : scene.fallback_shadowmap_texture), 6, 3);
     descriptor_set_->BindImageArray(image_descriptors, 0, 1);
     descriptor_set_->BindSampler(*texture_sampler_, 0, 2);
     texture_manager.BindMaterialSamplers(*descriptor_set_);

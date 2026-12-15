@@ -592,6 +592,36 @@ void SelectLocalLights(RenderTaskContext& context, LocalSelection& out)
         scene.shadow_matrices.MarkDirtyRange(RenderScene::kMaxShadowmaps, slot - RenderScene::kMaxShadowmaps);
 }
 
+// The flashlight's perspective in the convention of MakeTile, with its own
+// horizontal and vertical extents. fade_start holds the near plane.
+LocalTile UpdateFlashlightMatrix(RenderScene& scene, RenderNextFlashlight const& light)
+{
+    Vector origin(light.origin[0], light.origin[1], light.origin[2]);
+    Vector forward(light.forward[0], light.forward[1], light.forward[2]);
+    Vector right(light.right[0], light.right[1], light.right[2]);
+    Vector up(light.up[0], light.up[1], light.up[2]);
+    float const near_z = (std::max)(light.near_z, .5f);
+    float const far_z = (std::max)(light.far_z, near_z + 1.f);
+    float const a = far_z / (far_z - near_z);
+    float const size = float(RenderScene::kFlashlightResolution);
+    auto& dst = scene.shadow_matrices.Data()[scene.flashlight_slot];
+    dst = MakeIdentityShadowMatrix();
+    Vector rows[] = {right / light.tan_half_fov[0], up / light.tan_half_fov[1], forward * a, forward};
+    for (int j = 0; j < 4; ++j)
+    {
+        for (int i = 0; i < 3; ++i) dst.m[i][j] = rows[j][i];
+        dst.m[3][j] = -DotProduct(rows[j], origin);
+    }
+    dst.m[3][2] -= near_z * a;
+    float const tangent = (std::max)(light.tan_half_fov[0], light.tan_half_fov[1]);
+    dst.split = far_z;
+    dst.fade_start = near_z;
+    dst.texel_size = 2.f * tangent / size;
+    dst.inv_resolution = 1.f / size;
+    scene.shadow_matrices.MarkDirtyRange(scene.flashlight_slot, 1);
+    return {origin, forward, right, up, tangent, far_z};
+}
+
 // Fixed light basis and depth interval. Translating the view can only move
 // the XY projection by integral shadow texels, even with temporal jitter.
 void UpdateCascades(RenderTaskContext& context)
@@ -682,7 +712,8 @@ void RenderShadowmapsTask::Execute(RenderTaskContext& context)
 {
     bool const sun = context.shadowmaps_enabled && !context.rt_sun_shadows;
     bool const local = bool(context.scene.local_atlas);
-    if (!sun && !local)
+    bool const flashlight = context.flashlight && context.flashlight->shadows && context.scene.flashlight_depth;
+    if (!sun && !local && !flashlight)
     {
         return;
     }
@@ -697,6 +728,8 @@ void RenderShadowmapsTask::Execute(RenderTaskContext& context)
     LocalSelection selection;
     if (local) SelectLocalLights(context, selection);
     if (sun) UpdateCascades(context);
+    LocalTile flashlight_tile{};
+    if (flashlight) flashlight_tile = UpdateFlashlightMatrix(context.scene, *context.flashlight);
     context.scene.shadow_matrices.Sync(context.backend.device, *context.backend.cmd_buffer);
     context.backend.cmd_buffer->BindPipeline(pipeline_);
     context.backend.cmd_buffer->BindDescriptorSet(descriptor_set_);
@@ -775,8 +808,18 @@ void RenderShadowmapsTask::Execute(RenderTaskContext& context)
             TransitionRenderImage(context.backend, image, gpu::ImageLayout::kShaderRead);
         }
     }
+    if (flashlight)
+    {
+        // Source's flashlight depth pass: everything opaque, the world included.
+        auto const& image = context.scene.flashlight_depth;
+        viewport(0, 0, RenderScene::kFlashlightResolution);
+        target(image);
+        draw(context.scene.flashlight_slot, &flashlight_tile, 0, context.scene.instances.Size());
+        TransitionRenderImage(context.backend, image, gpu::ImageLayout::kShaderRead);
+    }
     if (local)
     {
+        local_draws = 0;
         auto& scene = context.scene;
         auto const& image = scene.local_atlas;
         auto const& cached = scene.local_static_atlas;

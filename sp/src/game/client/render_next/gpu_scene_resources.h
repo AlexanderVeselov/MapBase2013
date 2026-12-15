@@ -26,4 +26,6 @@ void SyncRenderSceneToGpu(gpu::DevicePtr const& device, gpu::CommandBuffer& cmd_
 
 void ConfigureShadowmaps(gpu::DevicePtr const& device, gpu::CommandBuffer& cmd_buffer,
     std::unordered_map<gpu::Image*, gpu::ImageLayout>& image_layouts, RenderScene& scene, bool enabled, bool local);
+// The flashlight's shadow map, created on first use. True if it was created.
+bool EnsureFlashlightShadowmap(gpu::DevicePtr const& device, RenderScene& scene);
 
