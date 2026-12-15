@@ -1251,6 +1251,8 @@ void CClient_Precipitation::DispatchOuterParticlePrecip( C_BasePlayer *pPlayer, 
 	Vector vPlayerPos = pPlayer->EyePosition();
 
 	m_pParticlePrecipOuter = ParticleProp()->Create( m_pParticleOuterDef, PATTACH_ABSORIGIN_FOLLOW );
+	if ( !m_pParticlePrecipOuter )
+		return;
 	m_pParticlePrecipOuter->SetControlPointEntity( 2, pPlayer );
 	m_pParticlePrecipOuter->SetControlPoint( 1,  vPlayerPos + Vector (0, 0, 180 ) );
 	m_pParticlePrecipOuter->SetControlPoint( 3, vDensity );
@@ -1277,20 +1279,30 @@ void CClient_Precipitation::DispatchInnerParticlePrecip( C_BasePlayer *pPlayer, 
 	if (!(m_spawnflags & SF_PRECIP_PARTICLE_NO_OUTER))
 #endif
 	{
+		// Create returns NULL when the mod does not define the precipitation's particle system.
 		m_pParticlePrecipOuter = ParticleProp()->Create( m_pParticleOuterDef, PATTACH_ABSORIGIN_FOLLOW );
-		m_pParticlePrecipOuter->SetControlPointEntity( 2, pPlayer );
-		m_pParticlePrecipOuter->SetControlPoint( 1, vOffsetPos );
-		m_pParticlePrecipOuter->SetControlPoint( 3, vDensity );
+		if ( m_pParticlePrecipOuter )
+		{
+			m_pParticlePrecipOuter->SetControlPointEntity( 2, pPlayer );
+			m_pParticlePrecipOuter->SetControlPoint( 1, vOffsetPos );
+			m_pParticlePrecipOuter->SetControlPoint( 3, vDensity );
+		}
 	}
 
 	m_pParticlePrecipInnerNear = ParticleProp()->Create( m_pParticleInnerNearDef, PATTACH_ABSORIGIN_FOLLOW );
 	m_pParticlePrecipInnerFar = ParticleProp()->Create( m_pParticleInnerFarDef, PATTACH_ABSORIGIN_FOLLOW );
-	m_pParticlePrecipInnerNear->SetControlPointEntity( 2, pPlayer );
-	m_pParticlePrecipInnerFar->SetControlPointEntity( 2, pPlayer );
-	m_pParticlePrecipInnerNear->SetControlPoint( 1,  vOffsetPosNear );
-	m_pParticlePrecipInnerFar->SetControlPoint( 1,  vOffsetPosFar );
-	m_pParticlePrecipInnerNear->SetControlPoint( 3, vDensity );
-	m_pParticlePrecipInnerFar->SetControlPoint( 3, vDensity );
+	if ( m_pParticlePrecipInnerNear )
+	{
+		m_pParticlePrecipInnerNear->SetControlPointEntity( 2, pPlayer );
+		m_pParticlePrecipInnerNear->SetControlPoint( 1,  vOffsetPosNear );
+		m_pParticlePrecipInnerNear->SetControlPoint( 3, vDensity );
+	}
+	if ( m_pParticlePrecipInnerFar )
+	{
+		m_pParticlePrecipInnerFar->SetControlPointEntity( 2, pPlayer );
+		m_pParticlePrecipInnerFar->SetControlPoint( 1,  vOffsetPosFar );
+		m_pParticlePrecipInnerFar->SetControlPoint( 3, vDensity );
+	}
 }
 
 void CClient_Precipitation::CreateRainOrSnowParticle( Vector vSpawnPosition, Vector vVelocity )
