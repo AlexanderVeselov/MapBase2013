@@ -320,24 +320,21 @@ void DrawSceneTask::Execute(RenderTaskContext& context)
     draws_.Bind(*descriptor_set_, bound_ids_);
     commands.SetVertexBuffer(vertex_buffer, sizeof(Vertex));
     commands.SetIndexBuffer(index_buffer);
-    uint32_t bound_variant = UINT32_MAX;
-    uint32_t constants[1] = {};
-    for (uint32_t draw_index = 0; draw_index < draws_.DrawCount(); ++draw_index)
+    for (uint32_t first = 0; first < draws_.DrawCount();)
     {
-        uint32_t const variant = draws_[draw_index].variant;
-        if (variant != bound_variant)
+        uint32_t const variant = draws_[first].variant;
+        uint32_t const end = draws_.VariantEnd(first);
+        // DecalModulate writes the gamma-space framebuffer; every other blended draw writes linear color.
+        bool const wants_srgb = variant != kDecalModulate;
+        if (pass_type_ == PassType::kTranslucent && wants_srgb != srgb_color)
         {
-            // DecalModulate writes the gamma-space framebuffer; every other blended draw writes linear color.
-            bool const wants_srgb = variant != kDecalModulate;
-            if (pass_type_ == PassType::kTranslucent && wants_srgb != srgb_color)
-            {
-                set_render_targets(wants_srgb);
-                srgb_color = wants_srgb;
-            }
-            commands.BindPipeline(*variant_pipelines[variant]);
-            commands.BindDescriptorSet(descriptor_set_);
-            bound_variant = variant;
+            set_render_targets(wants_srgb);
+            srgb_color = wants_srgb;
         }
-        draws_.Record(commands, draw_index, constants, 1);
+        auto const& pipeline = *variant_pipelines[variant];
+        commands.BindPipeline(pipeline);
+        commands.BindDescriptorSet(descriptor_set_);
+        draws_.RecordRange(context.backend, pipeline, descriptor_set_, first, end);
+        first = end;
     }
 }

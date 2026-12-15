@@ -210,7 +210,7 @@ public:
 
     bool DrawsEntity(IClientRenderable const* renderable) const override
     {
-        return engine_adapter_.renderable_entity_adapter_.DrawsEntity(renderable);
+        return engine_adapter_.DrawsEntity(renderable);
     }
     void ReloadPipelines() override;
     void PresentDebugView() override;

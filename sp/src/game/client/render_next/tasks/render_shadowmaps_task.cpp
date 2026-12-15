@@ -865,9 +865,9 @@ void RenderShadowmapsTask::Execute(RenderTaskContext& context)
 
     auto record = [&](TargetDraws const& target_draws)
     {
-        uint32_t constants[] = {0, target_draws.matrix};
-        for (uint32_t draw_index = target_draws.first; draw_index < target_draws.end; ++draw_index)
-            draws_.Record(commands, draw_index, constants, 2);
+        // The first root word varies per draw. The second is shared by this cascade or tile.
+        commands.SetRootConstants(&target_draws.matrix, sizeof(uint32_t), sizeof(uint32_t));
+        draws_.RecordRange(context.backend, pipeline_, descriptor_set_, target_draws.first, target_draws.end);
         return target_draws.end - target_draws.first;
     };
     auto target = [&](gpu::ImagePtr const& image)

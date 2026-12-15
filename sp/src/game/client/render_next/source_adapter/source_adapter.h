@@ -26,6 +26,15 @@ public:
         std::unordered_map<gpu::Image*, gpu::ImageLayout>& image_layouts, SourceTextureManager& texture_manager,
         SourceMaterialManager& material_manager) override;
 
+    bool DrawsEntity(IClientRenderable const* renderable) const
+    {
+        // The prop cache already tracks membership in the current view.
+        auto const it = build_cache_.props.find(renderable);
+        if (it != build_cache_.props.end())
+            return it->second.last_seen != 0;
+        return renderable_entity_adapter_.DrawsEntity(renderable);
+    }
+
     SourceRenderableEntityAdapter renderable_entity_adapter_;
     SourceLightAdapter light_adapter_;
     SourceModelManager model_manager_;

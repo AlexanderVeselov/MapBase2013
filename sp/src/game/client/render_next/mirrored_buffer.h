@@ -5,6 +5,7 @@
 #include "gpu_device.hpp"
 
 #include <algorithm>
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -20,9 +21,10 @@ public:
         uint32_t count = 0;
     };
 
-    explicit MirroredBuffer(gpu::BufferFlags flags = gpu::BufferFlags::kNone)
-        : flags_(flags)
+    explicit MirroredBuffer(gpu::BufferFlags flags = gpu::BufferFlags::kNone, uint32_t growth_elements = 1)
+        : flags_(flags), growth_bytes_(uint64_t(growth_elements) * sizeof(T))
     {
+        assert(growth_elements > 0);
     }
 
     MirroredBuffer(MirroredBuffer const&) = delete;
@@ -57,12 +59,20 @@ public:
         return slice;
     }
 
+    // Keep the resident prefix. The next Append overwrites only the transient suffix.
+    void Truncate(uint32_t retained)
+    {
+        assert(retained <= Size());
+        cpu_data_.resize(retained);
+        if (dirty_)
+            dirty_count_ = dirty_offset_ < retained ? (std::min)(dirty_count_, retained - dirty_offset_) : 0;
+    }
+
     void Clear()
     {
         cpu_data_.clear();
+        ClearDirty();
         dirty_ = true;
-        dirty_offset_ = 0;
-        dirty_count_ = 0;
     }
 
     void Reset()
@@ -80,19 +90,19 @@ public:
 
         if (!gpu_buffer_)
         {
-            gpu_buffer_ = device->CreateBuffer(required_size, sizeof(T), flags_);
+            gpu_buffer_ = device->CreateBuffer(Capacity(required_size), sizeof(T), flags_);
             UploadWholeBuffer(device, cmd_buffer, required_size);
             return;
         }
 
         if (gpu_buffer_->GetSize() < required_size)
         {
-            gpu_buffer_->Resize(required_size);
+            gpu_buffer_->Resize(Capacity(required_size));
             UploadWholeBuffer(device, cmd_buffer, required_size);
             return;
         }
 
-        if (!dirty_)
+        if (!dirty_ && pages_.empty())
         {
             return;
         }
@@ -100,6 +110,10 @@ public:
         if (cpu_data_.empty())
         {
             UploadBytes(device, cmd_buffer, 0, nullptr, sizeof(T));
+        }
+        else if (!pages_.empty())
+        {
+            UploadPatches(device, cmd_buffer, required_size);
         }
         else if (dirty_count_ > 0)
         {
@@ -134,14 +148,19 @@ public:
         return cpu_data_.data();
     }
 
+    // Sparse changes to resident items must not expand the upload of the dynamic tail.
+    void MarkPatch(uint32_t index)
+    {
+        assert(index < Size());
+        uint32_t const page = index / kPageSize;
+        if (pages_.size() <= page)
+            pages_.resize(page + 1);
+        pages_[page] = true;
+    }
+
     void MarkDirtyRange(uint32_t offset, uint32_t count)
     {
         MarkDirty(offset, count);
-    }
-
-    std::vector<T> ToVector() const
-    {
-        return cpu_data_;
     }
 
     gpu::BufferPtr const& GpuBuffer() const
@@ -150,6 +169,44 @@ public:
     }
 
 private:
+    // Resize stalls the device. Round streaming buffers up on both heaps.
+    uint64_t Capacity(uint64_t bytes) const
+    {
+        return ((bytes + growth_bytes_ - 1) / growth_bytes_) * growth_bytes_;
+    }
+
+    void UploadPatches(gpu::DevicePtr const& device, gpu::CommandBuffer& commands, uint64_t bytes)
+    {
+        // All copies are recorded before submission. Give each run its own staging range.
+        EnsureStagingBuffer(device, bytes);
+        auto* mapped = static_cast<T*>(staging_buffer_->Map());
+        auto upload = [&](uint32_t first, uint32_t end)
+        {
+            uint64_t const offset = uint64_t(first) * sizeof(T);
+            uint64_t const size = uint64_t(end - first) * sizeof(T);
+            std::memcpy(mapped + first, Data() + first, size_t(size));
+            commands.CopyBuffer(staging_buffer_, offset, gpu_buffer_, offset, size);
+        };
+        uint32_t const limit = Size();
+        for (uint32_t i = 0; i < pages_.size() && i * kPageSize < limit;)
+        {
+            uint32_t const first = i++;
+            if (!pages_[first])
+                continue;
+            while (i < pages_.size() && pages_[i])
+                ++i;
+            uint32_t const begin = first * kPageSize;
+            uint32_t const end = (std::min)(i * kPageSize, limit);
+            if (!dirty_count_ || begin >= dirty_offset_ + dirty_count_ || end <= dirty_offset_)
+                upload(begin, end);
+            else
+                MarkDirty(begin, end - begin);
+        }
+        if (dirty_count_)
+            upload(dirty_offset_, dirty_offset_ + dirty_count_);
+        staging_buffer_->Unmap();
+    }
+
     void UploadWholeBuffer(gpu::DevicePtr const& device, gpu::CommandBuffer& cmd_buffer, uint64_t required_size)
     {
         if (cpu_data_.empty())
@@ -185,13 +242,13 @@ private:
     {
         if (!staging_buffer_)
         {
-            staging_buffer_ = device->CreateBuffer(required_size, sizeof(T), gpu::BufferFlags::kCpuAccess);
+            staging_buffer_ = device->CreateBuffer(Capacity(required_size), sizeof(T), gpu::BufferFlags::kCpuAccess);
             return;
         }
 
         if (staging_buffer_->GetSize() < required_size)
         {
-            staging_buffer_->Resize(required_size);
+            staging_buffer_->Resize(Capacity(required_size));
         }
     }
 
@@ -217,6 +274,7 @@ private:
 
     void ClearDirty()
     {
+        pages_.clear();
         dirty_ = false;
         dirty_offset_ = 0;
         dirty_count_ = 0;
@@ -224,9 +282,12 @@ private:
 
 private:
     gpu::BufferFlags flags_;
+    uint64_t growth_bytes_;
     std::vector<T> cpu_data_;
     gpu::BufferPtr gpu_buffer_;
     gpu::BufferPtr staging_buffer_;
+    static constexpr uint32_t kPageSize = 256;
+    std::vector<uint8_t> pages_;
     bool dirty_ = false;
     uint32_t dirty_offset_ = 0;
     uint32_t dirty_count_ = 0;

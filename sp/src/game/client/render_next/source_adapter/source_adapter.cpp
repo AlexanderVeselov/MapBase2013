@@ -2,6 +2,7 @@
 #include "source_adapter.h"
 
 #include "../bsp_loader.h"
+#include "bspfile.h"
 #include "engine/ivmodelinfo.h"
 #include "materialsystem/imaterial.h"
 #include "materialsystem/imaterialsystemhardwareconfig.h"
@@ -150,8 +151,20 @@ void SourceAdapter::BuildWorldScene(char const* level_name, RenderScene& out_sce
     for (auto const& light : out_scene.lightmap_atlas.local_sources)
         out_scene.local_ids.emplace(std::make_tuple(light.origin.x, light.origin.y, light.origin.z, int(light.type)), light.id);
 
-    build_cache_.static_transforms = out_scene.transforms.ToVector();
-    build_cache_.static_instances = out_scene.instances.ToVector();
+    // Source animates standard light styles even on maps with no lights using them.
+    // Only the styles of BSP world lights can affect the cached prop lighting.
+    std::array<bool, MAX_LIGHTSTYLES> used_styles = {};
+    auto const& lights = GetSourceWorldLights();
+    for (auto const& light : lights)
+        if (light.style >= 0 && light.style < MAX_LIGHTSTYLES)
+            used_styles[light.style] = true;
+    for (int i = 0; i < MAX_LIGHTSTYLES; ++i)
+        if (used_styles[i] || lights.empty())
+            build_cache_.prop_light_styles.push_back(i);
+
+    build_cache_.static_transform_count = out_scene.transforms.Size();
+    out_scene.prev_transforms.Append(out_scene.transforms.Data(), out_scene.transforms.Data() + out_scene.transforms.Size());
+    out_scene.static_instance_count = out_scene.world_instance_count;
 }
 
 void SourceAdapter::UpdateRenderableEntities(RenderScene& scene, CClientRenderablesList const* renderables,

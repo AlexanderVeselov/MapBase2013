@@ -573,12 +573,11 @@ bool SourceModelManager::AppendInstanceRanges(std::vector<ModelMeshRange> const&
             groups.clear();
     }
     size_t group_index = 0;
-    // Maps without baked prop lighting (LVLFLAGS_BAKED_STATIC_PROP_LIGHTING_*) light static props
-    // from the lighting cache at the lighting origin, like dynamic models. The cube is refreshed
-    // every frame (SourceRenderableEntityAdapter) so switchable light styles are followed.
-    bool const ambient_lit = lighting_origin && (!prop || groups.empty());
-    uint32_t ambient_cube_offset = ambient_lit ? AppendAmbientCube(*lighting_origin, cached_instances.front().ambient_boost, io_scene)
-        : RenderInstance::kInvalidAmbientCubeOffset;
+    // Static props get their lighting block on first visibility. Until then the
+    // shadow shader only needs to recognize an ambient-lit model by its offset.
+    uint32_t ambient_cube_offset = RenderInstance::kInvalidAmbientCubeOffset;
+    if (lighting_origin && (!prop || groups.empty()))
+        ambient_cube_offset = prop ? 0u : AppendAmbientCube(*lighting_origin, cached_instances.front().ambient_boost, io_scene);
 
     bool appended = false;
     for (ModelMeshRange const& range : cached_instances)

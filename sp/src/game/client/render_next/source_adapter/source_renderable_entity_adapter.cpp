@@ -70,15 +70,12 @@ void SourceRenderableEntityAdapter::UpdateRenderableEntities(RenderScene& scene,
 {
     drawn_entities_.clear();
     scene.motion_history.BeginFrame();
-    scene.prev_transforms.Clear();
+    scene.prev_transforms.Truncate(build_cache.static_transform_count);
     scene.prev_bones.Clear();
-    scene.transforms.Clear();
-    scene.transforms.Append(build_cache.static_transforms);
+    scene.transforms.Truncate(build_cache.static_transform_count);
     scene.bones.Clear();
-    scene.ambient_cubes.Clear();
-    scene.instances.Clear();
-    scene.instances.Append(build_cache.static_instances);
-    scene.static_instance_count = scene.instances.Size();
+    scene.ambient_cubes.Truncate(build_cache.static_lighting_count);
+    scene.instances.Truncate(scene.static_instance_count);
     scene.static_casters.resize(scene.static_instance_count);
 
     auto bind_reflections = [&](uint32_t first_instance, Vector const& lighting_origin)
@@ -138,9 +135,6 @@ void SourceRenderableEntityAdapter::UpdateRenderableEntities(RenderScene& scene,
                 if (no_shadow && (scene.materials[instance.material_index].flags & Material::kGrate))
                     grate = true;
             }
-            if (grate)
-                for (uint32_t i = first; i < scene.instances.Size(); ++i)
-                    build_cache.disabled_grate_instances.push_back(i);
             bool ambient_lit = first < scene.instances.Size()
                 && scene.instances[first].ambient_cube_offset != RenderInstance::kInvalidAmbientCubeOffset;
             Vector bounds_min, bounds_max;
@@ -166,10 +160,15 @@ void SourceRenderableEntityAdapter::UpdateRenderableEntities(RenderScene& scene,
             studiohdr_t const* studio_hdr = modelinfo->GetStudiomodel(renderable->GetModel());
             bool const ambient_boost = studio_hdr && (studio_hdr->flags & STUDIOHDR_FLAGS_AMBIENT_BOOST);
             build_cache.props[renderable] = {first, scene.instances.Size(), lighting_origin, bounds_min, bounds_max,
-                ambient_lit, ambient_boost};
+                ambient_lit, ambient_boost, no_shadow, grate};
+            if (grate)
+                build_cache.grates.push_back(&build_cache.props[renderable]);
         }
-        build_cache.static_transforms = scene.transforms.ToVector();
-        build_cache.static_instances = scene.instances.ToVector();
+        scene.prev_transforms.Append(scene.transforms.Data() + build_cache.static_transform_count,
+            scene.transforms.Data() + scene.transforms.Size());
+        build_cache.static_transform_count = scene.transforms.Size();
+        for (uint32_t i = scene.world_instance_count; i < scene.instances.Size(); ++i)
+            build_cache.baked_color_offsets.push_back(scene.instances[i].static_color_offset);
         scene.static_instance_count = scene.instances.Size();
         scene.static_order_count = UINT32_MAX;
         DevMsg("RenderNext: %u/%u static props, %u VHV, %u vertex colors.\n",
@@ -177,8 +176,33 @@ void SourceRenderableEntityAdapter::UpdateRenderableEntities(RenderScene& scene,
         build_cache.pending_props.clear();
     }
 
-    // The world and static props only move relative to the camera.
-    scene.prev_transforms.Append(build_cache.static_transforms);
+    using PropRange = SourceSceneBuildCache::PropRange;
+    ++build_cache.frame;
+    bool const shadows = scene.local_atlas || !scene.shadowmap_textures.empty();
+    bool const grate_shadows = shadows && r_dynamic_shadows_grates.GetBool();
+    auto update_prop = [&](PropRange const& range, bool visible, float opacity)
+    {
+        bool const caster = !range.no_shadow || (range.grate && grate_shadows);
+        uint32_t const visibility = visible
+            ? (caster ? RenderInstance::kVisible : RenderInstance::kColorOnly)
+            : (caster ? RenderInstance::kShadowOnly : RenderInstance::kHidden);
+        bool const use_cache = visible && (range.ambient_lit || shadows);
+        uint32_t const cube = use_cache ? range.lighting_offset
+            : (range.ambient_lit ? 0u : RenderInstance::kInvalidAmbientCubeOffset);
+        for (uint32_t i = range.first; i < range.end; ++i)
+        {
+            auto& instance = scene.instances.Data()[i];
+            uint32_t const baked = use_cache ? UINT32_MAX : build_cache.baked_color_offsets[i - scene.world_instance_count];
+            if (instance.is_visible == visibility && instance.color[3] == opacity
+                && instance.ambient_cube_offset == cube && instance.static_color_offset == baked)
+                continue;
+            instance.is_visible = visibility;
+            instance.color[3] = opacity;
+            instance.ambient_cube_offset = cube;
+            instance.static_color_offset = baked;
+            scene.instances.MarkPatch(i);
+        }
+    };
 
     // Follow Source's visibility list, including static props moved into the translucent
     // group by distance fading. Never suppress the native draw for an unhandled prop.
@@ -188,7 +212,7 @@ void SourceRenderableEntityAdapter::UpdateRenderableEntities(RenderScene& scene,
         // mode; rebuild it (engine samples plus traces) only then.
         uint64_t lighting_signature = 14695981039346656037ull;
         auto hash = [&](uint32_t value) { lighting_signature = (lighting_signature ^ value) * 1099511628211ull; };
-        for (int style = 0; style < MAX_LIGHTSTYLES; ++style)
+        for (int style : build_cache.prop_light_styles)
         {
             float value = engine->LightStyleValue(style);
             uint32_t bits;
@@ -199,6 +223,15 @@ void SourceRenderableEntityAdapter::UpdateRenderableEntities(RenderScene& scene,
         hash(scene.local_atlas ? 1u : 0u);
         dlight_t* active_dlights[MAX_DLIGHTS];
         bool const dynamic_lights = effects && effects->CL_GetActiveDLights(active_dlights) != 0;
+
+        // Static lighting blocks have variable length. Repack lazily on a light change,
+        // keeping all offsets stable as props enter and leave the view in between.
+        if (dynamic_lights || build_cache.lighting_signature != lighting_signature || !build_cache.lighting_generation)
+        {
+            scene.ambient_cubes.Clear();
+            ++build_cache.lighting_generation;
+            build_cache.lighting_signature = dynamic_lights ? 0 : lighting_signature;
+        }
 
         static ConVarRef draw_props("r_drawstaticprops", true);
         bool draw = !draw_props.IsValid() || draw_props.GetBool();
@@ -211,50 +244,26 @@ void SourceRenderableEntityAdapter::UpdateRenderableEntities(RenderScene& scene,
                 if (it == build_cache.props.end())
                     continue;
                 float opacity = renderable->GetFxBlend() / 255.0f;
-                uint32_t ambient_cube_offset = RenderInstance::kInvalidAmbientCubeOffset;
-                SourceSceneBuildCache::PropRange& range = it->second;
-                // VHV contains inseparable baked sun. Use Source's light cache
-                // while CSM is active and restore VHV on the next static frame.
-                bool const use_cache = range.ambient_lit || scene.local_atlas || !scene.shadowmap_textures.empty();
-                if (use_cache && opacity > 0.0f && draw)
+                PropRange& range = it->second;
+                if (!range.last_seen)
+                    build_cache.active_props.push_back(&range);
+                range.last_seen = build_cache.frame;
+                bool const visible = draw && opacity > 0.0f;
+                if (visible && (range.ambient_lit || shadows)
+                    && range.lighting_generation != build_cache.lighting_generation)
                 {
-                    ambient_cube_offset = scene.ambient_cubes.Size();
-                    if (!dynamic_lights && range.lighting_signature == lighting_signature && !range.lighting.empty())
-                    {
-                        for (AmbientCubeColorData const& data : range.lighting)
-                            scene.ambient_cubes.Append(data);
-                    }
+                    if (!range.base_lighting.valid)
+                        ComputeStaticPropBaseLighting(range.lighting_origin, range.bounds_min, range.bounds_max,
+                            range.base_lighting);
+                    range.lighting_offset = scene.ambient_cubes.Size();
+                    if (range.base_lighting.valid)
+                        AppendStaticPropLighting(range.lighting_origin, range.base_lighting, range.ambient_boost,
+                            dynamic_lights, scene);
                     else
-                    {
-                        // CreateStaticLightingCache + ComputeStaticLightingForCacheEntry run once, on
-                        // the first draw as in the engine; light styles are added on top each time.
-                        if (!range.base_lighting.valid)
-                            ComputeStaticPropBaseLighting(range.lighting_origin, range.bounds_min, range.bounds_max,
-                                range.base_lighting);
-                        if (range.base_lighting.valid)
-                            AppendStaticPropLighting(range.lighting_origin, range.base_lighting, range.ambient_boost,
-                                dynamic_lights, scene);
-                        else
-                            AppendAmbientCube(range.lighting_origin, range.ambient_boost, scene);
-                        range.lighting.assign(scene.ambient_cubes.Data() + ambient_cube_offset,
-                            scene.ambient_cubes.Data() + scene.ambient_cubes.Size());
-                        range.lighting_signature = dynamic_lights ? 0 : lighting_signature;
-                    }
+                        AppendAmbientCube(range.lighting_origin, range.ambient_boost, scene);
+                    range.lighting_generation = build_cache.lighting_generation;
                 }
-                for (uint32_t i = it->second.first; i < it->second.end; ++i)
-                {
-                    RenderInstance& instance = scene.instances.Data()[i];
-                    if (use_cache)
-                    {
-                        instance.ambient_cube_offset = ambient_cube_offset;
-                        instance.static_color_offset = UINT32_MAX;
-                    }
-                    if (opacity > 0.0f && draw)
-                        instance.is_visible = build_cache.static_instances[i].is_visible == RenderInstance::kHidden
-                            ? RenderInstance::kColorOnly : RenderInstance::kVisible;
-                    instance.color[3] = opacity;
-                }
-                drawn_entities_.insert(renderable);
+                update_prop(range, visible, opacity);
             }
         };
         for (int group = RENDER_GROUP_OPAQUE_STATIC_HUGE; group <= RENDER_GROUP_OPAQUE_STATIC; group += 2)
@@ -262,16 +271,30 @@ void SourceRenderableEntityAdapter::UpdateRenderableEntities(RenderScene& scene,
         submit_group(RENDER_GROUP_TRANSLUCENT_ENTITY);
     }
 
-    // Keep the BSP policy in the cache. Only change shadow visibility for
-    // this frame, including off-screen fences that cast onto visible surfaces.
-    if ((scene.local_atlas || !scene.shadowmap_textures.empty()) && r_dynamic_shadows_grates.GetBool())
+    build_cache.static_lighting_count = scene.ambient_cubes.Size();
+
+    // Restore only props that disappeared from the Source list. Off-screen grates
+    // also need a refresh when their shadow policy changes.
+    auto& active = build_cache.active_props;
+    for (size_t i = 0; i < active.size();)
     {
-        for (uint32_t index : build_cache.disabled_grate_instances)
+        PropRange& range = *active[i];
+        if (range.last_seen == build_cache.frame)
         {
-            RenderInstance& instance = scene.instances.Data()[index];
-            instance.is_visible = instance.is_visible == RenderInstance::kColorOnly
-                ? RenderInstance::kVisible : RenderInstance::kShadowOnly;
+            ++i;
+            continue;
         }
+        update_prop(range, false, 1.f);
+        range.last_seen = 0;
+        active[i] = active.back();
+        active.pop_back();
+    }
+    if (grate_shadows != build_cache.grate_shadows && !build_cache.grates.empty())
+    {
+        for (auto* range : build_cache.grates)
+            if (!range->last_seen)
+                update_prop(*range, false, 1.f);
+        build_cache.grate_shadows = grate_shadows;
     }
 
     if (!cl_entitylist || !modelinfo)

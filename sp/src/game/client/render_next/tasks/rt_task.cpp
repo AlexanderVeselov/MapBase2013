@@ -604,18 +604,14 @@ void RayTracingTask::DrawPrepass(RenderTaskContext& context)
     prepass_draws_.Bind(*prepass_set_, bound_prepass_ids_);
     commands.SetVertexBuffer(scene.vertices.GpuBuffer(), sizeof(Vertex));
     commands.SetIndexBuffer(scene.indices.GpuBuffer());
-    uint32_t bound_variant = UINT32_MAX;
-    uint32_t constants[1] = {};
-    for (uint32_t draw_index = 0; draw_index < prepass_draws_.DrawCount(); ++draw_index)
+    for (uint32_t first = 0; first < prepass_draws_.DrawCount();)
     {
-        uint32_t const variant = prepass_draws_[draw_index].variant;
-        if (variant != bound_variant)
-        {
-            commands.BindPipeline(variant ? prepass_nocull_pipeline_ : prepass_pipeline_);
-            commands.BindDescriptorSet(prepass_set_);
-            bound_variant = variant;
-        }
-        prepass_draws_.Record(commands, draw_index, constants, 1);
+        auto const& pipeline = prepass_draws_[first].variant ? prepass_nocull_pipeline_ : prepass_pipeline_;
+        uint32_t const end = prepass_draws_.VariantEnd(first);
+        commands.BindPipeline(pipeline);
+        commands.BindDescriptorSet(prepass_set_);
+        prepass_draws_.RecordRange(context.backend, pipeline, prepass_set_, first, end);
+        first = end;
     }
 }
 

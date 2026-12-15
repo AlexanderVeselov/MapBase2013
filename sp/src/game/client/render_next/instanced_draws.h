@@ -1,6 +1,6 @@
 #pragma once
 
-#include "render_scene.h"
+#include "render_backend.h"
 
 #include <algorithm>
 #include <numeric>
@@ -10,11 +10,13 @@
 // scene instance from the pass's id buffer at first_id + SV_InstanceID (g_draw_instance_ids, t16).
 struct InstancedDraw
 {
-    uint32_t index_count = 0;
-    uint32_t index_offset = 0;
-    int32_t vertex_offset = 0;
-    uint32_t first_id = 0;
-    uint32_t instance_count = 0;
+    // ExecuteIndirect reads one root constant followed by D3D12_DRAW_INDEXED_ARGUMENTS.
+    uint32_t first_id;
+    uint32_t index_count;
+    uint32_t instance_count;
+    uint32_t index_offset;
+    int32_t vertex_offset;
+    uint32_t first_instance;
     uint32_t variant = 0;  // the pass's pipeline for this draw
 };
 
@@ -84,8 +86,8 @@ public:
                 return;
             }
         }
-        draws_.push_back({index_count, instance.index_offset, static_cast<int32_t>(instance.vertex_offset),
-            ids_.Size(), 1, variant});
+        draws_.push_back({ids_.Size(), index_count, 1, instance.index_offset,
+            static_cast<int32_t>(instance.vertex_offset), 0, variant});
         split_ = false;
         ids_.Append(instance_index);
     }
@@ -98,8 +100,17 @@ public:
     uint32_t DrawCount() const { return static_cast<uint32_t>(draws_.size()); }
     InstancedDraw const& operator[](size_t index) const { return draws_[index]; }
 
-    // Uploads the ids. Call once per frame, before the pass records its draws.
-    void Sync(gpu::DevicePtr const& device, gpu::CommandBuffer& cmd_buffer) { ids_.Sync(device, cmd_buffer); }
+    // Preserve pass order, including sorted translucency. Never group across targets.
+    uint32_t VariantEnd(uint32_t first) const
+    {
+        uint32_t end = first + 1;
+        while (end < DrawCount() && draws_[end].variant == draws_[first].variant)
+            ++end;
+        return end;
+    }
+
+    // Upload once per pass before recording any of its ranges.
+    void Sync(gpu::DevicePtr const& device, gpu::CommandBuffer& commands);
 
     gpu::BufferPtr const& Buffer() const { return ids_.GpuBuffer(); }
 
@@ -113,17 +124,16 @@ public:
         }
     }
 
-    // Records one draw. root_constants[0] is replaced with the draw's first id.
-    void Record(gpu::CommandBuffer& commands, size_t draw_index, uint32_t* root_constants, size_t constant_count) const
-    {
-        InstancedDraw const& draw = draws_[draw_index];
-        root_constants[0] = draw.first_id;
-        commands.SetRootConstants(root_constants, constant_count * sizeof(uint32_t));
-        commands.DrawIndexed(draw.index_count, draw.instance_count, draw.index_offset, draw.vertex_offset, 0);
-    }
+    // The caller has bound the pipeline, descriptor set and any per-target constants.
+    void RecordRange(RenderBackendContext& backend, gpu::GraphicsPipelinePtr const& pipeline,
+        gpu::DescriptorSetPtr const& descriptors, uint32_t first, uint32_t end);
 
 private:
-    MirroredBuffer<uint32_t> ids_{gpu::BufferFlags::kShaderResource};
+    struct Signature;
+    std::vector<std::shared_ptr<Signature>> signatures_;
+    gpu::BufferPtr arguments_;
+    bool indirect_ = false;
+    MirroredBuffer<uint32_t> ids_{gpu::BufferFlags::kShaderResource, 1024};
     std::vector<InstancedDraw> draws_;
     bool split_ = false;
 };

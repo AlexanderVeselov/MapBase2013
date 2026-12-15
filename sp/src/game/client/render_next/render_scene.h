@@ -183,15 +183,15 @@ struct RenderScene
     // Also read by the ray traced sun shadows for the texture coordinates of alpha-tested hits.
     MirroredBuffer<Vertex> vertices{gpu::BufferFlags::kShaderResource};
     MirroredBuffer<uint32_t> indices{gpu::BufferFlags::kShaderResource};
-    MirroredBuffer<SceneTransform> transforms{gpu::BufferFlags::kShaderResource};
-    MirroredBuffer<SceneTransform> prev_transforms{gpu::BufferFlags::kShaderResource};
+    MirroredBuffer<SceneTransform> transforms{gpu::BufferFlags::kShaderResource, 512};
+    MirroredBuffer<SceneTransform> prev_transforms{gpu::BufferFlags::kShaderResource, 512};
     unsigned vhv_count = 0;
     uint32_t coverage_samples = 1;
     MirroredBuffer<uint32_t> static_colors{gpu::BufferFlags::kShaderResource};
     MirroredBuffer<SceneBoneMatrix> bones{gpu::BufferFlags::kShaderResource};
     MirroredBuffer<SceneBoneMatrix> prev_bones{gpu::BufferFlags::kShaderResource};
     MotionHistory<SceneTransform, SceneBoneMatrix> motion_history;
-    MirroredBuffer<AmbientCubeColorData> ambient_cubes{gpu::BufferFlags::kShaderResource};
+    MirroredBuffer<AmbientCubeColorData> ambient_cubes{gpu::BufferFlags::kShaderResource, 512};
     MirroredBuffer<SceneLight> lights{gpu::BufferFlags::kShaderResource};
     // ShadowMatrix[0..3] are sun cascades. The remaining slots describe the
     // projections of the resident local lights, six per cube, which point at
@@ -236,7 +236,7 @@ struct RenderScene
     uint32_t flashlight_slot = 0;    // its matrix, after the CSM and local slots
     bool has_light_grid = false;
     MirroredBuffer<ShadowMatrix> shadow_matrices{gpu::BufferFlags::kShaderResource};
-    MirroredBuffer<RenderInstance> instances{gpu::BufferFlags::kShaderResource};
+    MirroredBuffer<RenderInstance> instances{gpu::BufferFlags::kShaderResource, 512};
     MirroredBuffer<Material> materials{gpu::BufferFlags::kShaderResource};
     LightmapAtlas lightmap_atlas;
     MirroredBuffer<FaceLightmap> face_lightmaps{gpu::BufferFlags::kShaderResource};
