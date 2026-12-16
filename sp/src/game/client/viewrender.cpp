@@ -162,11 +162,11 @@ static ConVar r_WaterDrawRefraction( "r_WaterDrawRefraction", "1", 0, "Enable wa
 static ConVar r_WaterDrawReflection( "r_WaterDrawReflection", "1", 0, "Enable water reflection" );
 #ifdef SOURCE_SDK_RENDER_NEXT
 static ConVar r_rendernext_water_occlusion( "r_rendernext_water_occlusion", "1", 0,
-	"Skip the water reflection and refraction views while no pixel of the water surface passed the depth test in the previous frame" );
+	"Skip the water reflection view while no pixel of the water surface passed the depth test in the previous frame" );
 
 // Source decides that water is visible from the PVS, so it renders the reflection and refraction
 // of water that walls hide. With RenderNext's depth in place, the main view's water surface draw
-// is counted by an occlusion query, and the next frame skips both views when it drew no pixels.
+// is counted by an occlusion query, and the next frame skips the reflection when it drew no pixels.
 // Water that comes into view shows the last reflection for one frame.
 class CRenderNextWaterOcclusion
 {
@@ -2827,15 +2827,15 @@ void CViewRender::DrawWorldAndEntities( bool bDrawSkybox, const CViewSetup &view
 	DetermineWaterRenderInfo( fogVolumeInfo, info );
 #ifdef SOURCE_SDK_RENDER_NEXT
 	// The query measures the main view only; monitors and fake world portals keep Source's choice.
-	if ( !info.m_bCheapWater && !fogVolumeInfo.m_bEyeInFogVolume && CurrentViewID() == VIEW_MAIN
+	// Only the reflection is skipped: _rt_WaterRefraction is also read by other Refract materials,
+	// such as translucent river displacements over the water, which would freeze without it.
+	if ( info.m_bReflect && !fogVolumeInfo.m_bEyeInFogVolume && CurrentViewID() == VIEW_MAIN
 		&& GetRenderNext() && g_RenderNextWaterOcclusion.IsHidden() )
 	{
-		// The same water info Source uses for water out of the cheap water LOD range.
-		info.m_bCheapWater = true;
+		// The same water info Source uses with r_WaterDrawReflection 0.
 		info.m_bReflect = false;
 		info.m_bReflectEntities = false;
-		info.m_bRefract = false;
-		info.m_bOpaqueWater = true;
+		info.m_bCheapWater = !info.m_bRefract;
 	}
 #endif
 
