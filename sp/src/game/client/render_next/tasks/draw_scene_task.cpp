@@ -45,6 +45,12 @@ void DrawSceneTask::Initialize(gpu::DevicePtr const& device, gpu::BufferPtr cons
     shadowmap_sampler_ = device->GetSampler(shadowmap_sampler_desc);
 
     descriptor_set_ = pipelines_[0].pipeline->CreateDescriptorSet();
+    depth_descriptor_set_.reset();
+    if (pipelines_[0].depth)
+    {
+        depth_descriptor_set_ = pipelines_[0].depth->CreateDescriptorSet();
+        depth_descriptor_set_->SetSkipMissingBindings(true);
+    }
 }
 
 void DrawSceneTask::CreatePipelines(bool hdr)
@@ -60,7 +66,9 @@ void DrawSceneTask::CreatePipelines(bool hdr)
     pipeline_desc.cull_mode = gpu::CullMode::kBack;
     pipeline_desc.color_attachment_formats = {color_format, gpu::ImageFormat::kRG16_Float};
     pipeline_desc.depth_enabled = true;
-    pipeline_desc.depth_write_enabled = pass_type_ == PassType::kOpaque;
+    // The opaque pass shades only the fragments its depth prepass left in the depth buffer.
+    pipeline_desc.depth_write_enabled = false;
+    pipeline_desc.depth_func = pass_type_ == PassType::kOpaque ? gpu::DepthFunc::kLessEqual : gpu::DepthFunc::kLess;
     pipeline_desc.depth_attachment_format = gpu::ImageFormat::kR32_Typeless;
     if (pass_type_ == PassType::kTranslucent)
     {
@@ -78,6 +86,21 @@ void DrawSceneTask::CreatePipelines(bool hdr)
     gpu::GraphicsPipelineDesc nocull_desc = pipeline_desc;
     nocull_desc.cull_mode = gpu::CullMode::kNone;
     pipelines.nocull = device_->CreateGraphicsPipeline(nocull_desc);
+    if (pass_type_ == PassType::kOpaque)
+    {
+        // Per-light shading is the costliest part of the frame. Without the prepass it ran for
+        // every fragment that a nearer one later covered.
+        gpu::GraphicsPipelineDesc depth_desc = pipeline_desc;
+        depth_desc.ps_filename = "render_depth.ps";
+        depth_desc.depth_write_enabled = true;
+        depth_desc.depth_func = gpu::DepthFunc::kLess;
+        depth_desc.color_blend_attachments.resize(2);
+        depth_desc.color_blend_attachments[0].color_write_mask = gpu::kColorWriteNone;
+        depth_desc.color_blend_attachments[1].color_write_mask = gpu::kColorWriteNone;
+        pipelines.depth = device_->CreateGraphicsPipeline(depth_desc);
+        depth_desc.cull_mode = gpu::CullMode::kNone;
+        pipelines.depth_nocull = device_->CreateGraphicsPipeline(depth_desc);
+    }
     if (pass_type_ == PassType::kTranslucent)
     {
         pipeline_desc.color_blend_attachments[0].dst_color_blend_factor = gpu::BlendFactor::kOne;
@@ -130,50 +153,57 @@ void DrawSceneTask::UpdateSceneBindings(gpu::BufferPtr const& camera_buffer, Ren
         shadowmap_descriptors[shadowmap_index].image = shadowmap_image.get();
     }
 
-    descriptor_set_->Clear();
     bound_ids_ = nullptr;
-    descriptor_set_->BindBuffer(*camera_buffer, 0);
-    descriptor_set_->BindBuffer(*scene.transforms.GpuBuffer(), 1);
-    descriptor_set_->BindBuffer(*scene.instances.GpuBuffer(), 2);
-    descriptor_set_->BindBuffer(*scene.static_colors.GpuBuffer(), 3);
-    descriptor_set_->BindBuffer(*scene.bones.GpuBuffer(), 4);
-    descriptor_set_->BindBuffer(*scene.ambient_cubes.GpuBuffer(), 5);
-    descriptor_set_->BindBuffer(*scene.prev_transforms.GpuBuffer(), 6);
-    descriptor_set_->BindBuffer(*scene.prev_bones.GpuBuffer(), 13);
-    descriptor_set_->BindBuffer(*scene.lights.GpuBuffer(), 7);
-    descriptor_set_->BindBuffer(*scene.materials.GpuBuffer(), 8);
-    descriptor_set_->BindBuffer(*scene.shadow_matrices.GpuBuffer(), 9);
-    descriptor_set_->BindBuffer(*scene.face_lightmaps.GpuBuffer(), 10);
-    descriptor_set_->BindBuffer(*scene.light_styles, 11);
-    descriptor_set_->BindBuffer(*scene.runtime_lights, 12);
-    descriptor_set_->BindBuffer(*scene.light_grid, 14);
-    descriptor_set_->BindBuffer(*scene.local_bindings.GpuBuffer(), 15);
-    descriptor_set_->BindImage(*(scene.local_atlas ? scene.local_atlas : scene.fallback_shadowmap_texture), 4, 3);
-    descriptor_set_->BindImage(*(scene.flashlight_depth ? scene.flashlight_depth : scene.fallback_shadowmap_texture), 6, 3);
-    descriptor_set_->BindImageArray(image_descriptors, 0, 1);
-    descriptor_set_->BindSampler(*texture_sampler_, 0, 2);
-    texture_manager.BindMaterialSamplers(*descriptor_set_);
-    descriptor_set_->BindSampler(*lightmap_sampler_, 1, 2);
-    descriptor_set_->BindSampler(*shadowmap_sampler_, 2, 2);
-    descriptor_set_->BindImage(*(scene.lightmap_texture ? scene.lightmap_texture : scene.fallback_lightmap_texture), 0, 3);
-    descriptor_set_->BindImage(*(scene.bounce_texture ? scene.bounce_texture : scene.fallback_lightmap_texture), 5, 3);
-    descriptor_set_->BindImage(*(scene.no_sun_texture ? scene.no_sun_texture : scene.fallback_lightmap_texture), 1, 3);
-    descriptor_set_->BindImageArray(shadowmap_descriptors, 0, 4);
-    descriptor_set_->BindImageArray(cubemap_descriptors, 0, 5);
-    // Only the opaque pass reads the ray traced sun visibility; until it exists, bind any texture.
-    bound_sun_visibility_ = nullptr;
-    bound_reflection_ = nullptr;
-    if (pass_type_ == PassType::kOpaque)
+    bound_depth_ids_ = nullptr;
+    auto bind = [&](gpu::DescriptorSet& set)
     {
-        gpu::ImagePtr const& placeholder = scene.fallback_lightmap_texture;
-        if (placeholder)
+        set.Clear();
+        set.BindBuffer(*camera_buffer, 0);
+        set.BindBuffer(*scene.transforms.GpuBuffer(), 1);
+        set.BindBuffer(*scene.instances.GpuBuffer(), 2);
+        set.BindBuffer(*scene.static_colors.GpuBuffer(), 3);
+        set.BindBuffer(*scene.bones.GpuBuffer(), 4);
+        set.BindBuffer(*scene.ambient_cubes.GpuBuffer(), 5);
+        set.BindBuffer(*scene.prev_transforms.GpuBuffer(), 6);
+        set.BindBuffer(*scene.prev_bones.GpuBuffer(), 13);
+        set.BindBuffer(*scene.lights.GpuBuffer(), 7);
+        set.BindBuffer(*scene.materials.GpuBuffer(), 8);
+        set.BindBuffer(*scene.shadow_matrices.GpuBuffer(), 9);
+        set.BindBuffer(*scene.face_lightmaps.GpuBuffer(), 10);
+        set.BindBuffer(*scene.light_styles, 11);
+        set.BindBuffer(*scene.runtime_lights, 12);
+        set.BindBuffer(*scene.light_grid, 14);
+        set.BindBuffer(*scene.local_bindings.GpuBuffer(), 15);
+        set.BindImage(*(scene.local_atlas ? scene.local_atlas : scene.fallback_shadowmap_texture), 4, 3);
+        set.BindImage(*(scene.flashlight_depth ? scene.flashlight_depth : scene.fallback_shadowmap_texture), 6, 3);
+        set.BindImageArray(image_descriptors, 0, 1);
+        set.BindSampler(*texture_sampler_, 0, 2);
+        texture_manager.BindMaterialSamplers(set);
+        set.BindSampler(*lightmap_sampler_, 1, 2);
+        set.BindSampler(*shadowmap_sampler_, 2, 2);
+        set.BindImage(*(scene.lightmap_texture ? scene.lightmap_texture : scene.fallback_lightmap_texture), 0, 3);
+        set.BindImage(*(scene.bounce_texture ? scene.bounce_texture : scene.fallback_lightmap_texture), 5, 3);
+        set.BindImage(*(scene.no_sun_texture ? scene.no_sun_texture : scene.fallback_lightmap_texture), 1, 3);
+        set.BindImageArray(shadowmap_descriptors, 0, 4);
+        set.BindImageArray(cubemap_descriptors, 0, 5);
+        // Only the opaque pass reads the ray traced sun visibility; until it exists, bind any texture.
+        bound_sun_visibility_ = nullptr;
+        bound_reflection_ = nullptr;
+        if (pass_type_ == PassType::kOpaque)
         {
-            descriptor_set_->BindImage(*placeholder, 2, 3);
-            descriptor_set_->BindImage(*placeholder, 3, 3);
-            bound_sun_visibility_ = placeholder.get();
-            bound_reflection_ = placeholder.get();
+            gpu::ImagePtr const& placeholder = scene.fallback_lightmap_texture;
+            if (placeholder)
+            {
+                set.BindImage(*placeholder, 2, 3);
+                set.BindImage(*placeholder, 3, 3);
+                bound_sun_visibility_ = placeholder.get();
+                bound_reflection_ = placeholder.get();
+            }
         }
-    }
+    };
+    bind(*descriptor_set_);
+    if (depth_descriptor_set_)
+        bind(*depth_descriptor_set_);
 }
 
 char const* DrawSceneTask::GetName() const
@@ -320,6 +350,19 @@ void DrawSceneTask::Execute(RenderTaskContext& context)
     draws_.Bind(*descriptor_set_, bound_ids_);
     commands.SetVertexBuffer(vertex_buffer, sizeof(Vertex));
     commands.SetIndexBuffer(index_buffer);
+    if (pass_type_ == PassType::kOpaque && pipelines.depth && depth_descriptor_set_)
+    {
+        draws_.Bind(*depth_descriptor_set_, bound_depth_ids_);
+        for (uint32_t first = 0; first < draws_.DrawCount();)
+        {
+            uint32_t const end = draws_.VariantEnd(first);
+            auto const& pipeline = draws_[first].variant == kNoCull ? pipelines.depth_nocull : pipelines.depth;
+            commands.BindPipeline(pipeline);
+            commands.BindDescriptorSet(depth_descriptor_set_);
+            draws_.RecordRange(context.backend, pipeline, depth_descriptor_set_, first, end);
+            first = end;
+        }
+    }
     for (uint32_t first = 0; first < draws_.DrawCount();)
     {
         uint32_t const variant = draws_[first].variant;

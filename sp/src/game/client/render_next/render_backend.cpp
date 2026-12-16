@@ -326,14 +326,16 @@ void InstancedDrawList::RecordRange(RenderBackendContext& backend, gpu::Graphics
     {
         auto& device = static_cast<gpu::D3D12Device&>(*backend.device);
         auto& pso = static_cast<gpu::D3D12GraphicsPipeline&>(*pipeline);
-        uint32_t const variant = draws_[first].variant;
-        if (signatures_.size() <= variant)
-            signatures_.resize(variant + 1);
-        auto& signature = signatures_[variant];
-        // Pipeline reloads can replace the root signature even on the same pipeline object.
-        if (!signature || signature->root.Get() != pso.GetRootSignature())
+        // One command signature per root signature: a pass may record the same draws with
+        // pipelines of different layouts (depth prepass), and reloads can replace a root signature.
+        std::shared_ptr<Signature> signature;
+        for (auto const& known : signatures_)
+            if (known->root.Get() == pso.GetRootSignature())
+                signature = known;
+        if (!signature)
         {
             signature = std::make_shared<Signature>(device, pso);
+            signatures_.push_back(signature);
         }
 
         if (signature->command)

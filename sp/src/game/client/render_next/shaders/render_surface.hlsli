@@ -504,6 +504,10 @@ float4 ShadeSurface(PSInput input, bool translucent_pass, bool front_face)
         if (material.blend == 0)
             alpha = 1.0f;
     }
+#ifdef RN_DEPTH_ONLY
+    // The depth prepass keeps exactly the fragments the shading pass keeps.
+    return 0;
+#endif
 
     float3 lighting = 1.0f;
     float3 normal = normalize(input.normal);

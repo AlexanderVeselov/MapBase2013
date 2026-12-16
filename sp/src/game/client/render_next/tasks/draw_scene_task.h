@@ -33,6 +33,9 @@ private:
         gpu::GraphicsPipelinePtr decal;
         gpu::GraphicsPipelinePtr decal_additive;
         gpu::GraphicsPipelinePtr decal_modulate;
+        // Opaque pass: depth prepass with the alpha test only.
+        gpu::GraphicsPipelinePtr depth;
+        gpu::GraphicsPipelinePtr depth_nocull;
     };
 
     // hdr: the RGBA16F scene target of r_rendernext_hdr, built on first use.
@@ -43,6 +46,8 @@ private:
     PassType pass_type_ = PassType::kOpaque;
     Pipelines pipelines_[2];
     gpu::DescriptorSetPtr descriptor_set_;
+    // The depth prepass reads a subset of the scene bindings.
+    gpu::DescriptorSetPtr depth_descriptor_set_;
     gpu::SamplerPtr texture_sampler_;
     gpu::SamplerPtr lightmap_sampler_;
     gpu::SamplerPtr shadowmap_sampler_;
@@ -51,4 +56,5 @@ private:
     // This pass's instanced draws and the id buffer bound to t16.
     InstancedDrawList draws_;
     gpu::Buffer const* bound_ids_ = nullptr;
+    gpu::Buffer const* bound_depth_ids_ = nullptr;
 };

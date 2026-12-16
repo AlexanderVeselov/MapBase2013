@@ -1,0 +1,9 @@
+// Depth prepass of the opaque scene: the same vertices and alpha test as render_scene.ps, so
+// that pass shades each visible pixel once.
+#define RN_DEPTH_ONLY
+#include "render_surface.hlsli"
+
+void main(PSInput input)
+{
+    ShadeSurface(input, false, true);
+}
