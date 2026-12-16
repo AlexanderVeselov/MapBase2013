@@ -4,6 +4,8 @@
 #include "../../backend/render_backend.h"
 #include "../../source_adapter/materials/source_texture_manager.h"
 #include "../../core/render_scene.h"
+#include "../../core/render_settings.h"
+#include "../../core/log.h"
 #include "../../render_next.h"
 
 #include "local_shadow_budget.h"
@@ -40,23 +42,12 @@ bool OutsideCascade(RenderScene::CasterBounds const& bounds, ShadowMatrix const&
 // cover those casters: it is aimed at them and narrowed to their angular size,
 // and a face without casters gets no tile. A receiver outside the projection
 // cannot be occluded by them, its light ray passes no caster.
-ConVar local_budget("r_dynamic_shadows_local_faces", "64", FCVAR_ARCHIVE,
-    "Local shadow tile budget. A spot needs one tile, a point light one per cube face with shadow casters.",
-    true, 6, true, RenderScene::kLocalTiles);
-ConVar local_fit("r_dynamic_shadows_local_fit", "1", FCVAR_ARCHIVE,
-    "Aim each local shadow tile at its casters and narrow it to them (0: cover the whole face or cone).");
-ConVar local_only("r_dynamic_shadows_local_only", "-1", FCVAR_CHEAT,
-    "Debug: give dynamic local shadows only to this WORLDLIGHT index (-1: all).");
-ConVar local_stats("r_dynamic_shadows_local_stats", "0", 0,
-    "Report local shadow atlas occupancy and draws. 2 also lists every tile.");
+// RenderSettings::LocalShadows sets the tile budget and quality.
 
 // Tiles are 128 to 2048 texels, aligned to their size on a grid of 128.
 constexpr int kMinTile = 128;
 constexpr int kLevels = 5;
 constexpr int kCells = int(RenderScene::kLocalResolution) / kMinTile;
-ConVar local_quality("r_dynamic_shadows_local_quality", "1", FCVAR_ARCHIVE,
-    "Local shadow texels per screen pixel at the casters. Tiles are 128 to 2048 texels; when the 4096 atlas is "
-    "full, all of them drop a size.", true, .125f, true, 4);
 // Caster rectangles snap outward to this many cells across the full face.
 constexpr int kRectCells = 32;
 static_assert(kRectCells <= 255); // one byte per StaticProjection coordinate
@@ -434,6 +425,7 @@ void SelectLocalLights(RenderTaskContext& context, LocalSelection& out)
     auto& scene = context.scene;
     auto const& bounds = scene.static_casters;
     auto const& cache = scene.local_projections;
+    RenderSettings::LocalShadows const& local = context.settings.local_shadows;
     if (cache.instance_count != scene.static_instance_count)
         BuildStaticProjections(scene);
 
@@ -494,7 +486,7 @@ void SelectLocalLights(RenderTaskContext& context, LocalSelection& out)
             importance = radius / (dist + 64.f) * std::sqrt((std::min)(light.peak, 4.f));
             if (spot) importance *= 1.6f;
             if (light.type == emit_surface) importance *= .5f;
-            if (local_only.GetInt() >= 0 && int(light.id) != local_only.GetInt()) importance = 0;
+            if (local.only_light >= 0 && int(light.id) != local.only_light) importance = 0;
         }
         uint32_t cost = 0;
         if (importance > .001f || scene.local_fades[light.id] > 0)
@@ -508,13 +500,13 @@ void SelectLocalLights(RenderTaskContext& context, LocalSelection& out)
                 // Visible receivers on this face, grown by two cells so that
                 // small camera motion keeps the rectangle and the prop cache.
                 int16_t visible[4] = {0, 0, 0, 0};
-                if (local_fit.GetBool() && HullRect(f, view.corner, visible))
+                if (local.fit && HullRect(f, view.corner, visible))
                     for (int i = 0; i < 2; ++i)
                     {
                         visible[i] = int16_t((std::max)(visible[i] - 2, 0));
                         visible[i + 2] = int16_t((std::min)(visible[i + 2] + 2, kRectCells));
                     }
-                else if (!local_fit.GetBool())
+                else if (!local.fit)
                 {
                     visible[2] = visible[3] = kRectCells;
                 }
@@ -550,7 +542,7 @@ void SelectLocalLights(RenderTaskContext& context, LocalSelection& out)
                 }
                 bool empty = rect[0] >= rect[2];
                 state[face].ratio = ratio;
-                if (!empty && !local_fit.GetBool())
+                if (!empty && !local.fit)
                 {
                     rect[0] = rect[1] = 0;
                     rect[2] = rect[3] = kRectCells;
@@ -580,8 +572,8 @@ void SelectLocalLights(RenderTaskContext& context, LocalSelection& out)
         }
         candidates.push_back({light.id, cost, importance > .001f ? importance : 0.f});
     }
-    float step = std::clamp(gpGlobals->frametime * 6.f, 0.f, 1.f);
-    local_shadows::Schedule(candidates, scene.local_fades, local_budget.GetInt(), step);
+    float step = std::clamp(context.frame_time * 6.f, 0.f, 1.f);
+    local_shadows::Schedule(candidates, scene.local_fades, local.tile_budget, step);
 
     std::vector<float> priority(scene.local_fades.size(), 0.f);
     for (auto const& c : candidates)
@@ -592,7 +584,7 @@ void SelectLocalLights(RenderTaskContext& context, LocalSelection& out)
     auto* matrices = scene.shadow_matrices.Data();
     struct Request { LocalSource const* light; int face; uint32_t slot; float want; };
     std::vector<Request> requests;
-    float const pixels = context.viewport_height * local_quality.GetFloat()
+    float const pixels = context.viewport_height * local.quality
         / (std::max)(context.tan_half_fov.y, .01f);
     uint32_t slot = RenderScene::kMaxShadowmaps;
     for (auto const& light : scene.lightmap_atlas.local_sources)
@@ -723,8 +715,8 @@ void SelectLocalLights(RenderTaskContext& context, LocalSelection& out)
             matrices[r.slot]);
         out.texels += uint64_t(tile.size) * tile.size;
         out.tiles.push_back(tile);
-        if (local_stats.GetInt() == 2 && gpGlobals->framecount % 60 == 0)
-            Msg("  light %u (%s at %.0f %.0f %.0f, %.0f from camera) face %d: want %.0f, got %d; rect %d..%d x %d..%d, "
+        if (context.settings.local_shadows.stats == 2 && context.frame_index % 60 == 0)
+            rn::Log(rn::LogLevel::kInfo, "  light %u (%s at %.0f %.0f %.0f, %.0f from camera) face %d: want %.0f, got %d; rect %d..%d x %d..%d, "
                 "light / camera distance %.2f, tangent %.2f\n", r.light->id,
                 SingleProjection(*r.light) ? "spot" : r.light->type == emit_surface ? "surface" : "point",
                 r.light->origin.x, r.light->origin.y, r.light->origin.z, r.light->origin.DistTo(context.camera_origin),
@@ -976,7 +968,7 @@ void RenderShadowmapsTask::Execute(RenderTaskContext& context)
             local_dynamic_draws.push_back(collect(tile.slot, &tile.frustum, scene.static_instance_count, scene.instances.Size()));
     }
     // Targets are cleared even without draws.
-    draws_.Sync(context.backend.device, commands);
+    draws_.Sync(context.backend.device, commands, context.settings.indirect_draws);
     draws_.Bind(*descriptor_set_, bound_ids_);
     commands.BindPipeline(pipeline_);
     commands.BindDescriptorSet(descriptor_set_);
@@ -1058,13 +1050,13 @@ void RenderShadowmapsTask::Execute(RenderTaskContext& context)
         uint32_t dynamic_draws = 0;
         for (size_t i = 0; i < local_dynamic_draws.size(); ++i)
             dynamic_draws += draw_tile(i, local_dynamic_draws[i]);
-        if (local_stats.GetBool() && (!dirty_tiles.empty() || gpGlobals->framecount % 60 == 0))
+        if (context.settings.local_shadows.stats && (!dirty_tiles.empty() || context.frame_index % 60 == 0))
         {
             int sizes[kLevels] = {};
             for (auto const& tile : selection.tiles)
                 for (int level = 0; level < kLevels; ++level)
                     sizes[level] += tile.size == kMinTile << level;
-            Msg("Local shadows: %u lights, %u tiles (128..2048: %d %d %d %d %d, %.0f%% of atlas), %u casters "
+            rn::Log(rn::LogLevel::kInfo, "Local shadows: %u lights, %u tiles (128..2048: %d %d %d %d %d, %.0f%% of atlas), %u casters "
                 "(%u without bounds), %u static draws (%u dirty tiles), %u dynamic draws.\n", selection.lights,
                 unsigned(selection.tiles.size()), sizes[0], sizes[1], sizes[2], sizes[3], sizes[4],
                 100.0 * selection.texels / (double(RenderScene::kLocalResolution) * RenderScene::kLocalResolution),

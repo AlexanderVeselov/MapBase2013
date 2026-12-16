@@ -6,10 +6,12 @@
 #include "backend/gpu_scene_resources.h"
 #include "backend/render_backend.h"
 #include "source_adapter/source_adapter.h"
+#include "source_adapter/source_render_settings.h"
 #include "source_adapter/bsp/bsp_loader.h"
 #include "source_adapter/materials/source_material_manager.h"
 #include "source_adapter/materials/source_texture_manager.h"
 #include "core/frame_timing.h"
+#include "core/render_settings.h"
 #include "core/render_graph.h"
 #include "core/render_task_context.h"
 #include "tasks/sky_render_task.h"
@@ -211,6 +213,8 @@ private:
     AutoExposureTask auto_exposure_task_;
     CopyDepthTask copy_depth_task_;
     RenderScene scene_;
+    // Source's console variables, read at the start of each view.
+    RenderSettings settings_;
     SourceTextureManager texture_manager_;
     SourceMaterialManager material_manager_;
     uint32_t bound_texture_count_ = 0;
@@ -287,6 +291,7 @@ void RenderImpl::Init()
     if (!initialized_)
     {
         initialized_ = true;
+        InstallSourceLog();
         try
         {
             Initialize();
@@ -449,7 +454,8 @@ bool RenderImpl::RenderView(CViewSetup const& view_setup, float fog_max_density,
         return false;
     }
 
-    frame_timing::BeginFrame();
+    ReadSourceRenderSettings(settings_);
+    frame_timing::BeginFrame(settings_.hitch_ms, uint32_t(gpGlobals->framecount));
     frame_timing::Scope frame_scope("#RenderView");
     try
     {
@@ -503,16 +509,15 @@ bool RenderImpl::RenderView(CViewSetup const& view_setup, float fog_max_density,
         { frame_timing::Scope t("Entities"); UpdateRenderableEntities(renderables); }
         rt_sun_shadows_ = shadowmaps_enabled_ && r_dynamic_shadows.GetInt() == 2 && ray_tracing_task_.IsAvailable();
         rt_reflections_ = r_rendernext_rt_reflections.GetBool() && ray_tracing_task_.IsAvailable();
-        static ConVarRef debug("r_rendernext_rt_reflections_debug");
-        int const view = scene_.local_atlas && r_dynamic_shadows_local_debug.GetBool() ? 10 : !rt_reflections_ ? 0 : debug.GetInt() ? debug.GetInt() + 1
+        int const rt_debug = int(settings_.rt.reflections_debug);
+        int const view = scene_.local_atlas && r_dynamic_shadows_local_debug.GetBool() ? 10 : !rt_reflections_ ? 0 : rt_debug ? rt_debug + 1
             : r_rendernext_rt_reflections.GetInt() == 2 ? 1 : 0;
         if (view != debug_view_)
             taa_task_.ResetHistory(backend_);
         debug_view_ = view;
         taa_enabled_ = r_rendernext_taa.GetBool() && !debug_view_;
         static ConVarRef mat_dynamic_tonemapping("mat_dynamic_tonemapping");
-        static ConVarRef r_rendernext_bloom("r_rendernext_bloom");
-        bloom_enabled_ = hdr_ && !debug_view_ && r_rendernext_bloom.GetBool();
+        bloom_enabled_ = hdr_ && !debug_view_ && settings_.post.bloom;
         auto_exposure_ = hdr_ && !debug_view_
             && mat_dynamic_tonemapping.IsValid() && mat_dynamic_tonemapping.GetBool()
             && g_pMaterialSystemHardwareConfig->GetHDRType() == HDR_TYPE_INTEGER
@@ -549,6 +554,7 @@ bool RenderImpl::RenderReflection(CViewSetup const& view_setup, float clip_z, fl
     if (gpGlobals->framecount - composited_frame_ > 2)
         return false;
 
+    ReadSourceRenderSettings(settings_);
     frame_timing::Scope frame_scope("Reflection");
     try
     {
@@ -947,9 +953,8 @@ void RenderImpl::PrepareFrame(CViewSetup const& view_setup, float fog_max_densit
     // lighting instead.
     camera_frame_data.sun_shadow_mode = camera_frame_data.shadow_light_count == 0 || secondary ? 0u
         : rt_sun_shadows_ ? 2u : 1u;
-    static ConVarRef r_rendernext_rt_reflections_debug("r_rendernext_rt_reflections_debug");
     camera_frame_data.rt_reflections = !rt_reflections_ || secondary ? 0u
-        : r_rendernext_rt_reflections_debug.GetInt() != 0 ? 3u
+        : settings_.rt.reflections_debug != 0 ? 3u
         : static_cast<uint32_t>(r_rendernext_rt_reflections.GetInt());
     camera_frame_data.hdr_output = hdr_ ? 1u : 0u;
     camera_frame_data.local_flags = scene_.local_atlas && !secondary ? scene_.lightmap_atlas.world_light_count : 0;
@@ -1029,7 +1034,7 @@ void RenderImpl::PrepareFrame(CViewSetup const& view_setup, float fog_max_densit
 
 void RenderImpl::DrawScene(bool preserve_background, RenderBackendResources& resources, bool secondary)
 {
-    RenderTaskContext task_context{backend_, resources, scene_, tan_half_fov_,
+    RenderTaskContext task_context{backend_, resources, scene_, settings_, tan_half_fov_,
         viewport_width_, viewport_height_, shadowmaps_enabled_, preserve_background, camera_origin_, camera_forward_,
         camera_right_, camera_up_,
         &clip_reprojection_matrix_, secondary ? Vector2D(0.0f, 0.0f) : jitter_ndc_, taa_enabled_ && !secondary};
@@ -1044,6 +1049,8 @@ void RenderImpl::DrawScene(bool preserve_background, RenderBackendResources& res
     task_context.bloom_enabled = bloom_enabled_ && !secondary;
     task_context.bloom_amount = GetSourceBloomAmount();
     task_context.output_scale = view_output_scale_;
+    task_context.frame_index = uint32_t(gpGlobals->framecount);
+    task_context.frame_time = gpGlobals->frametime;
     (secondary ? reflection_graph_ : render_graph_).Execute(task_context);
 }
 

@@ -9,12 +9,14 @@ struct RenderBackendContext;
 struct RenderBackendResources;
 struct RenderNextFlashlight;
 struct RenderScene;
+struct RenderSettings;
 
 struct RenderTaskContext
 {
     RenderBackendContext& backend;
     RenderBackendResources& backend_resources;
     RenderScene& scene;
+    RenderSettings const& settings;
     Vector2D tan_half_fov;
     uint32_t viewport_width = 0;
     uint32_t viewport_height = 0;
@@ -49,4 +51,7 @@ struct RenderTaskContext
     gpu::ImagePtr rt_reflection;
     // The player's flashlight while it is on, for its shadow map.
     RenderNextFlashlight const* flashlight = nullptr;
+    // The host's frame number and the time since its previous frame in seconds.
+    uint32_t frame_index = 0;
+    float frame_time = 0.0f;
 };

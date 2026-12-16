@@ -1,6 +1,8 @@
 set(CLIENT_HL2_NO_PCH_SOURCES
     "${SOURCE_SDK_ROOT}/game/client/render_next/source_adapter/bsp/bsp_loader.cpp"
     "${SOURCE_SDK_ROOT}/game/client/render_next/backend/dx9_interop.cpp"
+    "${SOURCE_SDK_ROOT}/game/client/render_next/core/frame_timing.cpp"
+    "${SOURCE_SDK_ROOT}/game/client/render_next/core/log.cpp"
     "${SOURCE_SDK_ROOT}/game/client/render_next/tasks/raytracing/rt_radeonrays_interop.cpp"
     "${SOURCE_SDK_ROOT}/public/bone_setup.cpp"
     "${SOURCE_SDK_ROOT}/public/client_class.cpp"

@@ -2,6 +2,7 @@
 
 #include "../../core/render_task.h"
 #include "../../backend/render_backend.h"
+#include "../../core/render_settings.h"
 
 #include "gpu_buffer.hpp"
 #include "gpu_descriptor_set.hpp"
@@ -45,4 +46,6 @@ private:
     gpu::BufferPtr zeros_;
     BufferReadback readback_;
     uint32_t recorded_mode_ = 0;
+    // The metering settings of the recorded frame, which Resolve reads after it completed.
+    RenderSettings::Exposure recorded_settings_;
 };

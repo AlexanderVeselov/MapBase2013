@@ -1,6 +1,7 @@
 #include "cbase.h"
 #include "gpu_scene_resources.h"
 #include "../core/render_scene.h"
+#include "../core/log.h"
 #include "../source_adapter/materials/source_texture_manager.h"
 #include "rt_lightmaps.h"
 #include "render_backend.h"
@@ -190,7 +191,7 @@ static bool BuildLightGrid(LightmapAtlas& atlas, float cell)
         data.insert(data.end(), lists[i].begin(), lists[i].end());
     }
     data[base+7+lists.size()] = uint32_t(data.size());
-    Msg("RenderNext light grid: %u cells, %u references, %.1f MiB including depth.\n",
+    rn::Log(rn::LogLevel::kInfo, "RenderNext light grid: %u cells, %u references, %.1f MiB including depth.\n",
         unsigned(lists.size()), unsigned(entries), data.size()/262144.f);
     return true;
 }
@@ -319,7 +320,7 @@ void ConfigureShadowmaps(gpu::DevicePtr const& device, gpu::CommandBuffer& cmd_b
                 light.direction,light.inner,light.attenuation,light.outer,light.exponent,light.in_ambient};
     scene.local_bindings.Sync(device, cmd_buffer);
     if (local)
-        Msg("RenderNext local shadows: %u BSP lights, %u x %u dynamic atlas, per-pixel WORLDLIGHTS.\n",
+        rn::Log(rn::LogLevel::kInfo, "RenderNext local shadows: %u BSP lights, %u x %u dynamic atlas, per-pixel WORLDLIGHTS.\n",
             unsigned(scene.lightmap_atlas.local_sources.size()), RenderScene::kLocalResolution, RenderScene::kLocalResolution);
     uint32_t assigned_shadowmap_count = 0;
     SceneLight* lights = scene.lights.Data();

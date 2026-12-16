@@ -2,34 +2,10 @@
 #include "post_process_task.h"
 #include "../../core/render_task_context.h"
 #include "../../backend/render_backend.h"
-#include "convar.h"
+#include "../../core/render_settings.h"
 
 #include <algorithm>
 #include <utility>
-
-namespace
-{
-ConVar r_rendernext_tonemapper("r_rendernext_tonemapper", "2", FCVAR_ARCHIVE,
-    "RenderNext with r_rendernext_hdr 1: 0 = clip like Source's 8-bit framebuffer, 1 = AgX, "
-    "2 = Khronos PBR Neutral, 3 = ACES (Hill fit), 4 = Uncharted 2 filmic (Hable).", true, 0.0f, true, 4.0f);
-ConVar r_rendernext_filmic_white("r_rendernext_filmic_white", "11.2", FCVAR_ARCHIVE,
-    "RenderNext Uncharted 2 tone mapping: the linear value that maps to white.", true, 1.0f, true, 100.0f);
-ConVar r_rendernext_filmic_exposure_bias("r_rendernext_filmic_exposure_bias", "2", FCVAR_ARCHIVE,
-    "RenderNext Uncharted 2 tone mapping: exposure applied before the curve, whose toe darkens mid tones.",
-    true, 0.1f, true, 16.0f);
-ConVar r_rendernext_agx_look("r_rendernext_agx_look", "0", FCVAR_ARCHIVE,
-    "RenderNext AgX look: 0 = base, 1 = punchy.", true, 0.0f, true, 1.0f);
-ConVar r_rendernext_bloom("r_rendernext_bloom", "1", FCVAR_ARCHIVE,
-    "RenderNext with r_rendernext_hdr 1: physically based bloom of the HDR color in place of Source's 8-bit bloom.",
-    true, 0.0f, true, 1.0f);
-ConVar r_rendernext_bloom_intensity("r_rendernext_bloom_intensity", "0.04", FCVAR_ARCHIVE,
-    "RenderNext bloom: share of the light spread into the bloom at Source's bloom scale 1 "
-    "(mat_bloomscale, env_tonemap_controller).", true, 0.0f, true, 1.0f);
-ConVar r_rendernext_bloom_radius("r_rendernext_bloom_radius", "1", FCVAR_ARCHIVE,
-    "RenderNext bloom: upsample filter radius in texels of each mip.", true, 0.25f, true, 4.0f);
-ConVar r_rendernext_dither("r_rendernext_dither", "1", FCVAR_ARCHIVE,
-    "RenderNext with r_rendernext_hdr 1: dither the 8-bit output against banding.", true, 0.0f, true, 1.0f);
-}
 
 void PostProcessTask::Initialize(gpu::DevicePtr const& device)
 {
@@ -128,7 +104,7 @@ void PostProcessTask::ExecuteBloom(RenderTaskContext& context)
         TransitionRenderImage(context.backend, bloom_mips_[n], gpu::ImageLayout::kShaderReadWrite);
         struct { float lower_texel[2]; float radius; } constants = {
             {1.0f / bloom_mips_[n + 1]->GetWidth(), 1.0f / bloom_mips_[n + 1]->GetHeight()},
-            r_rendernext_bloom_radius.GetFloat()};
+            context.settings.post.bloom_radius};
         commands.BindDescriptorSet(upsample_sets_[n]);
         commands.SetRootConstants(&constants, sizeof(constants));
         commands.Dispatch((bloom_mips_[n]->GetWidth() + 7) / 8, (bloom_mips_[n]->GetHeight() + 7) / 8, 1);
@@ -141,7 +117,8 @@ void PostProcessTask::Execute(RenderTaskContext& context)
     if (!context.hdr)
         return;
 
-    float const bloom_intensity = context.bloom_amount * r_rendernext_bloom_intensity.GetFloat();
+    RenderSettings::PostProcess const& settings = context.settings.post;
+    float const bloom_intensity = context.bloom_amount * settings.bloom_intensity;
     bool const bloom = context.bloom_enabled && bloom_intensity > 0.0f;
     if (bloom)
         ExecuteBloom(context);
@@ -170,10 +147,9 @@ void PostProcessTask::Execute(RenderTaskContext& context)
         float filmic_white;
         float filmic_exposure_bias;
         float output_scale;
-    } constants = {static_cast<uint32_t>(r_rendernext_tonemapper.GetInt()), bloom ? (std::min)(bloom_intensity, 1.0f) : 0.0f,
-        bloom ? 1.0f / bloom_mips_.size() : 0.0f, frame_index_++, static_cast<uint32_t>(r_rendernext_agx_look.GetInt()),
-        r_rendernext_dither.GetBool() ? 1u : 0u, r_rendernext_filmic_white.GetFloat(),
-        r_rendernext_filmic_exposure_bias.GetFloat(), context.output_scale};
+    } constants = {settings.tonemapper, bloom ? (std::min)(bloom_intensity, 1.0f) : 0.0f,
+        bloom ? 1.0f / bloom_mips_.size() : 0.0f, frame_index_++, settings.agx_look,
+        settings.dither ? 1u : 0u, settings.filmic_white, settings.filmic_exposure_bias, context.output_scale};
     context.backend.cmd_buffer->BindPipeline(pipeline_);
     context.backend.cmd_buffer->BindDescriptorSet(descriptor_set_);
     context.backend.cmd_buffer->SetRootConstants(&constants, sizeof(constants));

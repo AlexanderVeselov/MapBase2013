@@ -2,7 +2,7 @@
 #include "auto_exposure_task.h"
 #include "../../core/render_task_context.h"
 #include "../../backend/render_backend.h"
-#include "convar.h"
+#include "../../core/render_settings.h"
 
 #include <algorithm>
 #include <cmath>
@@ -10,16 +10,6 @@
 
 namespace
 {
-ConVar r_rendernext_exposure_low_percent("r_rendernext_exposure_low_percent", "50", FCVAR_ARCHIVE,
-    "RenderNext auto exposure 2: the darkest percentage of the metered pixels, left out of the average.",
-    true, 0.0f, true, 99.0f);
-ConVar r_rendernext_exposure_high_percent("r_rendernext_exposure_high_percent", "95", FCVAR_ARCHIVE,
-    "RenderNext auto exposure 2: the percentile above which the brightest pixels are left out of the average.",
-    true, 1.0f, true, 100.0f);
-ConVar r_rendernext_exposure_center_weight("r_rendernext_exposure_center_weight", "0.5", FCVAR_ARCHIVE,
-    "RenderNext auto exposure 2: center-weighted metering. 0 = the whole view counts equally, 1 = the corners do not count.",
-    true, 0.0f, true, 1.0f);
-
 // CLuminanceHistogramSystem::FindLocationOfPercentBrightPixels (mat_tonemap_algorithm 1) on the
 // finer HDR histogram: the luminance above which the given percentage of pixels lies.
 float FindLocationOfPercentBrightPixels(uint32_t const* histogram, uint32_t total, float percent_bright_pixels,
@@ -56,13 +46,10 @@ float FindLocationOfPercentBrightPixels(uint32_t const* histogram, uint32_t tota
 
 // CLuminanceHistogramSystem::GetTargetTonemapScalar (mat_tonemap_algorithm 1), without the
 // multiply by the last scale.
-float SourceTargetRatio(uint32_t const* histogram, uint32_t total)
+float SourceTargetRatio(uint32_t const* histogram, uint32_t total, RenderSettings::Exposure const& settings)
 {
-    static ConVarRef percent_target("mat_tonemap_percent_target");
-    static ConVarRef percent_bright_pixels("mat_tonemap_percent_bright_pixels");
-    static ConVarRef min_avglum("mat_tonemap_min_avglum");
-    float const target = percent_target.GetFloat();
-    float location = FindLocationOfPercentBrightPixels(histogram, total, percent_bright_pixels.GetFloat(), target);
+    float const target = settings.source_percent_target;
+    float location = FindLocationOfPercentBrightPixels(histogram, total, settings.source_percent_bright_pixels, target);
     if (location < 0.0f)
         location = target / 100.0f;
     location = (std::max)(0.0001f, location);
@@ -70,15 +57,16 @@ float SourceTargetRatio(uint32_t const* histogram, uint32_t total)
 
     float const average_location = FindLocationOfPercentBrightPixels(histogram, total, 50.0f);
     if (average_location > 0.0f)
-        scalar = (std::max)(scalar, (min_avglum.GetFloat() / 100.0f) / average_location);
+        scalar = (std::max)(scalar, (settings.source_min_avglum / 100.0f) / average_location);
     return scalar;
 }
 
 // The mean log2 luminance of the pixels between the low and high percentiles.
-bool PercentileWindowAverage(uint32_t const* histogram, uint32_t total, float* average_ev)
+bool PercentileWindowAverage(uint32_t const* histogram, uint32_t total, RenderSettings::Exposure const& settings,
+    float* average_ev)
 {
-    float const low_percent = r_rendernext_exposure_low_percent.GetFloat();
-    float const high_percent = (std::max)(low_percent + 1.0f, r_rendernext_exposure_high_percent.GetFloat());
+    float const low_percent = settings.low_percent;
+    float const high_percent = (std::max)(low_percent + 1.0f, settings.high_percent);
     double const low = total * double(low_percent) / 100.0;
     double const high = total * double((std::min)(100.0f, high_percent)) / 100.0;
     float const stops_per_bin = (AutoExposureTask::kLog2Max - AutoExposureTask::kLog2Min) / AutoExposureTask::kBinCount;
@@ -139,14 +127,12 @@ void AutoExposureTask::Execute(RenderTaskContext& context)
         float bins_per_stop;
         float center_weight;
     } constants = {{0, 0}, {width, height}, context.auto_exposure, 1.0f / context.exposure, kLog2Min,
-        kBinCount / (kLog2Max - kLog2Min), r_rendernext_exposure_center_weight.GetFloat()};
+        kBinCount / (kLog2Max - kLog2Min), context.settings.exposure.center_weight};
     if (context.auto_exposure == 1)
     {
         // The exposure center region of CHistogram_entry_t::IssueQuery.
-        static ConVarRef region_x("mat_exposure_center_region_x");
-        static ConVarRef region_y("mat_exposure_center_region_y");
-        uint32_t const skip_x = uint32_t(width * 0.5f * (1.0f - region_x.GetFloat()));
-        uint32_t const skip_y = uint32_t(height * 0.5f * (1.0f - region_y.GetFloat()));
+        uint32_t const skip_x = uint32_t(width * 0.5f * (1.0f - context.settings.exposure.source_center_region_x));
+        uint32_t const skip_y = uint32_t(height * 0.5f * (1.0f - context.settings.exposure.source_center_region_y));
         constants.region_min[0] = skip_x;
         constants.region_min[1] = skip_y;
         constants.region_max[0] = width - skip_x;
@@ -167,6 +153,7 @@ void AutoExposureTask::Execute(RenderTaskContext& context)
         (constants.region_max[1] - constants.region_min[1] + 15) / 16, 1);
     readback_.Record(context.backend, histogram_);
     recorded_mode_ = context.auto_exposure;
+    recorded_settings_ = context.settings.exposure;
 }
 
 bool AutoExposureTask::Resolve(Measurement* measurement)
@@ -192,8 +179,8 @@ bool AutoExposureTask::Resolve(Measurement* measurement)
     measurement->mode = mode;
     if (mode == 1)
     {
-        measurement->target_ratio = SourceTargetRatio(histogram, total);
+        measurement->target_ratio = SourceTargetRatio(histogram, total, recorded_settings_);
         return true;
     }
-    return PercentileWindowAverage(histogram, total, &measurement->average_ev);
+    return PercentileWindowAverage(histogram, total, recorded_settings_, &measurement->average_ev);
 }

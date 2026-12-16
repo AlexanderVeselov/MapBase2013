@@ -4,6 +4,8 @@
 #include "../../backend/render_backend.h"
 #include "../../source_adapter/materials/source_texture_manager.h"
 #include "../../core/render_scene.h"
+#include "../../core/render_settings.h"
+#include "../../core/log.h"
 
 #include "rt_radeonrays_interop.h"
 #include "gpu_device.hpp"
@@ -14,24 +16,6 @@
 #include <cstring>
 #include <functional>
 #include <stdexcept>
-
-static ConVar r_dynamic_shadows_rt_cone("r_dynamic_shadows_rt_cone", "-1", FCVAR_ARCHIVE,
-    "r_dynamic_shadows 2: sun angular radius in degrees. -1 uses the map's light_environment SunSpreadAngle.");
-static ConVar r_dynamic_shadows_rt_rays("r_dynamic_shadows_rt_rays", "4", FCVAR_ARCHIVE,
-    "r_dynamic_shadows 2: rays per pixel across the sun's disk (one when the sun is a point).", true, 1.0f, true, 64.0f);
-static ConVar r_dynamic_shadows_rt_alphatest("r_dynamic_shadows_rt_alphatest", "1", FCVAR_ARCHIVE,
-    "r_dynamic_shadows 2: test alpha-tested casters against their texture alpha.", true, 0.0f, true, 1.0f);
-static ConVar r_rendernext_rt_reflections_debug("r_rendernext_rt_reflections_debug", "0", 0,
-    "r_rendernext_rt_reflections: trace rays from the camera instead. 1 = show their shaded hits, "
-    "2 = compare their hits with the rasterizer (green: same instance, yellow: same material only, "
-    "red: other material, blue: miss). 3 = check the reflection hits' triangles against the instance table "
-    "(green: consistent, yellow: instance not drawn, red: triangle outside its instance, purple: no such "
-    "instance, blue: miss). 4 = the reflection hits' lighting (red: lightmap, green: vertex colors, "
-    "blue: ambient cube, white: lighting data out of range).", true, 0.0f, true, 4.0f);
-static ConVar r_dynamic_shadows_rt_alpha_layers("r_dynamic_shadows_rt_alpha_layers", "4", FCVAR_ARCHIVE,
-    "Ray traced shadows and reflections: transparent texels and surfaces not counted this frame a ray may "
-    "pass (shadow rays still pending then count as shadowed, reflection rays keep the cubemap).",
-    true, 1.0f, true, 16.0f);
 
 namespace
 {
@@ -273,10 +257,11 @@ bool RayTracingTask::EnsureContext()
     {
         rr_context_ = nullptr;
         rr_failed_ = true;
-        Warning("RenderNext ray tracing: RadeonRays context creation failed (%d).\n", static_cast<int>(error));
+        rn::Log(rn::LogLevel::kWarning, "RenderNext ray tracing: RadeonRays context creation failed (%d).\n",
+            static_cast<int>(error));
         return false;
     }
-    DevMsg("RenderNext ray tracing: RadeonRays DX12 context created.\n");
+    rn::Log(rn::LogLevel::kDeveloper, "RenderNext ray tracing: RadeonRays DX12 context created.\n");
     return true;
 }
 
@@ -473,7 +458,7 @@ void RayTracingTask::CollectStatic(RenderScene const& scene, std::vector<uint32_
         static_.triangles.push_back(triangle);
     }
     static_has_alpha_ = has_alpha_triangles_;
-    DevMsg("RenderNext ray tracing: static geometry with %u caster and %u sky triangles.\n",
+    rn::Log(rn::LogLevel::kDeveloper, "RenderNext ray tracing: static geometry with %u caster and %u sky triangles.\n",
         static_cast<unsigned>(caster_triangles), static_cast<unsigned>(static_.triangles.size() - caster_triangles));
 }
 
@@ -606,7 +591,7 @@ void RayTracingTask::DrawPrepass(RenderTaskContext& context)
     });
     if (prepass_draws_.DrawCount() == 0)
         return;
-    prepass_draws_.Sync(context.backend.device, commands);
+    prepass_draws_.Sync(context.backend.device, commands, context.settings.indirect_draws);
     prepass_draws_.Bind(*prepass_set_, bound_prepass_ids_);
     commands.SetVertexBuffer(scene.vertices.GpuBuffer(), sizeof(Vertex));
     commands.SetIndexBuffer(scene.indices.GpuBuffer());
@@ -689,14 +674,14 @@ void RayTracingTask::TraceRounds(RenderTaskContext& context, uint32_t mode)
         float pixel_spread;
         float padding[2];
         Vector camera_origin;
-    } resolve = {width, height, (mode == kResolveReflection || r_dynamic_shadows_rt_alphatest.GetBool()) ? 1u : 0u,
+    } resolve = {width, height, (mode == kResolveReflection || context.settings.rt.shadow_alpha_test) ? 1u : 0u,
         has_static ? 1u : 0u,
         has_dynamic ? 1u : 0u, mode, context.scene.instances.Size(),
-        static_cast<uint32_t>(r_rendernext_rt_reflections_debug.GetInt()), context.scene.coverage_samples,
+        context.settings.rt.reflections_debug, context.scene.coverage_samples,
         2.0f * context.tan_half_fov.x / (std::max)(width, 1u), {}, context.camera_origin};
     // Rays continue past transparent texels and past surfaces that do not count this frame: casters
     // that are not drawn for reflection rays, drawn surfaces that cast no shadow for shadow rays.
-    uint32_t const rounds = static_cast<uint32_t>(r_dynamic_shadows_rt_alpha_layers.GetInt());
+    uint32_t const rounds = context.settings.rt.alpha_layers;
 
     for (uint32_t round = 0; round < rounds; ++round)
     {
@@ -762,11 +747,11 @@ void RayTracingTask::TraceShadows(RenderTaskContext& context)
     CrossProduct(rays.to_sun, axis, rays.tangent);
     VectorNormalize(rays.tangent);
     CrossProduct(rays.to_sun, rays.tangent, rays.bitangent);
-    float const cone = r_dynamic_shadows_rt_cone.GetFloat() >= 0.0f ? r_dynamic_shadows_rt_cone.GetFloat()
+    float const cone = context.settings.rt.sun_cone_degrees >= 0.0f ? context.settings.rt.sun_cone_degrees
         : scene.sun_spread_angle;
     // VRAD offsets the sun direction by sin(angle) times a random unit vector.
     rays.sun_extent = sinf(DEG2RAD(Clamp(cone, 0.0f, 89.0f)));
-    rays.ray_count = rays.sun_extent > 0.0f ? static_cast<uint32_t>(r_dynamic_shadows_rt_rays.GetInt()) : 1u;
+    rays.ray_count = rays.sun_extent > 0.0f ? context.settings.rt.sun_rays : 1u;
     rays.width = width;
     rays.height = height;
     rays.max_distance = 131072.0f;
@@ -824,7 +809,7 @@ void RayTracingTask::TraceReflections(RenderTaskContext& context)
         Vector camera_origin;
         uint32_t primary;
     } rays = {width, height, 131072.0f, 2.0f * pixel_spread, context.camera_origin,
-        r_rendernext_rt_reflections_debug.GetInt() == 1 || r_rendernext_rt_reflections_debug.GetInt() == 2 ? 1u : 0u};
+        context.settings.rt.reflections_debug == 1 || context.settings.rt.reflections_debug == 2 ? 1u : 0u};
     commands.BindPipeline(reflect_rays_pipeline_);
     commands.BindDescriptorSet(reflect_rays_set_);
     commands.SetRootConstants(&rays, sizeof(rays));
@@ -846,7 +831,7 @@ void RayTracingTask::TraceReflections(RenderTaskContext& context)
         float pixel_spread;
         uint32_t debug;
         uint32_t instances, cubes, colors, faces;
-    } shade_constants = {width, height, pixel_spread, static_cast<uint32_t>(r_rendernext_rt_reflections_debug.GetInt()),
+    } shade_constants = {width, height, pixel_spread, context.settings.rt.reflections_debug,
         context.scene.instances.Size(), context.scene.ambient_cubes.Size(), context.scene.static_colors.Size(),
         context.scene.face_lightmaps.Size()};
     commands.BindPipeline(reflect_shade_pipeline_);

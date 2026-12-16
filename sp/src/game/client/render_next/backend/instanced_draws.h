@@ -92,7 +92,8 @@ public:
     }
 
     // Upload once per pass before recording any of its ranges.
-    void Sync(gpu::DevicePtr const& device, gpu::CommandBuffer& commands);
+    // indirect: batch the draws with ExecuteIndirect (RenderSettings::indirect_draws).
+    void Sync(gpu::DevicePtr const& device, gpu::CommandBuffer& commands, bool indirect);
 
     gpu::BufferPtr const& Buffer() const { return ids_.GpuBuffer(); }
 

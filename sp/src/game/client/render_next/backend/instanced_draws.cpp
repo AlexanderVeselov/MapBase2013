@@ -1,5 +1,6 @@
 #include "cbase.h"
 #include "instanced_draws.h"
+#include "../core/log.h"
 
 #pragma push_macro("Verify")
 #undef Verify
@@ -13,12 +14,6 @@
 
 #include <numeric>
 #include <tuple>
-
-namespace
-{
-ConVar r_rendernext_indirect("r_rendernext_indirect", "1", FCVAR_NONE,
-    "Batch adjacent RenderNext indexed draws using D3D12 ExecuteIndirect.");
-}
 
 std::vector<uint32_t> const& StaticInstanceOrder(RenderScene& scene)
 {
@@ -56,17 +51,17 @@ struct InstancedDrawList::Signature
         HRESULT hr = device.GetD3D12Device()->CreateCommandSignature(&desc, root.Get(),
             IID_PPV_ARGS(&command));
         if (FAILED(hr))
-            Warning("RenderNext: CreateCommandSignature failed (0x%08lx), using direct draws.\n", hr);
+            rn::Log(rn::LogLevel::kWarning, "RenderNext: CreateCommandSignature failed (0x%08lx), using direct draws.\n", hr);
     }
 
     ComPtr<ID3D12RootSignature> root;
     ComPtr<ID3D12CommandSignature> command;
 };
 
-void InstancedDrawList::Sync(gpu::DevicePtr const& device, gpu::CommandBuffer& commands)
+void InstancedDrawList::Sync(gpu::DevicePtr const& device, gpu::CommandBuffer& commands, bool indirect)
 {
     ids_.Sync(device, commands);
-    indirect_ = !draws_.empty() && r_rendernext_indirect.GetBool();
+    indirect_ = !draws_.empty() && indirect;
     if (!indirect_)
         return;
 

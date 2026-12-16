@@ -1,6 +1,7 @@
 #include "cbase.h"
 #include "draw_scene_task.h"
 #include "../core/render_task_context.h"
+#include "../core/render_settings.h"
 #include "../backend/render_backend.h"
 #include "../source_adapter/materials/source_texture_manager.h"
 #include "../core/render_scene.h"
@@ -350,7 +351,7 @@ void DrawSceneTask::Execute(RenderTaskContext& context)
         return;
     }
 
-    draws_.Sync(context.backend.device, commands);
+    draws_.Sync(context.backend.device, commands, context.settings.indirect_draws);
     draws_.Bind(*descriptor_set_, bound_ids_);
     commands.SetVertexBuffer(vertex_buffer, sizeof(Vertex));
     commands.SetIndexBuffer(index_buffer);
