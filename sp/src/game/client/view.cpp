@@ -365,6 +365,10 @@ void CViewRender::LevelInit( void )
 void CViewRender::LevelShutdown( void )
 {
 	g_pScreenSpaceEffects->ShutdownScreenSpaceEffects( );
+#ifdef SOURCE_SDK_RENDER_NEXT
+	extern void RenderNext_ShutdownWaterOcclusion();
+	RenderNext_ShutdownWaterOcclusion();
+#endif
 	m_RenderNext->UnloadLevel();
 }
 

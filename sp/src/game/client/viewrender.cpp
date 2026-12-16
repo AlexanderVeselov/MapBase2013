@@ -160,6 +160,74 @@ static ConVar r_waterforceexpensive( "r_waterforceexpensive", "0", FCVAR_ARCHIVE
 static ConVar r_waterforcereflectentities( "r_waterforcereflectentities", "0" );
 static ConVar r_WaterDrawRefraction( "r_WaterDrawRefraction", "1", 0, "Enable water refraction" );
 static ConVar r_WaterDrawReflection( "r_WaterDrawReflection", "1", 0, "Enable water reflection" );
+#ifdef SOURCE_SDK_RENDER_NEXT
+static ConVar r_rendernext_water_occlusion( "r_rendernext_water_occlusion", "1", 0,
+	"Skip the water reflection and refraction views while no pixel of the water surface passed the depth test in the previous frame" );
+
+// Source decides that water is visible from the PVS, so it renders the reflection and refraction
+// of water that walls hide. With RenderNext's depth in place, the main view's water surface draw
+// is counted by an occlusion query, and the next frame skips both views when it drew no pixels.
+// Water that comes into view shows the last reflection for one frame.
+class CRenderNextWaterOcclusion
+{
+public:
+	void Begin( IMatRenderContext *pRenderContext )
+	{
+		if ( !r_rendernext_water_occlusion.GetBool() )
+			return;
+		if ( m_hQuery == INVALID_OCCLUSION_QUERY_OBJECT_HANDLE )
+			m_hQuery = pRenderContext->CreateOcclusionQueryObject();
+		if ( m_hQuery == INVALID_OCCLUSION_QUERY_OBJECT_HANDLE )
+			return;
+		pRenderContext->BeginOcclusionQueryDrawing( m_hQuery );
+		m_bDrawing = true;
+	}
+
+	void End( IMatRenderContext *pRenderContext )
+	{
+		if ( !m_bDrawing )
+			return;
+		pRenderContext->EndOcclusionQueryDrawing( m_hQuery );
+		m_bDrawing = false;
+		m_nQueryFrame = gpGlobals->framecount;
+	}
+
+	bool IsHidden()
+	{
+		if ( !r_rendernext_water_occlusion.GetBool() || m_hQuery == INVALID_OCCLUSION_QUERY_OBJECT_HANDLE )
+			return false;
+		// Only a query of the previous frame's main view counts. Pending or failed queries return
+		// a negative count.
+		if ( gpGlobals->framecount - m_nQueryFrame != 1 )
+			return false;
+		CMatRenderContextPtr pRenderContext( materials );
+		return pRenderContext->OcclusionQuery_GetNumPixelsRendered( m_hQuery ) == 0;
+	}
+
+	void Shutdown()
+	{
+		if ( m_hQuery != INVALID_OCCLUSION_QUERY_OBJECT_HANDLE )
+		{
+			CMatRenderContextPtr pRenderContext( materials );
+			pRenderContext->DestroyOcclusionQueryObject( m_hQuery );
+			m_hQuery = INVALID_OCCLUSION_QUERY_OBJECT_HANDLE;
+		}
+		m_nQueryFrame = -1;
+	}
+
+private:
+	OcclusionQueryObjectHandle_t m_hQuery = INVALID_OCCLUSION_QUERY_OBJECT_HANDLE;
+	int m_nQueryFrame = -1;
+	bool m_bDrawing = false;
+};
+
+static CRenderNextWaterOcclusion g_RenderNextWaterOcclusion;
+
+void RenderNext_ShutdownWaterOcclusion()
+{
+	g_RenderNextWaterOcclusion.Shutdown();
+}
+#endif
 static ConVar r_ForceWaterLeaf( "r_ForceWaterLeaf", "1", 0, "Enable for optimization to water - considers view in leaf under water for purposes of culling" );
 static ConVar mat_drawwater( "mat_drawwater", "1", FCVAR_CHEAT );
 static ConVar mat_clipz( "mat_clipz", "1" );
@@ -2757,6 +2825,18 @@ void CViewRender::DrawWorldAndEntities( bool bDrawSkybox, const CViewSetup &view
 
 	WaterRenderInfo_t info;
 	DetermineWaterRenderInfo( fogVolumeInfo, info );
+#ifdef SOURCE_SDK_RENDER_NEXT
+	if ( !info.m_bCheapWater && !fogVolumeInfo.m_bEyeInFogVolume && GetRenderNext()
+		&& g_RenderNextWaterOcclusion.IsHidden() )
+	{
+		// The same water info Source uses for water out of the cheap water LOD range.
+		info.m_bCheapWater = true;
+		info.m_bReflect = false;
+		info.m_bReflectEntities = false;
+		info.m_bRefract = false;
+		info.m_bOpaqueWater = true;
+	}
+#endif
 
 	if ( info.m_bCheapWater )
 	{		     
@@ -6110,7 +6190,16 @@ void CBaseWorldView::DrawExecute( float waterHeight, view_id_t viewID, float wat
 		if ( !bRenderNextComposited )
 			DrawWorld( waterZAdjust );
 		else if ( (m_DrawFlags & DF_RENDER_WATER) && r_drawopaqueworld.GetBool() )
+		{
+#ifdef SOURCE_SDK_RENDER_NEXT
+			CMatRenderContextPtr pQueryContext( materials );
+			g_RenderNextWaterOcclusion.Begin( pQueryContext );
+#endif
 			render->DrawWorldLists( m_pWorldRenderList, DRAWWORLDLISTS_DRAW_WATERSURFACE, waterZAdjust );
+#ifdef SOURCE_SDK_RENDER_NEXT
+			g_RenderNextWaterOcclusion.End( pQueryContext );
+#endif
+		}
 		DrawOpaqueRenderables( DepthMode, bRenderNextComposited );
 
 #ifdef TF_CLIENT_DLL
