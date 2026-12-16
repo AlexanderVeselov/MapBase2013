@@ -10,14 +10,14 @@
 #include "gpu_sampler.hpp"
 #include "mathlib/vmatrix.h"
 
-class SourceTextureManager;
+class TextureTable;
 struct RenderScene;
 
 class RenderShadowmapsTask final : public RenderTask
 {
 public:
-    void Initialize(gpu::DevicePtr const& device, RenderScene const& scene, SourceTextureManager const& texture_manager);
-    void UpdateSceneBindings(RenderScene const& scene, SourceTextureManager const& texture_manager);
+    void Initialize(gpu::DevicePtr const& device, RenderScene const& scene, TextureTable const& texture_table);
+    void UpdateSceneBindings(RenderScene const& scene, TextureTable const& texture_table);
     char const* GetName() const override;
     void Execute(RenderTaskContext& context) override;
 

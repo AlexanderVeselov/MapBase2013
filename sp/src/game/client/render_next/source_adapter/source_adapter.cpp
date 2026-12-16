@@ -149,6 +149,23 @@ void SourceAdapter::GetSkyboxFaces(std::array<SkyFaceSource, 6>& out_texture_nam
     }
 }
 
+void SourceAdapter::LoadSkybox(RenderScene& scene, gpu::DevicePtr const& device, gpu::CommandBuffer& cmd_buffer,
+    std::unordered_map<gpu::Image*, gpu::ImageLayout>& image_layouts, SourceTextureManager& texture_manager) const
+{
+    std::array<SkyFaceSource, 6> faces;
+    GetSkyboxFaces(faces);
+    scene.EnsureFallbackTextures(device, cmd_buffer, image_layouts);
+    for (size_t i = 0; i < faces.size(); ++i)
+    {
+        SkyFaceSource const& source = faces[i];
+        auto& face = scene.sky_faces[i];
+        face.texture = texture_manager.LoadTexture(device, cmd_buffer, image_layouts,
+            source.name.c_str(), source.usage) & 0xffffu;
+        std::copy_n(source.transform[0], 3, face.u);
+        std::copy_n(source.transform[1], 3, face.v);
+    }
+}
+
 void SourceAdapter::UnloadWorld()
 {
     build_cache_ = {};

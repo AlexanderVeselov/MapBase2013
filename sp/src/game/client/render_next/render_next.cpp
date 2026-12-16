@@ -756,9 +756,7 @@ void RenderImpl::SyncSceneToGpu()
 
 void RenderImpl::UploadSkyboxTextures()
 {
-    std::array<SkyFaceSource, 6> skybox_texture_names;
-    engine_adapter_.GetSkyboxFaces(skybox_texture_names);
-    UploadSkyboxTexturesToGpu(backend_.device, *backend_.cmd_buffer, backend_.image_layouts, skybox_texture_names, texture_manager_, scene_);
+    engine_adapter_.LoadSkybox(scene_, backend_.device, *backend_.cmd_buffer, backend_.image_layouts, texture_manager_);
 }
 
 void RenderImpl::RefreshShadowmaps()

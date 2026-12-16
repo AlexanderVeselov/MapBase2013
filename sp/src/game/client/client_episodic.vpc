@@ -197,6 +197,7 @@ $Project "Client (Episodic)"
 				$File "render_next\core\render_task_context.h"
 				$File "render_next\core\render_types.h"
 				$File "render_next\core\shadow_resources.h"
+				$File "render_next\core\texture_table.h"
 				$File "render_next\core\world_partition.h"
 			}
 			$Folder "Source Adapter"

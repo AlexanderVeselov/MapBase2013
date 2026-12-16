@@ -2,7 +2,6 @@
 #include "gpu_scene_resources.h"
 #include "../core/render_scene.h"
 #include "../core/log.h"
-#include "../source_adapter/materials/source_texture_manager.h"
 #include "rt_lightmaps.h"
 #include "render_backend.h"
 
@@ -62,23 +61,6 @@ void RenderScene::EnsureFallbackTextures(gpu::DevicePtr const& device, gpu::Comm
         fallback_shadowmap_texture =
             CreateTextureImage(device, cmd_buffer, image_layouts, 1, 1, gpu::ImageFormat::kR32_Float,
                 &fallback_shadow_depth, sizeof(fallback_shadow_depth));
-    }
-}
-
-void UploadSkyboxTexturesToGpu(gpu::DevicePtr const& device, gpu::CommandBuffer& cmd_buffer,
-    std::unordered_map<gpu::Image*, gpu::ImageLayout>& image_layouts, std::array<SkyFaceSource, 6> const& skybox_texture_names,
-    SourceTextureManager& texture_manager, RenderScene& out_scene)
-{
-    out_scene.EnsureFallbackTextures(device, cmd_buffer, image_layouts);
-
-    for (size_t i = 0; i < skybox_texture_names.size(); ++i)
-    {
-        auto const& source = skybox_texture_names[i];
-        auto& face = out_scene.sky_faces[i];
-        face.texture = texture_manager.LoadTexture(device, cmd_buffer, image_layouts,
-            source.name.c_str(), source.usage) & 0xffffu;
-        std::copy_n(source.transform[0], 3, face.u);
-        std::copy_n(source.transform[1], 3, face.v);
     }
 }
 

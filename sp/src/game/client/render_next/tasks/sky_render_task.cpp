@@ -2,16 +2,16 @@
 #include "sky_render_task.h"
 #include "../core/render_task_context.h"
 #include "../backend/render_backend.h"
-#include "../source_adapter/materials/source_texture_manager.h"
+#include "../core/texture_table.h"
 #include "../core/render_scene.h"
 
 namespace
 {
-constexpr uint32_t kMaxMaterialTextures = SourceTextureManager::kTextureLimit;
+constexpr uint32_t kMaxMaterialTextures = TextureTable::kTextureLimit;
 }
 
 void SkyRenderTask::Initialize(gpu::DevicePtr const& device, RenderBackendResources const& backend_resources,
-    RenderScene const& scene, SourceTextureManager const& texture_manager)
+    RenderScene const& scene, TextureTable const& texture_table)
 {
     pipeline_ = device->CreateComputePipeline("render_sky.cs");
     background_pipeline_ = device->CreateComputePipeline("copy_background.cs");
@@ -26,14 +26,14 @@ void SkyRenderTask::Initialize(gpu::DevicePtr const& device, RenderBackendResour
     sky_sampler_ = device->GetSampler(sampler_desc);
 
     descriptor_set_ = pipeline_->CreateDescriptorSet();
-    UpdateBindings(backend_resources, scene, texture_manager);
+    UpdateBindings(backend_resources, scene, texture_table);
 }
 
 void SkyRenderTask::UpdateBindings(RenderBackendResources const& backend_resources, RenderScene const& scene,
-    SourceTextureManager const& texture_manager)
+    TextureTable const& texture_table)
 {
     std::vector<gpu::ImageDescriptor> image_descriptors(kMaxMaterialTextures);
-    texture_manager.BuildDescriptorArray(kMaxMaterialTextures, image_descriptors);
+    texture_table.BuildDescriptorArray(kMaxMaterialTextures, image_descriptors);
 
     descriptor_set_->Clear();
     descriptor_set_->BindBuffer(*backend_resources.inverse_view_proj_buffer, 0);

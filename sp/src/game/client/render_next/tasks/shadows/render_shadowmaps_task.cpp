@@ -2,7 +2,7 @@
 #include "render_shadowmaps_task.h"
 #include "../../core/render_task_context.h"
 #include "../../backend/render_backend.h"
-#include "../../source_adapter/materials/source_texture_manager.h"
+#include "../../core/texture_table.h"
 #include "../../core/render_scene.h"
 #include "../../core/render_settings.h"
 #include "../../core/log.h"
@@ -19,7 +19,7 @@
 
 namespace
 {
-constexpr uint32_t kMaxMaterialTextures = SourceTextureManager::kTextureLimit;
+constexpr uint32_t kMaxMaterialTextures = TextureTable::kTextureLimit;
 
 bool OutsideCascade(RenderScene::CasterBounds const& bounds, ShadowMatrix const& cascade)
 {
@@ -803,7 +803,7 @@ void UpdateCascades(RenderTaskContext& context)
 }
 
 void RenderShadowmapsTask::Initialize(gpu::DevicePtr const& device, RenderScene const& scene,
-    SourceTextureManager const& texture_manager)
+    TextureTable const& texture_table)
 {
     gpu::GraphicsPipelineDesc pipeline_desc;
     pipeline_desc.vs_filename = "render_shadowmap.vs";
@@ -824,13 +824,13 @@ void RenderShadowmapsTask::Initialize(gpu::DevicePtr const& device, RenderScene 
     texture_sampler_ = device->GetSampler(sampler_desc);
 
     descriptor_set_ = pipeline_->CreateDescriptorSet();
-    UpdateSceneBindings(scene, texture_manager);
+    UpdateSceneBindings(scene, texture_table);
 }
 
-void RenderShadowmapsTask::UpdateSceneBindings(RenderScene const& scene, SourceTextureManager const& texture_manager)
+void RenderShadowmapsTask::UpdateSceneBindings(RenderScene const& scene, TextureTable const& texture_table)
 {
     std::vector<gpu::ImageDescriptor> image_descriptors(kMaxMaterialTextures);
-    texture_manager.BuildDescriptorArray(kMaxMaterialTextures, image_descriptors);
+    texture_table.BuildDescriptorArray(kMaxMaterialTextures, image_descriptors);
 
     descriptor_set_->Clear();
     bound_ids_ = nullptr;
@@ -841,7 +841,7 @@ void RenderShadowmapsTask::UpdateSceneBindings(RenderScene const& scene, SourceT
     descriptor_set_->BindBuffer(*scene.materials.GpuBuffer(), 8);
     descriptor_set_->BindImageArray(image_descriptors, 0, 1);
     descriptor_set_->BindSampler(*texture_sampler_, 0, 2);
-    texture_manager.BindMaterialSamplers(*descriptor_set_);
+    texture_table.BindMaterialSamplers(*descriptor_set_);
 }
 
 char const* RenderShadowmapsTask::GetName() const

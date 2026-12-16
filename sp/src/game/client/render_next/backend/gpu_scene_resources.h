@@ -9,13 +9,7 @@
 #include <unordered_map>
 #include <vector>
 
-class SourceTextureManager;
 struct RenderScene;
-struct SkyFaceSource;
-
-void UploadSkyboxTexturesToGpu(gpu::DevicePtr const& device, gpu::CommandBuffer& cmd_buffer,
-    std::unordered_map<gpu::Image*, gpu::ImageLayout>& image_layouts, std::array<SkyFaceSource, 6> const& skybox_texture_names,
-    SourceTextureManager& texture_manager, RenderScene& out_scene);
 
 // Uploads one packed atlas layer (0 Full, 1 NoSun, 2 BounceSky) and waits for the copy, then
 // releases the CPU pixels. UploadLightmapPair keeps the textures uploaded this way.

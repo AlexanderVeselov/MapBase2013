@@ -3,14 +3,14 @@
 #include "../core/render_task_context.h"
 #include "../core/render_settings.h"
 #include "../backend/render_backend.h"
-#include "../source_adapter/materials/source_texture_manager.h"
+#include "../core/texture_table.h"
 #include "../core/render_scene.h"
 
 #include <algorithm>
 
 namespace
 {
-constexpr uint32_t kMaxMaterialTextures = SourceTextureManager::kTextureLimit;
+constexpr uint32_t kMaxMaterialTextures = TextureTable::kTextureLimit;
 constexpr uint32_t kMaxShadowmaps = RenderScene::kMaxShadowmaps;
 }
 
@@ -138,12 +138,12 @@ void DrawSceneTask::CreatePipelines(bool hdr)
 }
 
 void DrawSceneTask::UpdateSceneBindings(gpu::BufferPtr const& camera_buffer, RenderScene const& scene,
-    SourceTextureManager const& texture_manager)
+    TextureTable const& texture_table)
 {
     std::vector<gpu::ImageDescriptor> image_descriptors(kMaxMaterialTextures);
-    texture_manager.BuildDescriptorArray(kMaxMaterialTextures, image_descriptors);
+    texture_table.BuildDescriptorArray(kMaxMaterialTextures, image_descriptors);
     std::vector<gpu::ImageDescriptor> cubemap_descriptors(kMaxMaterialTextures);
-    texture_manager.BuildDescriptorArray(kMaxMaterialTextures, cubemap_descriptors, true);
+    texture_table.BuildDescriptorArray(kMaxMaterialTextures, cubemap_descriptors, true);
     std::vector<gpu::ImageDescriptor> shadowmap_descriptors(kMaxShadowmaps);
     for (uint32_t shadowmap_index = 0; shadowmap_index < kMaxShadowmaps; ++shadowmap_index)
     {
@@ -183,7 +183,7 @@ void DrawSceneTask::UpdateSceneBindings(gpu::BufferPtr const& camera_buffer, Ren
         set.BindImage(*(scene.flashlight_depth ? scene.flashlight_depth : scene.fallback_shadowmap_texture), 6, 3);
         set.BindImageArray(image_descriptors, 0, 1);
         set.BindSampler(*texture_sampler_, 0, 2);
-        texture_manager.BindMaterialSamplers(set);
+        texture_table.BindMaterialSamplers(set);
         set.BindSampler(*lightmap_sampler_, 1, 2);
         set.BindSampler(*shadowmap_sampler_, 2, 2);
         set.BindImage(*(scene.lightmap_texture ? scene.lightmap_texture : scene.fallback_lightmap_texture), 0, 3);

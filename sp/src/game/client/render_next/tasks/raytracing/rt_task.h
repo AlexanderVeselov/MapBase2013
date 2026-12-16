@@ -15,7 +15,7 @@
 #include <array>
 #include <vector>
 
-class SourceTextureManager;
+class TextureTable;
 struct RenderScene;
 
 // Experimental ray traced passes, intersected by RadeonRays' DX12 compute backend (the client is
@@ -37,7 +37,7 @@ public:
 
     void Initialize(gpu::DevicePtr const& device);
     void UpdateSceneBindings(gpu::BufferPtr const& camera_buffer, RenderScene const& scene,
-        SourceTextureManager const& texture_manager);
+        TextureTable const& texture_table);
     void Reset();
     char const* GetName() const override;
     void Execute(RenderTaskContext& context) override;

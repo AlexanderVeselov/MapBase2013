@@ -4,6 +4,7 @@
 #include "gpu_descriptor_set.hpp"
 #include "gpu_device.hpp"
 #include "gpu_image.hpp"
+#include "../../core/texture_table.h"
 
 #include <cstdint>
 #include <array>
@@ -12,23 +13,20 @@
 #include <unordered_map>
 #include <vector>
 
-class SourceTextureManager
+class SourceTextureManager final : public TextureTable
 {
 public:
-    static constexpr uint32_t kTextureLimit = 2048;
     enum class Usage { kRaw, kSrgb, kCubemap, kSkyRGBS, kSkyHDR };
-    void BindMaterialSamplers(gpu::DescriptorSet& descriptors) const;
+    void BindMaterialSamplers(gpu::DescriptorSet& descriptors) const override;
     void Reset();
 
     uint32_t LoadTexture(gpu::DevicePtr const& device, gpu::CommandBuffer& cmd_buffer,
         std::unordered_map<gpu::Image*, gpu::ImageLayout>& image_layouts, char const* texture_name, Usage usage = Usage::kRaw, int frame = 0);
 
-    uint32_t GetTextureCount() const;
+    uint32_t GetTextureCount() const override;
     gpu::ImagePtr const& GetTexture(uint32_t texture_id) const;
-    // Cube maps live in the same id space as 2D textures but need TextureCube views: the 2D array
-    // gets the fallback texture in cube slots and the cube array the fallback cube in 2D slots.
     void BuildDescriptorArray(uint32_t count, std::vector<gpu::ImageDescriptor>& out_descriptors,
-        bool cubemaps = false) const;
+        bool cubemaps) const override;
 
 private:
     void EnsureFallbackTexture(gpu::DevicePtr const& device, gpu::CommandBuffer& cmd_buffer,

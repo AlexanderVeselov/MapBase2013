@@ -8,7 +8,7 @@
 #include "gpu_pipeline.hpp"
 #include "gpu_sampler.hpp"
 
-class SourceTextureManager;
+class TextureTable;
 struct RenderScene;
 
 class DrawSceneTask final : public RenderTask
@@ -22,7 +22,7 @@ public:
 
     void Initialize(gpu::DevicePtr const& device, gpu::BufferPtr const& camera_buffer, RenderScene const& scene,
         PassType pass_type);
-    void UpdateSceneBindings(gpu::BufferPtr const& camera_buffer, RenderScene const& scene, SourceTextureManager const& texture_manager);
+    void UpdateSceneBindings(gpu::BufferPtr const& camera_buffer, RenderScene const& scene, TextureTable const& texture_table);
     char const* GetName() const override;
     void Execute(RenderTaskContext& context) override;
 

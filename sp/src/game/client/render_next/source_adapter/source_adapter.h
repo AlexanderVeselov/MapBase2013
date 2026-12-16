@@ -22,6 +22,9 @@ public:
     char const* GetLevelName() const;
     char const* GetSkyName() const;
     void GetSkyboxFaces(std::array<SkyFaceSource, 6>& out_texture_names) const;
+    // Loads the sv_skyname faces into the texture table and points the scene's sky faces at them.
+    void LoadSkybox(RenderScene& scene, gpu::DevicePtr const& device, gpu::CommandBuffer& cmd_buffer,
+        std::unordered_map<gpu::Image*, gpu::ImageLayout>& image_layouts, SourceTextureManager& texture_manager) const;
 
     void BuildWorldScene(char const* level_name, RenderScene& out_scene, gpu::DevicePtr const& device,
         gpu::CommandBuffer& cmd_buffer, std::unordered_map<gpu::Image*, gpu::ImageLayout>& image_layouts,

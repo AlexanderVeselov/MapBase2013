@@ -2,7 +2,7 @@
 #include "rt_task.h"
 #include "../../core/render_task_context.h"
 #include "../../backend/render_backend.h"
-#include "../../source_adapter/materials/source_texture_manager.h"
+#include "../../core/texture_table.h"
 #include "../../core/render_scene.h"
 #include "../../core/render_settings.h"
 #include "../../core/log.h"
@@ -19,7 +19,7 @@
 
 namespace
 {
-constexpr uint32_t kMaxMaterialTextures = SourceTextureManager::kTextureLimit;
+constexpr uint32_t kMaxMaterialTextures = TextureTable::kTextureLimit;
 constexpr uint32_t kMaxShadowmaps = 4;
 // RtTriangle flags and markers, as in rt_common.hlsli.
 constexpr uint32_t kTriangleAlphaTest = 1;
@@ -164,14 +164,14 @@ void RayTracingTask::Initialize(gpu::DevicePtr const& device)
 }
 
 void RayTracingTask::UpdateSceneBindings(gpu::BufferPtr const& camera_buffer, RenderScene const& scene,
-    SourceTextureManager const& texture_manager)
+    TextureTable const& texture_table)
 {
     bindings_ready_ = false;
     if (!prepass_set_ || !scene.instances.GpuBuffer() || !scene.vertices.GpuBuffer())
         return;
 
     std::vector<gpu::ImageDescriptor> textures(kMaxMaterialTextures);
-    texture_manager.BuildDescriptorArray(kMaxMaterialTextures, textures);
+    texture_table.BuildDescriptorArray(kMaxMaterialTextures, textures);
 
     // The prepass runs the opaque pass's shaders, so it takes the same bindings (draw_scene_task.cpp).
     gpu::DescriptorSet& prepass = *prepass_set_;
@@ -199,12 +199,12 @@ void RayTracingTask::UpdateSceneBindings(gpu::BufferPtr const& camera_buffer, Re
     resolve.BindBuffer(*scene.instances.GpuBuffer(), 10);
     resolve.BindImageArray(textures, 0, 1);
     resolve.BindSampler(*texture_sampler_, 0, 2);
-    texture_manager.BindMaterialSamplers(prepass);
-    texture_manager.BindMaterialSamplers(resolve);
+    texture_table.BindMaterialSamplers(prepass);
+    texture_table.BindMaterialSamplers(resolve);
 
     // ShadeSurface at the reflection hits takes the opaque pass's bindings (DrawSceneTask).
     std::vector<gpu::ImageDescriptor> cubemaps(kMaxMaterialTextures);
-    texture_manager.BuildDescriptorArray(kMaxMaterialTextures, cubemaps, true);
+    texture_table.BuildDescriptorArray(kMaxMaterialTextures, cubemaps, true);
     std::vector<gpu::ImageDescriptor> shadowmaps(kMaxShadowmaps);
     for (uint32_t i = 0; i < kMaxShadowmaps; ++i)
     {
@@ -231,7 +231,7 @@ void RayTracingTask::UpdateSceneBindings(gpu::BufferPtr const& camera_buffer, Re
     TryBind([&] { shade.BindBuffer(*scene.indices.GpuBuffer(), 14); });
     TryBind([&] { shade.BindImageArray(textures, 0, 1); });
     TryBind([&] { shade.BindSampler(*texture_sampler_, 0, 2); });
-    texture_manager.BindMaterialSamplers(shade);
+    texture_table.BindMaterialSamplers(shade);
     TryBind([&] { shade.BindSampler(*lightmap_sampler_, 1, 2); });
     TryBind([&] { shade.BindSampler(*shadowmap_sampler_, 2, 2); });
     TryBind([&] { shade.BindImage(*(scene.lightmap_texture ? scene.lightmap_texture : placeholder), 0, 3); });
