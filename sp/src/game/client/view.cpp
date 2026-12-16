@@ -365,6 +365,7 @@ void CViewRender::LevelInit( void )
 void CViewRender::LevelShutdown( void )
 {
 	g_pScreenSpaceEffects->ShutdownScreenSpaceEffects( );
+	m_RenderNext->UnloadLevel();
 }
 
 //-----------------------------------------------------------------------------

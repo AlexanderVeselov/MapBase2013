@@ -192,12 +192,39 @@ static bool BuildLightGrid(LightmapAtlas& atlas, float cell)
     return true;
 }
 
+void UploadLightmapLayerNow(gpu::DevicePtr const& device, std::unordered_map<gpu::Image*, gpu::ImageLayout>& image_layouts,
+    RenderScene& scene, int layer, std::vector<uint16_t>& pixels)
+{
+    auto& atlas = scene.lightmap_atlas;
+    if (layer == 0)
+    {
+        // A layer the map does not have must not keep the previous map's texture.
+        for (gpu::ImagePtr* old : {&scene.lightmap_texture, &scene.no_sun_texture, &scene.bounce_texture})
+        {
+            if (*old && *old != scene.fallback_lightmap_texture)
+                image_layouts.erase(old->get());
+            old->reset();
+        }
+    }
+    gpu::ImagePtr& texture = layer == 0 ? scene.lightmap_texture : layer == 1 ? scene.no_sun_texture : scene.bounce_texture;
+    gpu::Queue& queue = device->GetQueue(gpu::QueueType::kGraphics);
+    gpu::CommandBufferPtr commands = queue.CreateCommandBuffer();
+    texture = CreateTextureImage(device, *commands, image_layouts, atlas.width, atlas.height,
+        gpu::ImageFormat::kRGBA16_Float, pixels.data(), pixels.size()*sizeof(uint16_t));
+    queue.Submit(std::move(commands));
+    queue.WaitIdle();
+    std::vector<uint16_t>().swap(pixels);
+    atlas.layers_uploaded = true;
+}
+
 void UploadLightmapPair(gpu::DevicePtr const& device, gpu::CommandBuffer& cmd_buffer,
     std::unordered_map<gpu::Image*, gpu::ImageLayout>& image_layouts, RenderScene& scene)
 {
     auto& atlas = scene.lightmap_atlas;
     auto upload = [&](gpu::ImagePtr& texture, std::vector<uint16_t> const& pixels)
     {
+        if (atlas.layers_uploaded)
+            return;
         if (texture && texture != scene.fallback_lightmap_texture)
             image_layouts.erase(texture.get());
         texture.reset();
@@ -225,6 +252,8 @@ void UploadLightmapPair(gpu::DevicePtr const& device, gpu::CommandBuffer& cmd_bu
     std::vector<uint32_t>().swap(grid);
     std::vector<uint16_t>().swap(atlas.bounce_pixels);
     std::vector<uint16_t>().swap(atlas.no_sun_pixels);
+    std::vector<uint16_t>().swap(atlas.pixels);
+    atlas.layers_uploaded = false;
 }
 
 void SyncRenderSceneToGpu(gpu::DevicePtr const& device, gpu::CommandBuffer& cmd_buffer,

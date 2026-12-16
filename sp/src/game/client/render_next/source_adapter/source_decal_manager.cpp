@@ -189,8 +189,8 @@ void SourceDecalManager::BuildGeometry(RenderScene const& scene, Vector const& p
             continue;
         }
 
-        Vertex const* vertices = scene.vertices.Data() + surface.first_vertex;
-        uint32_t const* indices = scene.indices.Data() + surface.first_index;
+        Vertex const* vertices = scene.vertices.At(surface.first_vertex);
+        uint32_t const* indices = scene.indices.At(surface.first_index);
         Vector basis_s, basis_t;
         ComputeDecalBasis(surface.normal, s_axis, basis_s, basis_t);
         uint32_t const piece_first_index = static_cast<uint32_t>(out_indices.size());
@@ -429,8 +429,8 @@ void SourceDecalManager::Update(RenderScene& scene, gpu::DevicePtr const& device
             || !Allocate(static_cast<uint32_t>(vertices.size()), static_cast<uint32_t>(indices.size()), pool_vertex,
                 pool_index))
             continue;
-        std::copy(vertices.begin(), vertices.end(), scene.vertices.Data() + pool_vertex);
-        std::copy(indices.begin(), indices.end(), scene.indices.Data() + pool_index);
+        std::copy(vertices.begin(), vertices.end(), scene.vertices.At(pool_vertex));
+        std::copy(indices.begin(), indices.end(), scene.indices.At(pool_index));
         scene.vertices.MarkDirtyRange(pool_vertex, static_cast<uint32_t>(vertices.size()));
         scene.indices.MarkDirtyRange(pool_index, static_cast<uint32_t>(indices.size()));
 

@@ -26,6 +26,8 @@ public:
         std::unordered_map<gpu::Image*, gpu::ImageLayout>& image_layouts, SourceTextureManager& texture_manager,
         SourceMaterialManager& material_manager) override;
 
+    void UnloadWorld();
+
     bool DrawsEntity(IClientRenderable const* renderable) const
     {
         // The prop cache already tracks membership in the current view.

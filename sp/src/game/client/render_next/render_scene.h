@@ -181,8 +181,9 @@ struct RenderScene
     static constexpr uint32_t kShadowmapResolution = sun_csm::resolution;
 
     // Also read by the ray traced sun shadows for the texture coordinates of alpha-tested hits.
-    MirroredBuffer<Vertex> vertices{gpu::BufferFlags::kShaderResource};
-    MirroredBuffer<uint32_t> indices{gpu::BufferFlags::kShaderResource};
+    // Chunked: the static geometry of a large map is hundreds of MB on the CPU.
+    MirroredBuffer<Vertex> vertices{gpu::BufferFlags::kShaderResource, 1, 16ull << 20};
+    MirroredBuffer<uint32_t> indices{gpu::BufferFlags::kShaderResource, 1, 16ull << 20};
     MirroredBuffer<SceneTransform> transforms{gpu::BufferFlags::kShaderResource, 512};
     MirroredBuffer<SceneTransform> prev_transforms{gpu::BufferFlags::kShaderResource, 512};
     unsigned vhv_count = 0;

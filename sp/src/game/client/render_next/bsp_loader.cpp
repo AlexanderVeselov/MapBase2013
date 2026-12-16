@@ -6,6 +6,7 @@
 #include "convar.h"
 #include "decal_geometry.h"
 #include "render_scene.h"
+#include "gpu_scene_resources.h"
 #include "source_adapter/source_scene_utils.h"
 #include "bspfile.h"
 #include "gamebspfile.h"
@@ -557,8 +558,10 @@ bool LoadBspLightingLumps(uint8_t const* file_data, size_t file_size, dheader_t 
     return true;
 }
 
+using LightmapLayerSink = std::function<void(int layer, std::vector<uint16_t>& pixels)>;
+
 std::vector<PackedLightmapRect> BuildLightmapAtlas(BspLoadData const& bsp, LightmapAtlas& atlas,
-    MirroredBuffer<FaceLightmap>& lightmaps)
+    MirroredBuffer<FaceLightmap>& lightmaps, LightmapLayerSink const& sink = {})
 {
     constexpr int kMaxAtlasDimension = 16384;
     constexpr int kAtlasWidth = 4096;
@@ -613,68 +616,73 @@ std::vector<PackedLightmapRect> BuildLightmapAtlas(BspLoadData const& bsp, Light
     if (lightmaps.Size() == 1)
         return rects;
 
-    atlas.pixels.resize(size_t(atlas.width) * atlas.height * 4, EncodeLightmapComponent(1.0f));
-    if (!bsp.no_sun_lighting.empty())
-        atlas.no_sun_pixels = atlas.pixels;
-    if (!bsp.bounce_lighting.empty())
-        atlas.bounce_pixels = atlas.pixels;
+    atlas.pixel_count = size_t(atlas.width) * atlas.height * 4;
     bool const ldr = g_pMaterialSystemHardwareConfig->GetHDRType() == HDR_TYPE_NONE;
-    for (size_t i = 0; i < rects.size(); ++i)
+    // Pack one layer at a time. A sink uploads and releases each before the next is allocated:
+    // three layers of a large map do not fit the 32-bit address space next to the BSP.
+    auto pack_layer = [&](std::vector<ColorRGBExp32> const& source, std::vector<uint16_t>& layer_pixels, int layer)
     {
-        PackedLightmapRect const& rect = rects[i];
-        if (!rect.valid)
-            continue;
+        layer_pixels.assign(atlas.pixel_count, EncodeLightmapComponent(1.0f));
+        for (size_t i = 0; i < rects.size(); ++i)
+        {
+            PackedLightmapRect const& rect = rects[i];
+            if (!rect.valid)
+                continue;
 
-        dface_t const& face = bsp.faces[i];
-        FaceLightmap& lightmap = lightmaps.Data()[rect.lightmap_index];
-        int const width = face.m_LightmapTextureSizeInLuxels[0] + 1;
-        int const height = face.m_LightmapTextureSizeInLuxels[1] + 1;
-        int const directions = lightmap.samples_per_style;
-        int const style_count = rect.height / (height + 2);
-        int const luxel_count = width * height;
-        // Keep all pages linear when runtime locals can be switched on.
-        // The distant solar term is recovered from Full minus NoSun.
-        bool const pack_ldr = ldr && atlas.local_sources.empty() && style_count == 1 && face.styles[0] == 0;
-        // 1: styled LDR. 2: full page already packed, NoSun still linear
-        // so the shader can insert direct sun before the nonlinear transfer.
-        lightmap.ldr_transfer = !ldr ? 0u : pack_ldr ? 2u : 1u;
-        lightmap.direction_stride = float(width + 2) / atlas.width;
-        lightmap.style_stride = float(height + 2) / atlas.height;
+            dface_t const& face = bsp.faces[i];
+            FaceLightmap& lightmap = lightmaps.Data()[rect.lightmap_index];
+            int const width = face.m_LightmapTextureSizeInLuxels[0] + 1;
+            int const height = face.m_LightmapTextureSizeInLuxels[1] + 1;
+            int const directions = lightmap.samples_per_style;
+            int const style_count = rect.height / (height + 2);
+            int const luxel_count = width * height;
+            // Keep all pages linear when runtime locals can be switched on.
+            // The distant solar term is recovered from Full minus NoSun.
+            bool const pack_ldr = ldr && atlas.local_sources.empty() && style_count == 1 && face.styles[0] == 0;
+            // 1: styled LDR. 2: full page already packed, NoSun still linear
+            // so the shader can insert direct sun before the nonlinear transfer.
+            lightmap.ldr_transfer = !ldr ? 0u : pack_ldr ? 2u : 1u;
+            lightmap.direction_stride = float(width + 2) / atlas.width;
+            lightmap.style_stride = float(height + 2) / atlas.height;
 
-        auto pack = [&](std::vector<ColorRGBExp32> const& lighting, std::vector<uint16_t>& pixels) {
-            ColorRGBExp32 const* samples = lighting.data() + face.lightofs / sizeof(ColorRGBExp32);
-            // VRAD packs each style as one flat map followed by the three directional maps.
-            for (int style = 0; style < style_count; ++style)
-            {
-                int const base_y = rect.y + (height + 2) * style;
-                for (int y = -1; y <= height; ++y)
+            auto pack = [&](std::vector<ColorRGBExp32> const& lighting, std::vector<uint16_t>& pixels) {
+                ColorRGBExp32 const* samples = lighting.data() + face.lightofs / sizeof(ColorRGBExp32);
+                // VRAD packs each style as one flat map followed by the three directional maps.
+                for (int style = 0; style < style_count; ++style)
                 {
-                    for (int x = -1; x <= width; ++x)
+                    int const base_y = rect.y + (height + 2) * style;
+                    for (int y = -1; y <= height; ++y)
                     {
-                        int const index = std::clamp(y, 0, height - 1) * width + std::clamp(x, 0, width - 1);
-                        std::array<Vector, 4> luxels;
-                        for (int direction = 0; direction < directions; ++direction)
-                            luxels[direction] = DecodeLightmapLuxel(samples[index + luxel_count * direction]);
-                        if (pack_ldr && &pixels == &atlas.pixels)
-                            ConvertLdrLightmapLuxels(luxels, directions);
-                        for (int direction = 0; direction < directions; ++direction)
+                        for (int x = -1; x <= width; ++x)
                         {
-                            int const base_x = rect.x + (width + 2) * direction;
-                            uint16_t* pixel = pixels.data() + (size_t(base_y + y + 1) * atlas.width + base_x + x + 1) * 4;
-                            for (int channel = 0; channel < 3; ++channel)
-                                pixel[channel] = EncodeLightmapComponent(luxels[direction][channel]);
+                            int const index = std::clamp(y, 0, height - 1) * width + std::clamp(x, 0, width - 1);
+                            std::array<Vector, 4> luxels;
+                            for (int direction = 0; direction < directions; ++direction)
+                                luxels[direction] = DecodeLightmapLuxel(samples[index + luxel_count * direction]);
+                            if (pack_ldr && layer == 0)
+                                ConvertLdrLightmapLuxels(luxels, directions);
+                            for (int direction = 0; direction < directions; ++direction)
+                            {
+                                int const base_x = rect.x + (width + 2) * direction;
+                                uint16_t* pixel = pixels.data() + (size_t(base_y + y + 1) * atlas.width + base_x + x + 1) * 4;
+                                for (int channel = 0; channel < 3; ++channel)
+                                    pixel[channel] = EncodeLightmapComponent(luxels[direction][channel]);
+                            }
                         }
                     }
+                    samples += luxel_count * directions;
                 }
-                samples += luxel_count * directions;
-            }
-        };
-        pack(bsp.lighting, atlas.pixels);
-        if (!atlas.no_sun_pixels.empty())
-            pack(bsp.no_sun_lighting, atlas.no_sun_pixels);
-        if (!atlas.bounce_pixels.empty())
-            pack(bsp.bounce_lighting, atlas.bounce_pixels);
-    }
+            };
+            pack(source, layer_pixels);
+        }
+        if (sink)
+            sink(layer, layer_pixels);
+    };
+    pack_layer(bsp.lighting, atlas.pixels, 0);
+    if (!bsp.no_sun_lighting.empty())
+        pack_layer(bsp.no_sun_lighting, atlas.no_sun_pixels, 1);
+    if (!bsp.bounce_lighting.empty())
+        pack_layer(bsp.bounce_lighting, atlas.bounce_pixels, 2);
 
     return rects;
 }
@@ -690,7 +698,7 @@ bool RefreshLightmapAtlas(LightmapAtlas& atlas, bool has_sun_pair)
     // One attempt per bakemap: clear the request whatever the outcome.
     struct ClearRebake { ~ClearRebake() { g_rebake_rays = 0; } } clear_rebake;
     g_rebake_done = false;
-    if ((atlas.requested_mode == requested && !retry && !rebake) || atlas.pixels.empty() || atlas.source_path.empty())
+    if ((atlas.requested_mode == requested && !retry && !rebake) || !atlas.pixel_count || atlas.source_path.empty())
         return false;
     // Retry only on the next change, never once per frame on an I/O failure.
     atlas.requested_mode = requested;
@@ -719,7 +727,7 @@ bool RefreshLightmapAtlas(LightmapAtlas& atlas, bool has_sun_pair)
     // Same BSP hash and same face lump guarantee identical UVs and descriptors.
     MirroredBuffer<FaceLightmap> temp;
     BuildLightmapAtlas(bsp, next, temp);
-    if (next.width != atlas.width || next.height != atlas.height || next.pixels.size() != atlas.pixels.size())
+    if (next.width != atlas.width || next.height != atlas.height || next.pixels.size() != atlas.pixel_count)
         return false;
     atlas.pixels.swap(next.pixels);
     atlas.no_sun_pixels.swap(next.no_sun_pixels);
@@ -1935,7 +1943,30 @@ void LoadBsp(char const* filename, RenderScene& io_scene, gpu::DevicePtr const& 
         }
     }
 
-    std::vector<PackedLightmapRect> face_lightmap_rects = BuildLightmapAtlas(bsp, out_lightmap_atlas, io_scene.face_lightmaps);
+    // Keep only the lumps world geometry still reads and release the file before the lightmap
+    // atlas is packed: together they do not fit the 32-bit address space on a large map.
+    dheader_t caster_hdr = hdr;
+    std::vector<uint8_t> caster_bytes(sizeof(dheader_t));
+    for (int lump = 0; lump < HEADER_LUMPS; ++lump)
+    {
+        lump_t& l = caster_hdr.lumps[lump];
+        bool const keep = lump == LUMP_BRUSHES || lump == LUMP_BRUSHSIDES || lump == LUMP_LEAFBRUSHES
+            || lump == LUMP_NODES || lump == LUMP_LEAFS;
+        if (!keep || l.fileofs <= 0 || l.filelen <= 0 || size_t(l.fileofs) + size_t(l.filelen) > bsp_size)
+        {
+            l.fileofs = l.filelen = 0;
+            continue;
+        }
+        size_t const offset = caster_bytes.size();
+        caster_bytes.insert(caster_bytes.end(), bsp_bytes + l.fileofs, bsp_bytes + l.fileofs + l.filelen);
+        l.fileofs = int(offset);
+    }
+    bsp_file_data.Purge();
+    bsp_bytes = nullptr;
+    bsp_size = 0;
+
+    std::vector<PackedLightmapRect> face_lightmap_rects = BuildLightmapAtlas(bsp, out_lightmap_atlas, io_scene.face_lightmaps,
+        [&](int layer, std::vector<uint16_t>& pixels) { UploadLightmapLayerNow(device, image_layouts, io_scene, layer, pixels); });
     if (bsp.models.empty())
     {
         return;
@@ -1959,7 +1990,7 @@ void LoadBsp(char const* filename, RenderScene& io_scene, gpu::DevicePtr const& 
         {}
     };
 
-    geometry_builder.BuildWorldGeometry(bsp_bytes, bsp_size, hdr);
+    geometry_builder.BuildWorldGeometry(caster_bytes.data(), caster_bytes.size(), caster_hdr);
     for (int submodel_index = 1; submodel_index < static_cast<int>(bsp.models.size()); ++submodel_index)
     {
         geometry_builder.BuildBrushModelGeometry(submodel_index, out_brush_model_ranges);

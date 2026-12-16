@@ -197,6 +197,7 @@ public:
     void Init() override;
     void Shutdown() override;
     void LoadLevel(char const* level_name) override;
+    void UnloadLevel() override;
     bool RenderView(CViewSetup const& view_setup, float fog_max_density, bool flashlight_on, bool preserve_background, CClientRenderablesList const* renderables) override;
     AutoExposure UpdateAutoExposure(float min_exposure, float max_exposure, float current_exposure,
         float* value) override;
@@ -262,6 +263,8 @@ private:
     uint32_t viewport_height_ = 0;
     bool initialized_ = false;
     bool ready_ = false;
+    // Between UnloadLevel and LoadLevel there is no scene to draw.
+    bool level_loaded_ = false;
     bool release_callback_registered_ = false;
     bool shadowmaps_enabled_ = false;
     bool shadow_warning_ = false;
@@ -410,6 +413,31 @@ bool RenderImpl::OwnsFlashlight() const
     return ready_ && r_rendernext.GetBool() && gpGlobals->framecount - composited_frame_ <= 2;
 }
 
+void RenderImpl::UnloadLevel()
+{
+    if (!ready_)
+        return;
+
+    // Nothing recorded may reference the resources released below.
+    if (backend_.cmd_buffer)
+        SubmitRenderCommandsAndWait(backend_);
+    backend_.graphics_queue->WaitIdle();
+    backend_resources_.scene_color_texture.reset();
+    backend_resources_.velocity_texture.reset();
+    backend_resources_.depth_texture.reset();
+    taa_task_.ResetHistory(backend_);
+    backend_.image_layouts.clear();
+    texture_manager_.Reset();
+    material_manager_.Reset();
+    ray_tracing_task_.Reset();
+    engine_adapter_.UnloadWorld();
+    // Reset() keeps the vectors' capacity. Replace the scene to return its memory.
+    scene_ = RenderScene{};
+    bound_texture_count_ = 0;
+    has_previous_view_projection_ = false;
+    level_loaded_ = false;
+}
+
 void RenderImpl::LoadLevel(char const* level_name)
 {
     if (!ready_)
@@ -418,11 +446,12 @@ void RenderImpl::LoadLevel(char const* level_name)
     BuildScene(level_name);
     EnsureRenderCommandBuffer(backend_);
     SyncSceneToGpu();
+    level_loaded_ = true;
 }
 
 bool RenderImpl::RenderView(CViewSetup const& view_setup, float fog_max_density, bool flashlight_on, bool preserve_background, CClientRenderablesList const* renderables)
 {
-    if (!ready_)
+    if (!ready_ || !level_loaded_)
         return false;
 
     (void)flashlight_on; // RenderNext lights the flashlight itself (OwnsFlashlight).

@@ -71,7 +71,9 @@ struct LightmapAtlas
     static constexpr uint32_t kStyleCount = 255;
     int width = 1;
     int height = 1;
-    std::vector<uint16_t> pixels;
+    std::vector<uint16_t> pixels;  // released after the upload, see pixel_count
+    size_t pixel_count = 0;
+    bool layers_uploaded = false;  // the load uploaded each layer as it was packed
     std::vector<uint16_t> no_sun_pixels;
     std::vector<uint16_t> bounce_pixels;
     std::vector<uint32_t> static_depths;

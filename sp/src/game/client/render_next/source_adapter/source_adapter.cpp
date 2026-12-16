@@ -2,6 +2,7 @@
 #include "source_adapter.h"
 
 #include "../bsp_loader.h"
+#include "source_static_prop_lighting.h"
 #include "bspfile.h"
 #include "engine/ivmodelinfo.h"
 #include "materialsystem/imaterial.h"
@@ -128,6 +129,15 @@ void SourceAdapter::GetSkyboxFaces(std::array<SkyFaceSource, 6>& out_texture_nam
     {
         out_texture_names[face_index] = ResolveSkyFace(("skybox/" + sky_name + kSkyFaceSuffixes[face_index]).c_str());
     }
+}
+
+void SourceAdapter::UnloadWorld()
+{
+    build_cache_ = {};
+    model_manager_.Reset();
+    decal_manager_ = {};
+    renderable_entity_adapter_ = {};
+    ResetStaticPropLightingWorld();
 }
 
 void SourceAdapter::BuildWorldScene(char const* level_name, RenderScene& out_scene, gpu::DevicePtr const& device,
