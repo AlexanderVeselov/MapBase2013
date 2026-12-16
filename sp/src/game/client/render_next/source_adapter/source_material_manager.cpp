@@ -191,9 +191,13 @@ void ResolveMaterialProperties(IMaterial* material, Material& out_material)
     if (auto* value = DefinedMaterialVar(material, "$invertphongmask"); value && value->GetIntValue())
         out_material.flags |= Material::kInvertPhongMask;
 
+    // Studio models draw with AlphaModulate/ColorModulate set to the entity's render alpha and
+    // color, which overwrite $alpha and $color: their vars hold whatever the last draw left there
+    // (a fading prop's alpha). RenderNext applies the render alpha and color per instance.
+    bool const studio_model = material->GetMaterialVarFlag(MATERIAL_VAR_MODEL);
     bool found = false;
     IMaterialVar* alpha = material->FindVar("$alpha", &found, false);
-    if (found && alpha && alpha->IsDefined())
+    if (!studio_model && found && alpha && alpha->IsDefined())
         out_material.opacity = alpha->GetFloatValue();
 
     // CBaseVSShader::EvaluateBlendRequirements: texture alpha blends only without $alphatest, so an
@@ -208,7 +212,8 @@ void ResolveMaterialProperties(IMaterial* material, Material& out_material)
     if (auto* alpha2 = DefinedMaterialVar(material, "$alpha2"); alpha2 && alpha2->GetFloatValue() > 0.0f)
         out_material.opacity *= alpha2->GetFloatValue();
 
-    ReadMaterialTint(material, "$color", out_material.tint);
+    if (!studio_model)
+        ReadMaterialTint(material, "$color", out_material.tint);
     float color2[3] = {1.0f, 1.0f, 1.0f};
     ReadMaterialTint(material, "$color2", color2);
     for (int i = 0; i < 3; ++i)
