@@ -1,7 +1,7 @@
 #include "cbase.h"
 #include "source_light_adapter.h"
 
-#include "../scene/render_scene.h"
+#include "../../core/render_scene.h"
 #include "source_static_prop_lighting.h"
 #include "bspfile.h"
 #include "filesystem.h"

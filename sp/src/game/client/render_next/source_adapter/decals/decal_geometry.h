@@ -1,6 +1,6 @@
 #pragma once
 
-#include "bsp_loader.h"
+#include "../bsp/bsp_loader.h"
 
 #include <cmath>
 #include <cstdint>

@@ -1,9 +1,9 @@
 #include "cbase.h"
 #include "source_static_prop_lighting.h"
 
-#include "../scene/render_scene.h"
+#include "../../core/render_scene.h"
 #include "source_light_adapter.h"
-#include "source_model_manager.h"
+#include "../models/source_model_manager.h"
 #include "bspfile.h"
 #include "rt_lightmaps.h"
 #include "builddisp.h"

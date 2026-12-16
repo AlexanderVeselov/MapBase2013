@@ -1,9 +1,9 @@
 #include "cbase.h"
 #include "source_decal_manager.h"
 
-#include "../world/decal_geometry.h"
-#include "source_material_manager.h"
-#include "source_scene_utils.h"
+#include "decal_geometry.h"
+#include "../materials/source_material_manager.h"
+#include "../source_scene_utils.h"
 #include "iefx.h"
 #include "networkstringtable_clientdll.h"
 #include "gametrace.h"

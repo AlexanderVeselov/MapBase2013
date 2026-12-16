@@ -1,8 +1,8 @@
 #pragma once
 
-#include "../frame/render_graph.h"
+#include "../core/render_graph.h"
 #include "../backend/instanced_draws.h"
-#include "../source_adapter/source_texture_manager.h"
+#include "../source_adapter/materials/source_texture_manager.h"
 
 #include "gpu_descriptor_set.hpp"
 #include "gpu_pipeline.hpp"

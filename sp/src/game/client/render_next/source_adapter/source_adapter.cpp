@@ -1,9 +1,9 @@
 #include "cbase.h"
 #include "source_adapter.h"
 
-#include "../world/bsp_loader.h"
+#include "bsp/bsp_loader.h"
 #include "source_occlusion_query.h"
-#include "source_static_prop_lighting.h"
+#include "lighting/source_static_prop_lighting.h"
 #include "bspfile.h"
 #include "engine/ivmodelinfo.h"
 #include "materialsystem/imaterial.h"

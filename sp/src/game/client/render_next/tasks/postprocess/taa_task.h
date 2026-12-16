@@ -1,6 +1,6 @@
 #pragma once
 
-#include "../frame/render_graph.h"
+#include "../../core/render_graph.h"
 
 #include "gpu_descriptor_set.hpp"
 #include "gpu_pipeline.hpp"

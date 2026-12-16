@@ -10,9 +10,9 @@
 #include "engine/ivmodelinfo.h"
 #include "icliententity.h"
 #include "model_types.h"
-#include "source_scene_utils.h"
+#include "../source_scene_utils.h"
 #include "source_model_manager.h"
-#include "source_static_prop_lighting.h"
+#include "../lighting/source_static_prop_lighting.h"
 #include "dlight.h"
 #include "iefx.h"
 

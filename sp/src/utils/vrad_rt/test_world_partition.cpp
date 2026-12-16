@@ -1,4 +1,4 @@
-#include "scene/world_partition.h"
+#include "core/world_partition.h"
 
 namespace
 {

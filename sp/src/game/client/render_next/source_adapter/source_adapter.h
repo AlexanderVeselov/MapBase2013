@@ -1,10 +1,10 @@
 #pragma once
 
 #include "engine_adapter.h"
-#include "source_decal_manager.h"
-#include "source_light_adapter.h"
-#include "source_model_manager.h"
-#include "source_renderable_entity_adapter.h"
+#include "decals/source_decal_manager.h"
+#include "lighting/source_light_adapter.h"
+#include "models/source_model_manager.h"
+#include "models/source_renderable_entity_adapter.h"
 #include "source_scene_cache.h"
 
 #include <array>

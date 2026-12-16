@@ -1,8 +1,8 @@
 #pragma once
 
-#include "render_scene.h"
-#include "../source_adapter/source_material_manager.h"
-#include "../source_adapter/source_texture_manager.h"
+#include "../core/render_scene.h"
+#include "../source_adapter/materials/source_material_manager.h"
+#include "../source_adapter/materials/source_texture_manager.h"
 
 #include "gpu_buffer.hpp"
 #include "gpu_command_buffer.hpp"

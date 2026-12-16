@@ -1,6 +1,6 @@
 #pragma once
 
-#include "../scene/render_scene.h"
+#include "../../core/render_scene.h"
 
 #include <cstdint>
 #include <string>

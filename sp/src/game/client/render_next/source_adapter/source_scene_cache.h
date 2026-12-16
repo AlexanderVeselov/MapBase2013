@@ -1,7 +1,7 @@
 #pragma once
 
-#include "../scene/render_scene.h"
-#include "source_static_prop_lighting.h"
+#include "../core/render_scene.h"
+#include "lighting/source_static_prop_lighting.h"
 
 #include <unordered_map>
 #include <vector>
