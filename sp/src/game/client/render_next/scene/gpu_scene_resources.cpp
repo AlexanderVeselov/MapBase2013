@@ -1,6 +1,6 @@
 #include "cbase.h"
 #include "gpu_scene_resources.h"
-#include "render_backend.h"
+#include "../backend/render_backend.h"
 
 #include "mathlib/compressed_vector.h"
 #include "bspfile.h"

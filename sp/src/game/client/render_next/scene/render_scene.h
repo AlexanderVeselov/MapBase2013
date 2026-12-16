@@ -1,11 +1,11 @@
 #pragma once
 
-#include "bsp_loader.h"
-#include "local_shadow_cache.h"
-#include "sun_cascades.h"
-#include "mirrored_buffer.h"
+#include "../world/bsp_loader.h"
+#include "../shadows/local_shadow_cache.h"
+#include "../shadows/sun_cascades.h"
+#include "../backend/mirrored_buffer.h"
 #include "motion_history.h"
-#include "source_adapter/source_material_manager.h"
+#include "../source_adapter/source_material_manager.h"
 
 #include "gpu_command_buffer.hpp"
 #include "gpu_image.hpp"

@@ -7,12 +7,12 @@ set(CLIENT_HL2_RENDER_NEW_FACADE_SOURCES
 )
 
 set(CLIENT_HL2_RENDER_NEW_SOURCES
-    "${SOURCE_SDK_ROOT}/game/client/render_next/bsp_loader.cpp"
+    "${SOURCE_SDK_ROOT}/game/client/render_next/world/bsp_loader.cpp"
     "${SOURCE_SDK_ROOT}/game/client/render_next/tasks/copy_depth_task.cpp"
-    "${SOURCE_SDK_ROOT}/game/client/render_next/dx9_interop.cpp"
+    "${SOURCE_SDK_ROOT}/game/client/render_next/backend/dx9_interop.cpp"
     "${SOURCE_SDK_ROOT}/game/client/render_next/tasks/draw_scene_task.cpp"
-    "${SOURCE_SDK_ROOT}/game/client/render_next/gpu_scene_resources.cpp"
-    "${SOURCE_SDK_ROOT}/game/client/render_next/render_backend.cpp"
+    "${SOURCE_SDK_ROOT}/game/client/render_next/scene/gpu_scene_resources.cpp"
+    "${SOURCE_SDK_ROOT}/game/client/render_next/backend/render_backend.cpp"
     "${SOURCE_SDK_ROOT}/game/client/render_next/tasks/render_shadowmaps_task.cpp"
     "${SOURCE_SDK_ROOT}/game/client/render_next/tasks/rt_radeonrays_interop.cpp"
     "${SOURCE_SDK_ROOT}/game/client/render_next/tasks/rt_task.cpp"
@@ -24,7 +24,7 @@ set(CLIENT_HL2_RENDER_NEW_SOURCES
     "${SOURCE_SDK_ROOT}/game/client/render_next/source_adapter/source_renderable_entity_adapter.cpp"
     "${SOURCE_SDK_ROOT}/game/client/render_next/source_adapter/source_model_manager.cpp"
     "${SOURCE_SDK_ROOT}/game/client/render_next/source_adapter/source_texture_manager.cpp"
-    "${SOURCE_SDK_ROOT}/game/client/render_next/tasks/render_graph.cpp"
+    "${SOURCE_SDK_ROOT}/game/client/render_next/frame/render_graph.cpp"
     "${SOURCE_SDK_ROOT}/game/client/render_next/tasks/sky_render_task.cpp"
     "${SOURCE_SDK_ROOT}/game/client/render_next/tasks/taa_task.cpp"
     "${SOURCE_SDK_ROOT}/game/client/render_next/tasks/post_process_task.cpp"

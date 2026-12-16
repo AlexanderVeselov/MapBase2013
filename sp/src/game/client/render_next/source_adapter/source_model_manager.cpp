@@ -1,5 +1,5 @@
 #include "cbase.h"
-#include "../frame_timing.h"
+#include "../frame/frame_timing.h"
 #include "source_model_manager.h"
 
 #include "bone_setup.h"

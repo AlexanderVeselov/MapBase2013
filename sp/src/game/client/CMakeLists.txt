@@ -21,8 +21,8 @@ else()
 endif()
 
 if(SOURCE_SDK_RENDER_NEXT)
-    list(APPEND CLIENT_GAME_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/render_next/lightmap_baker.cpp")
-    list(APPEND CLIENT_NO_PCH_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/render_next/lightmap_baker.cpp")
+    list(APPEND CLIENT_GAME_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/render_next/world/lightmap_baker.cpp")
+    list(APPEND CLIENT_NO_PCH_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/render_next/world/lightmap_baker.cpp")
 endif()
 
 source_sdk_shared_library(client

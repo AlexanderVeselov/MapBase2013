@@ -3,8 +3,8 @@
 #include "gpu_command_buffer.hpp"
 #include "gpu_device.hpp"
 #include "gpu_image.hpp"
-#include "source_adapter/source_material_manager.h"
-#include "source_adapter/source_texture_manager.h"
+#include "source_material_manager.h"
+#include "source_texture_manager.h"
 
 #include <array>
 #include <string>

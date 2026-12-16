@@ -1,7 +1,7 @@
 #include "cbase.h"
 #include "source_adapter.h"
 
-#include "../bsp_loader.h"
+#include "../world/bsp_loader.h"
 #include "source_occlusion_query.h"
 #include "source_static_prop_lighting.h"
 #include "bspfile.h"

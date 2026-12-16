@@ -1,9 +1,9 @@
 #pragma once
 
-#include "render_graph.h"
+#include "../frame/render_graph.h"
 #include "../source_adapter/source_texture_manager.h"
 
-#include "../gpu_scene_resources.h"
+#include "../scene/gpu_scene_resources.h"
 
 #include "gpu_descriptor_set.hpp"
 #include "gpu_pipeline.hpp"

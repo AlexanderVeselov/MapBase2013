@@ -1,7 +1,7 @@
 #pragma once
 
 #include "model_types.h"
-#include "../render_scene.h"
+#include "../scene/render_scene.h"
 #include "source_model_manager.h"
 #include "source_scene_cache.h"
 #include <unordered_set>

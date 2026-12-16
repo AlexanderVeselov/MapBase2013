@@ -1,6 +1,6 @@
 #include "cbase.h"
 #include "render_graph.h"
-#include "../frame_timing.h"
+#include "frame_timing.h"
 
 void RenderGraph::Reset()
 {

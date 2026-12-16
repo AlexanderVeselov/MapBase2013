@@ -1,7 +1,7 @@
 #pragma once
 
-#include "../bsp_loader.h"
-#include "../render_scene.h"
+#include "../world/bsp_loader.h"
+#include "../scene/render_scene.h"
 
 #include "gpu_command_buffer.hpp"
 #include "gpu_device.hpp"

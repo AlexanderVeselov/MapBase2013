@@ -1,8 +1,8 @@
 #include "cbase.h"
 #include "render_shadowmaps_task.h"
 
-#include "../render_backend.h"
-#include "../local_shadow_budget.h"
+#include "../backend/render_backend.h"
+#include "../shadows/local_shadow_budget.h"
 #include "mathlib/vmatrix.h"
 
 #include <algorithm>

@@ -1,6 +1,6 @@
 set(CLIENT_EPISODIC_NO_PCH_SOURCES
-    "${SOURCE_SDK_ROOT}/game/client/render_next/bsp_loader.cpp"
-    "${SOURCE_SDK_ROOT}/game/client/render_next/dx9_interop.cpp"
+    "${SOURCE_SDK_ROOT}/game/client/render_next/world/bsp_loader.cpp"
+    "${SOURCE_SDK_ROOT}/game/client/render_next/backend/dx9_interop.cpp"
     "${SOURCE_SDK_ROOT}/game/client/render_next/tasks/rt_radeonrays_interop.cpp"
     "${SOURCE_SDK_ROOT}/public/bone_setup.cpp"
     "${SOURCE_SDK_ROOT}/public/client_class.cpp"

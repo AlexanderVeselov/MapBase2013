@@ -1,6 +1,6 @@
 #pragma once
 
-#include "render_scene.h"
+#include "../scene/render_scene.h"
 
 #include "gpu_api.hpp"
 #include "gpu_buffer.hpp"

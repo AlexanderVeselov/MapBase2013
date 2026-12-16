@@ -128,56 +128,135 @@ $Project "Client (Episodic)"
 			$File	"episodic\c_npc_puppet.cpp"
 		}
 
-		$Folder	"Render New"
+		$Folder "RenderNext"
 		{
 			$File "render_next\render_next.cpp"
+			{
+				$Configuration
+				{
+					$Compiler
+					{
+						$Create/UsePrecompiledHeader "Not Using Precompiled Headers"
+					}
+				}
+			}
 			$File "render_next\render_next.h"
-			$File "render_next\gpu_scene_resources.cpp"
-			$File "render_next\gpu_scene_resources.h"
-			$File "render_next\geometry_manager.h"
-			$File "render_next\source_adapter\source_texture_manager.cpp"
-			$File "render_next\source_adapter\source_texture_manager.h"
-			$File "render_next\render_backend.cpp"
-			$File "render_next\render_backend.h"
-			$File "render_next\render_scene.h"
-			$File "render_next\engine_adapter.h"
-			$File "render_next\source_adapter\source_adapter.cpp"
-			$File "render_next\source_adapter\source_adapter.h"
-			$File "render_next\source_adapter\source_decal_manager.cpp"
-			$File "render_next\source_adapter\source_decal_manager.h"
-			$File "render_next\decal_geometry.h"
-			$File "render_next\source_adapter\source_light_adapter.cpp"
-			$File "render_next\source_adapter\source_light_adapter.h"
-			$File "render_next\source_adapter\source_static_prop_lighting.cpp"
-			$File "render_next\source_adapter\source_static_prop_lighting.h"
-			$File "render_next\source_adapter\source_renderable_entity_adapter.cpp"
-			$File "render_next\source_adapter\source_renderable_entity_adapter.h"
-			$File "render_next\source_adapter\source_scene_cache.h"
-			$File "render_next\source_adapter\source_scene_utils.h"
-			$File "render_next\source_adapter\source_material_manager.cpp"
-			$File "render_next\source_adapter\source_material_manager.h"
-			$File "render_next\source_adapter\source_model_manager.cpp"
-			$File "render_next\source_adapter\source_model_manager.h"
+			$Folder "Backend"
+			{
+				$File "render_next\backend\dx9_interop.cpp"
+				{
+					$Configuration
+					{
+						$Compiler
+						{
+							$Create/UsePrecompiledHeader "Not Using Precompiled Headers"
+						}
+					}
+				}
+				$File "render_next\backend\dx9_interop.h"
+				$File "render_next\backend\instanced_draws.h"
+				$File "render_next\backend\mirrored_buffer.h"
+				$File "render_next\backend\render_backend.cpp"
+				$File "render_next\backend\render_backend.h"
+			}
+			$Folder "Frame"
+			{
+				$File "render_next\frame\frame_timing.h"
+				$File "render_next\frame\render_graph.cpp"
+				$File "render_next\frame\render_graph.h"
+			}
+			$Folder "Scene"
+			{
+				$File "render_next\scene\gpu_scene_resources.cpp"
+				$File "render_next\scene\gpu_scene_resources.h"
+				$File "render_next\scene\motion_history.h"
+				$File "render_next\scene\render_scene.h"
+				$File "render_next\scene\world_partition.h"
+			}
+			$Folder "Shadows"
+			{
+				$File "render_next\shadows\local_shadow_budget.h"
+				$File "render_next\shadows\local_shadow_cache.h"
+				$File "render_next\shadows\sun_cascades.h"
+			}
+			$Folder "Source Adapter"
+			{
+				$File "render_next\source_adapter\engine_adapter.h"
+				$File "render_next\source_adapter\source_adapter.cpp"
+				$File "render_next\source_adapter\source_adapter.h"
+				$File "render_next\source_adapter\source_decal_manager.cpp"
+				$File "render_next\source_adapter\source_decal_manager.h"
+				$File "render_next\source_adapter\source_light_adapter.cpp"
+				$File "render_next\source_adapter\source_light_adapter.h"
+				$File "render_next\source_adapter\source_material_manager.cpp"
+				$File "render_next\source_adapter\source_material_manager.h"
+				$File "render_next\source_adapter\source_model_manager.cpp"
+				$File "render_next\source_adapter\source_model_manager.h"
+				$File "render_next\source_adapter\source_occlusion_query.h"
+				$File "render_next\source_adapter\source_renderable_entity_adapter.cpp"
+				$File "render_next\source_adapter\source_renderable_entity_adapter.h"
+				$File "render_next\source_adapter\source_scene_cache.h"
+				$File "render_next\source_adapter\source_scene_utils.h"
+				$File "render_next\source_adapter\source_static_prop_lighting.cpp"
+				$File "render_next\source_adapter\source_static_prop_lighting.h"
+				$File "render_next\source_adapter\source_texture_manager.cpp"
+				$File "render_next\source_adapter\source_texture_manager.h"
+			}
 			$Folder "Tasks"
 			{
+				$File "render_next\tasks\auto_exposure_task.cpp"
+				$File "render_next\tasks\auto_exposure_task.h"
 				$File "render_next\tasks\copy_depth_task.cpp"
 				$File "render_next\tasks\copy_depth_task.h"
 				$File "render_next\tasks\draw_scene_task.cpp"
 				$File "render_next\tasks\draw_scene_task.h"
 				$File "render_next\tasks\post_process_task.cpp"
 				$File "render_next\tasks\post_process_task.h"
-				$File "render_next\tasks\auto_exposure_task.cpp"
-				$File "render_next\tasks\auto_exposure_task.h"
-				$File "render_next\tasks\render_graph.cpp"
-				$File "render_next\tasks\render_graph.h"
 				$File "render_next\tasks\render_shadowmaps_task.cpp"
 				$File "render_next\tasks\render_shadowmaps_task.h"
 				$File "render_next\tasks\rt_radeonrays_interop.cpp"
+				{
+					$Configuration
+					{
+						$Compiler
+						{
+							$Create/UsePrecompiledHeader "Not Using Precompiled Headers"
+						}
+					}
+				}
 				$File "render_next\tasks\rt_radeonrays_interop.h"
 				$File "render_next\tasks\rt_task.cpp"
 				$File "render_next\tasks\rt_task.h"
 				$File "render_next\tasks\sky_render_task.cpp"
 				$File "render_next\tasks\sky_render_task.h"
+				$File "render_next\tasks\taa_task.cpp"
+				$File "render_next\tasks\taa_task.h"
+			}
+			$Folder "World"
+			{
+				$File "render_next\world\bsp_loader.cpp"
+				{
+					$Configuration
+					{
+						$Compiler
+						{
+							$Create/UsePrecompiledHeader "Not Using Precompiled Headers"
+						}
+					}
+				}
+				$File "render_next\world\bsp_loader.h"
+				$File "render_next\world\decal_geometry.h"
+				$File "render_next\world\lightmap_baker.cpp"
+				{
+					$Configuration
+					{
+						$Compiler
+						{
+							$Create/UsePrecompiledHeader "Not Using Precompiled Headers"
+						}
+					}
+				}
+				$File "render_next\world\lightmap_baker.h"
 			}
 		}
 	}

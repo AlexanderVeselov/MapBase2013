@@ -2,13 +2,13 @@
 
 #ifdef SOURCE_SDK_RENDER_NEXT
 
-#include "render_scene.h"
-#include "gpu_scene_resources.h"
-#include "render_backend.h"
+#include "scene/render_scene.h"
+#include "scene/gpu_scene_resources.h"
+#include "backend/render_backend.h"
 #include "source_adapter/source_adapter.h"
 #include "source_adapter/source_material_manager.h"
 #include "source_adapter/source_texture_manager.h"
-#include "tasks/render_graph.h"
+#include "frame/render_graph.h"
 #include "tasks/sky_render_task.h"
 #include "tasks/render_shadowmaps_task.h"
 #include "tasks/rt_task.h"
@@ -17,7 +17,7 @@
 #include "tasks/post_process_task.h"
 #include "tasks/auto_exposure_task.h"
 #include "tasks/copy_depth_task.h"
-#include "dx9_interop.h"
+#include "backend/dx9_interop.h"
 #include "mathlib/vmatrix.h"
 #include "convar.h"
 #include "cdll_client_int.h"
@@ -41,7 +41,7 @@
 #include <memory>
 #include <string>
 #include <vector>
-#include "frame_timing.h"
+#include "frame/frame_timing.h"
 
 ConVar r_dynamic_shadows("r_dynamic_shadows", "0", FCVAR_ARCHIVE,
     "RenderNext: dynamic sun and local shadows (r_dynamic_shadows_local). Sun mode: "

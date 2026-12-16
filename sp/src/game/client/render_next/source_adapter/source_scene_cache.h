@@ -1,6 +1,6 @@
 #pragma once
 
-#include "../render_scene.h"
+#include "../scene/render_scene.h"
 #include "source_static_prop_lighting.h"
 
 #include <unordered_map>

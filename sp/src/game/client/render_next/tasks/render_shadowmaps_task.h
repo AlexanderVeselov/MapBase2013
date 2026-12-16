@@ -1,7 +1,7 @@
 #pragma once
 
-#include "render_graph.h"
-#include "../instanced_draws.h"
+#include "../frame/render_graph.h"
+#include "../backend/instanced_draws.h"
 #include "../source_adapter/source_texture_manager.h"
 
 #include "gpu_buffer.hpp"

@@ -1,7 +1,7 @@
 #include "cbase.h"
 #include "source_material_manager.h"
 
-#include "../render_scene.h"
+#include "../scene/render_scene.h"
 
 #include "materialsystem/imaterial.h"
 #include "materialsystem/imaterialvar.h"

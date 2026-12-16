@@ -1,7 +1,7 @@
 #include "cbase.h"
 #include "source_decal_manager.h"
 
-#include "../decal_geometry.h"
+#include "../world/decal_geometry.h"
 #include "source_material_manager.h"
 #include "source_scene_utils.h"
 #include "iefx.h"
