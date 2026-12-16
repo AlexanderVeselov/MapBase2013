@@ -328,6 +328,7 @@ void RenderImpl::Init()
         }
         catch (std::exception const& error)
         {
+            ReleaseDX9Interop();
             Warning("RenderNext initialization failed: %s\n", error.what());
         }
     }

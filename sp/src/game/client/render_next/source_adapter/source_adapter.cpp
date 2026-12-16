@@ -2,6 +2,7 @@
 #include "source_adapter.h"
 
 #include "../bsp_loader.h"
+#include "source_occlusion_query.h"
 #include "source_static_prop_lighting.h"
 #include "bspfile.h"
 #include "engine/ivmodelinfo.h"
@@ -10,6 +11,7 @@
 #include "materialsystem/imaterialvar.h"
 #include "materialsystem/itexture.h"
 #include "movevars_shared.h"
+#include "shaderapi/ishaderapi.h"
 #include "texture_group_names.h"
 #include "tier2/tier2.h"
 
@@ -103,6 +105,20 @@ SkyFaceSource ResolveSkyFace(char const* material_name)
     TryResolveMaterialTexture(material, "$basetexture", face.name);
     return face;
 }
+}
+
+void SourceQueryDeleter::operator()(void* handle) const
+{
+    api->DestroyOcclusionQueryObject(static_cast<ShaderAPIOcclusionQuery_t>(handle));
+}
+
+SourceOcclusionQuery CreateSourceOcclusionQuery()
+{
+    auto factory = Sys_GetFactory("shaderapidx9.dll");
+    auto* api = factory ? static_cast<IShaderAPI*>(factory(SHADERAPI_INTERFACE_VERSION, nullptr)) : nullptr;
+    if (!api)
+        return {};
+    return SourceOcclusionQuery(api->CreateOcclusionQueryObject(), SourceQueryDeleter{api});
 }
 
 char const* SourceAdapter::GetLevelName() const

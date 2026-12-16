@@ -1,4 +1,5 @@
 #include "dx9_interop.h"
+#include "source_adapter/source_occlusion_query.h"
 
 #include "d3d12_api.hpp"
 #include "d3d12_device.hpp"
@@ -37,7 +38,7 @@ struct SharedFrame
 
 struct InteropState
 {
-    IDirect3DDevice9Ex* device = nullptr; // The material system owns the device.
+    ComPtr<IDirect3DDevice9Ex> device;
     ComPtr<ID3D11Device> allocator;
     ComPtr<IDirect3DVertexShader9> vertex_shader;
     ComPtr<IDirect3DPixelShader9> pixel_shader;
@@ -61,29 +62,40 @@ void Check(HRESULT result, char const* operation)
     }
 }
 
-ComPtr<IDirect3DDevice9Ex> GetSourceDevice()
+// ShaderApi030 on Windows returns an IDirect3DQuery9 as its opaque query handle.
+// Keep this backend assumption local. A different handle representation may fault
+// even on QueryInterface, before it can return E_NOINTERFACE.
+HRESULT QueryNativeOcclusionQuery(void* handle, IDirect3DQuery9** result)
 {
-    // The Windows material-system API in this SDK does not expose its device.
-    // This slot is specific to the 32-bit SDK Base 2013 Singleplayer shader API.
-    constexpr DWORD kShaderApiTimestamp = 0x5429D743;
-    constexpr DWORD kShaderApiImageSize = 0x001A9000;
-    constexpr DWORD kDeviceRva = 0x001848FC;
+    __try
+    {
+        return static_cast<IUnknown*>(handle)->QueryInterface(IID_PPV_ARGS(result));
+    }
+    __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH)
+    {
+        return E_NOINTERFACE;
+    }
+}
 
-    auto const* module = reinterpret_cast<BYTE const*>(GetModuleHandleA("shaderapidx9.dll"));
-    if (!module)
-        return {};
+IDirect3DDevice9Ex* GetSourceDevice()
+{
+    // The material system calls ReleaseDX9Interop before resetting its resources.
+    if (interop.device)
+        return interop.device.Get();
 
-    auto const* dos = reinterpret_cast<IMAGE_DOS_HEADER const*>(module);
-    auto const* pe = reinterpret_cast<IMAGE_NT_HEADERS32 const*>(module + dos->e_lfanew);
-    if (pe->Signature != IMAGE_NT_SIGNATURE || pe->FileHeader.TimeDateStamp != kShaderApiTimestamp
-        || pe->OptionalHeader.SizeOfImage != kShaderApiImageSize)
-        return {};
+    auto source_query = CreateSourceOcclusionQuery();
+    if (!source_query)
+        return nullptr;
 
-    auto* device = *reinterpret_cast<IDirect3DDevice9* const*>(module + kDeviceRva);
-    ComPtr<IDirect3DDevice9Ex> device_ex;
-    if (device)
-        device->QueryInterface(IID_PPV_ARGS(&device_ex));
-    return device_ex;
+    ComPtr<IDirect3DQuery9> query;
+    Check(QueryNativeOcclusionQuery(source_query.get(), query.GetAddressOf()), "Query Source IDirect3DQuery9");
+    if (query->GetType() != D3DQUERYTYPE_OCCLUSION)
+        throw std::runtime_error("Unexpected Source DX9 query type");
+
+    ComPtr<IDirect3DDevice9> owner;
+    Check(query->GetDevice(&owner), "Get Source DX9 query device");
+    Check(owner.As(&interop.device), "Query Source IDirect3DDevice9Ex");
+    return interop.device.Get();
 }
 
 LUID GetAdapterLuid(IDirect3DDevice9Ex& device)
@@ -208,13 +220,13 @@ void WaitForDX9(SharedFrame& frame)
 
 gpu::DevicePtr CreateD3D12DeviceForD3D9Adapter(gpu::Api& api)
 {
-    auto source_device = GetSourceDevice();
+    auto* source_device = GetSourceDevice();
     if (!source_device)
-        throw std::runtime_error("Source DX9Ex device unavailable for this shaderapidx9.dll");
+        throw std::runtime_error("Cannot create Source DX9 occlusion query");
 
     auto& d3d12_api = static_cast<gpu::D3D12Api&>(api);
     ComPtr<IDXGIAdapter1> adapter;
-    Check(d3d12_api.GetDXGIFactory()->EnumAdapterByLuid(GetAdapterLuid(*source_device.Get()), IID_PPV_ARGS(&adapter)),
+    Check(d3d12_api.GetDXGIFactory()->EnumAdapterByLuid(GetAdapterLuid(*source_device), IID_PPV_ARGS(&adapter)),
         "Find Source adapter by LUID");
     auto device = std::make_unique<gpu::D3D12Device>(d3d12_api, adapter.Get());
     D3D12_FEATURE_DATA_FORMAT_SUPPORT format = {DXGI_FORMAT_B8G8R8A8_UNORM};
@@ -227,7 +239,7 @@ gpu::DevicePtr CreateD3D12DeviceForD3D9Adapter(gpu::Api& api)
 
 bool PrepareDX9Frame(gpu::Device& device, gpu::ImagePtr& color, gpu::ImagePtr& depth, gpu::ImagePtr* background)
 {
-    auto source_device = GetSourceDevice();
+    auto* source_device = GetSourceDevice();
     if (!source_device)
         return false;
 
@@ -244,10 +256,9 @@ bool PrepareDX9Frame(gpu::Device& device, gpu::ImagePtr& color, gpu::ImagePtr& d
         return false;
 
     auto& d3d12_device = static_cast<gpu::D3D12Device&>(device);
-    if (source_device.Get() != interop.device)
+    if (!interop.allocator)
     {
-        ReleaseDX9Interop();
-        LUID luid = GetAdapterLuid(*source_device.Get());
+        LUID luid = GetAdapterLuid(*source_device);
         LUID d3d12_luid = d3d12_device.GetD3D12Device()->GetAdapterLuid();
         if (luid.HighPart != d3d12_luid.HighPart || luid.LowPart != d3d12_luid.LowPart)
             throw std::runtime_error("Source switched graphics adapters");
@@ -259,7 +270,6 @@ bool PrepareDX9Frame(gpu::Device& device, gpu::ImagePtr& color, gpu::ImagePtr& d
         D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_11_0;
         Check(D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, &level, 1, D3D11_SDK_VERSION,
             &interop.allocator, nullptr, nullptr), "Create DX11 texture allocator");
-        interop.device = source_device.Get();
         InitializeCompositor();
     }
 
@@ -317,7 +327,7 @@ void CompositeDX9Frame(bool preserve_background, bool replay_debug)
     auto& frame = interop.frames[index];
     if (replay_debug && (!interop.device || !frame.pending))
         return;
-    auto& device = *interop.device;
+    auto& device = *interop.device.Get();
     Check(interop.saved_state->Capture(), "Capture Source render state");
 
     try
