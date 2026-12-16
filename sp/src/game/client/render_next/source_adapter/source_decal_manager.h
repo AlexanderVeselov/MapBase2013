@@ -88,6 +88,7 @@ private:
     // tell world placements from decals that land on an entity.
     std::vector<BspStaticDecal> pending_static_decals_;
     std::vector<RenderInstance> static_decal_instances_;
+    std::vector<WorldPartition::Id> static_decal_worlds_;
     std::unordered_map<std::string, DecalMaterial> materials_;
     std::deque<Decal> decals_;
     uint32_t pool_first_vertex_ = 0;

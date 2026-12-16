@@ -206,6 +206,8 @@ struct RenderScene
     static constexpr uint32_t kLocalResolution = 4096;
     static constexpr uint32_t kFlashlightResolution = 2048;
     static constexpr uint32_t kNoTile = 0xffffffffu;
+    // faces == 0 still contributes static light. Keep disabled lights out of the grid sum entirely.
+    static constexpr uint32_t kLocalDisabled = UINT32_MAX;
     static constexpr uint32_t kLocalCubeFlag = 1u << 16;  // LocalBinding.faces: low 16 bits are the first slot
     struct LocalFace
     {
@@ -235,6 +237,28 @@ struct RenderScene
     std::map<std::tuple<float, float, float, int>, uint32_t> local_ids;
     std::vector<float> local_fades;
     uint32_t world_instance_count = 0;
+    WorldPartition partition;
+    WorldPartition::Id active_world = 0;
+    // Parallel to instances on the CPU only. Geometry and GPU indices stay
+    // stable when a different component is selected.
+    std::vector<WorldPartition::Id> instance_worlds;
+
+    // Tag the range just appended by one face, batch or model. Any gaps
+    // left by model loaders without ownership information stay shared.
+    void SetInstanceWorld(uint32_t first, WorldPartition::Id world)
+    {
+        if (!partition.Count())
+            return;
+        instance_worlds.resize(first);
+        instance_worlds.resize(instances.Size(), world);
+    }
+
+    bool InActiveWorld(uint32_t index) const
+    {
+        return !active_world || index >= instance_worlds.size()
+            || WorldPartition::Matches(active_world, instance_worlds[index]);
+    }
+
     gpu::BufferPtr light_grid, grid_staging;
     gpu::ImagePtr local_atlas, local_static_atlas;
     local_shadows::StaticDepthCache local_static_depth;
@@ -267,6 +291,7 @@ struct RenderScene
     uint32_t static_order_count = UINT32_MAX;
     // World faces with SURF_SKY: a sun ray that reaches one sees the sky (VRAD's TestLine_DoesHitSky).
     std::vector<Vector> sky_triangles;
+    std::vector<WorldPartition::Id> sky_worlds; // one per triangle
     // light_environment SunSpreadAngle in degrees (VRAD's -softsun / g_SunAngularExtent).
     float sun_spread_angle = 0.0f;
     float min_world_light = 1.0f / 256.0f;
@@ -302,6 +327,10 @@ struct RenderScene
         local_faces.clear();
         local_projections = {};
         world_instance_count = 0;
+        partition = {};
+        active_world = 0;
+        instance_worlds.clear();
+        sky_worlds.clear();
         light_grid.reset();
         grid_staging.reset();
         local_atlas.reset();

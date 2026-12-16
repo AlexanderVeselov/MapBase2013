@@ -736,10 +736,61 @@ bool RefreshLightmapAtlas(LightmapAtlas& atlas, bool has_sun_pair)
     return true;
 }
 
+// The leaf prefix through numleafbrushes is shared by versions 0 and 1.
+// Read it before releasing the file; only the compact spatial index survives.
+static std::vector<WorldPartition::Membership> BuildWorldPartition(uint8_t const* data, size_t size,
+    dheader_t const& header, BspLoadData const& bsp, WorldPartition& partition)
+{
+    std::vector<darea_t> areas;
+    std::vector<dareaportal_t> portals;
+    std::vector<dnode_t> nodes;
+    std::vector<uint16_t> references;
+    auto const& lump = header.lumps[LUMP_LEAFS];
+    size_t const stride = lump.version == 0 ? sizeof(dleaf_version_0_t) : sizeof(dleaf_t);
+    if (!ReadLump(data, size, header.lumps[LUMP_AREAS], areas) || areas.size() <= 2
+        || !ReadLump(data, size, header.lumps[LUMP_AREAPORTALS], portals)
+        || !ReadLump(data, size, header.lumps[LUMP_NODES], nodes)
+        || !ReadLump(data, size, header.lumps[LUMP_LEAFFACES], references)
+        || (lump.version != 0 && lump.version != 1) || lump.fileofs <= 0 || lump.filelen <= 0
+        || size_t(lump.fileofs) + size_t(lump.filelen) > size || lump.filelen % stride)
+        return {};
+
+    std::vector<dleaf_t> leaves(lump.filelen / stride);
+    for (size_t i = 0; i < leaves.size(); ++i)
+    {
+        auto& leaf = leaves[i];
+        std::memcpy(&leaf, data + lump.fileofs + i * stride, sizeof(leaf));
+        if (leaf.numleaffaces && size_t(leaf.firstleafface) + leaf.numleaffaces > references.size())
+            return {};
+    }
+    if (!partition.Build(areas, portals, nodes, bsp.planes, leaves, bsp.models[0].headnode, CONTENTS_SOLID))
+        return {};
+
+    std::vector<WorldPartition::Membership> faces(bsp.faces.size());
+    for (size_t i = 0; i < leaves.size(); ++i)
+    {
+        auto const world = partition.LeafWorld(i);
+        if (!world)
+            continue;
+        auto const& leaf = leaves[i];
+        for (int j = 0; j < leaf.numleaffaces; ++j)
+        {
+            uint16_t face = references[leaf.firstleafface + j];
+            if (face < faces.size())
+                faces[face].Add(world);
+        }
+    }
+    DevMsg("RenderNext: %u disconnected worlds from %u BSP areas.\n",
+        unsigned(partition.Count()), unsigned(areas.size() - 1));
+    return faces;
+}
+
+using ShadowBatches = std::vector<std::vector<uint32_t>>;
+
 // VBSP removes invisible sides from the face lump. Reconstruct only solid
 // world blockers for the depth pass. Never upload their editor materials.
 void AppendInvisibleCasters(uint8_t const* data, size_t size, dheader_t const& header, BspLoadData const& bsp,
-    std::vector<Vertex>& vertices, std::vector<uint32_t>& indices)
+    std::vector<Vertex>& vertices, ShadowBatches& batches, WorldPartition const& partition)
 {
     std::vector<dnode_t> nodes;
     std::vector<dbrush_t> brushes;
@@ -792,6 +843,28 @@ void AppendInvisibleCasters(uint8_t const* data, size_t size, dheader_t const& h
             sky = sides[i].texinfo >= 0 && size_t(sides[i].texinfo) < bsp.texinfo.size()
                 && (bsp.texinfo[sides[i].texinfo].flags & (SURF_SKY | SURF_SKY2D));
         if (sky) continue;
+
+        // A solid leaf has no area. Use the whole brush's axial bounds (including
+        // bevels) to find adjacent empty space, even for its outward nodraw sides.
+        WorldPartition::Id world = 0;
+        if (partition.Count())
+        {
+            Vector lo(-FLT_MAX,-FLT_MAX,-FLT_MAX), hi(FLT_MAX,FLT_MAX,FLT_MAX);
+            unsigned axes = 0;
+            for (int i = brush.firstside; i < end; ++i)
+            {
+                if (sides[i].planenum >= bsp.planes.size()) continue;
+                auto const& p = bsp.planes[sides[i].planenum];
+                for (int a = 0; a < 3; ++a)
+                {
+                    if (p.normal[a] == 1.f) { hi[a] = p.dist; axes |= 1u << a; }
+                    if (p.normal[a] == -1.f) { lo[a] = -p.dist; axes |= 8u << a; }
+                }
+            }
+            if (axes == 63)
+                world = partition.ForBounds(lo.Base(), hi.Base());
+        }
+        auto& indices = batches[world];
         for (int i = brush.firstside; i < end; ++i)
         {
             auto const& side = sides[i];
@@ -860,6 +933,12 @@ struct BspGeometryBuilder
         uint32_t lightmap_index = 0;
     };
     std::vector<FaceRange> face_ranges;
+    std::vector<WorldPartition::Membership> face_worlds;
+
+    WorldPartition::Id FaceWorld(size_t index) const
+    {
+        return index < face_worlds.size() ? face_worlds[index].World() : 0;
+    }
 
     // The engine divides surface texture coordinates by the material's mapping size
     // (gl_matsysiface.cpp, disp_mapload.cpp), not by the texdata size VBSP stored: materials
@@ -1342,19 +1421,34 @@ struct BspGeometryBuilder
                 face_ranges.resize(bsp.faces.size());
                 face_ranges[model.firstface + face_offset] = {first_vertex, first_index, index_count, lightmap_index};
             }
-            on_range_built(first_vertex, first_index, index_count, material_index, lightmap_index);
+            on_range_built(model.firstface + face_offset, first_vertex, first_index, index_count, material_index, lightmap_index);
         }
     }
 
     void BuildWorldGeometry(uint8_t const* data, size_t size, dheader_t const& header)
     {
-        // Opaque world faces share a transform and need no material reads in
-        // the depth pass. Submit one indexed batch per cascade, not one per face.
-        std::vector<uint32_t> opaque;
+        // Keep the single depth draw per world, including invisible casters.
+        // Batch zero contains only unassigned or shared geometry.
+        ShadowBatches batches(scene.partition.Count() + 1);
         uint32_t opaque_material = UINT32_MAX;
-        BuildModelGeometry(bsp.models[0], true, [&](uint32_t first_vertex, uint32_t first_index, uint32_t index_count, uint32_t material_index, uint32_t lightmap_index)
+        BuildModelGeometry(bsp.models[0], true, [&](int face, uint32_t first_vertex, uint32_t first_index, uint32_t index_count, uint32_t material_index, uint32_t lightmap_index)
         {
             uint32_t id = AddRenderInstance(scene.instances, first_vertex, first_index, index_count, material_index, 0, lightmap_index);
+            auto world = FaceWorld(face);
+            if (scene.partition.Count() && bsp.faces[face].dispinfo != -1)
+            {
+                // VBSP emits displacements separately from LEAFFACES.
+                Vector lo = out_vertices[first_vertex].pos, hi = lo;
+                for (size_t j = first_vertex + 1; j < out_vertices.size(); ++j)
+                {
+                    lo = lo.Min(out_vertices[j].pos);
+                    hi = hi.Max(out_vertices[j].pos);
+                }
+                world = scene.partition.ForBounds(lo.Base(), hi.Base());
+                face_worlds[face].Add(world);
+                world = FaceWorld(face);
+            }
+            scene.SetInstanceWorld(id, world);
             // VBSP gives $translucent brushes window contents, which VRAD lets light through
             // (MASK_OPAQUE): they stay out of the depth batch like alpha-tested faces.
             if (scene.materials[material_index].alpha_test || scene.materials[material_index].blend != Material::kOpaque)
@@ -1362,16 +1456,20 @@ struct BspGeometryBuilder
             scene.instances.Data()[id].is_visible = RenderInstance::kColorOnly;
             opaque_material = material_index;
             for (uint32_t j = 0; j < index_count; ++j)
-                opaque.push_back(first_vertex + out_indices[first_index+j]);
+                batches[world].push_back(first_vertex + out_indices[first_index+j]);
         });
-        AppendInvisibleCasters(data, size, header, bsp, out_vertices, opaque);
+        AppendInvisibleCasters(data, size, header, bsp, out_vertices, batches, scene.partition);
         CollectSkyTriangles();
-        if (!opaque.empty())
+        for (WorldPartition::Id world = 0; world < batches.size(); ++world)
         {
+            auto const& opaque = batches[world];
+            if (opaque.empty())
+                continue;
             if (opaque_material == UINT32_MAX)
                 opaque_material = scene.materials.Append(Material{}).offset;
             uint32_t id = AddRenderInstance(scene.instances, 0, uint32_t(out_indices.size()),
                 uint32_t(opaque.size()), opaque_material, 0, 0);
+            scene.SetInstanceWorld(id, world);
             scene.instances.Data()[id].is_visible = RenderInstance::kShadowOnly;
             out_indices.insert(out_indices.end(),opaque.begin(),opaque.end());
         }
@@ -1407,7 +1505,10 @@ struct BspGeometryBuilder
             if (polygon.size() != size_t(face.numedges))
                 continue;
             for (size_t v = 2; v < polygon.size(); ++v)
+            {
                 scene.sky_triangles.insert(scene.sky_triangles.end(), {polygon[0], polygon[v - 1], polygon[v]});
+                scene.sky_worlds.push_back(FaceWorld(i));
+            }
         }
     }
 
@@ -1504,6 +1605,7 @@ struct BspGeometryBuilder
                     continue;
                 uint32_t instance = AddRenderInstance(scene.instances, first_vertex, first_index, index_count,
                     material_index, 0, range.lightmap_index);
+                scene.SetInstanceWorld(instance, FaceWorld(face_index));
                 scene.instances.Data()[instance].is_visible = RenderInstance::kDecal;
             }
         }
@@ -1556,6 +1658,7 @@ struct BspGeometryBuilder
             if (face.planenum >= bsp.planes.size())
                 continue;
             DecalSurface surface;
+            surface.world = FaceWorld(face_index);
             surface.first_vertex = range.first_vertex;
             surface.first_index = range.first_index;
             surface.index_count = range.index_count;
@@ -1581,7 +1684,7 @@ struct BspGeometryBuilder
         // then be submitted as a single depth draw while color and RT keep
         // the per-face material, lightmap and triangle records.
         uint32_t base = uint32_t(out_vertices.size());
-        BuildModelGeometry(bsp.models[submodel_index], false, [&](uint32_t first_vertex, uint32_t first_index, uint32_t index_count, uint32_t material_index, uint32_t lightmap_index)
+        BuildModelGeometry(bsp.models[submodel_index], false, [&](int, uint32_t first_vertex, uint32_t first_index, uint32_t index_count, uint32_t material_index, uint32_t lightmap_index)
         {
             for (uint32_t j = 0; j < index_count; ++j)
                 out_indices[first_index + j] += first_vertex - base;
@@ -1591,7 +1694,7 @@ struct BspGeometryBuilder
 };
 
 static void ReadStaticProps(uint8_t const* bsp_bytes, size_t bsp_size, dheader_t const& hdr,
-    std::vector<StaticPropInstance>& out_static_props)
+    WorldPartition const& partition, std::vector<StaticPropInstance>& out_static_props)
 {
     lump_t const& game_lump = hdr.lumps[LUMP_GAME_LUMP];
     if (game_lump.fileofs <= 0 || game_lump.filelen <= 0)
@@ -1700,6 +1803,7 @@ static void ReadStaticProps(uint8_t const* bsp_bytes, size_t bsp_size, dheader_t
     {
         return;
     }
+    auto const* prop_leaves = cursor;
     cursor += leaf_bytes;
 
     int prop_count = 0;
@@ -1723,6 +1827,17 @@ static void ReadStaticProps(uint8_t const* bsp_bytes, size_t bsp_size, dheader_t
             instance.skin = data.m_Skin;
             instance.flags = data.m_Flags;
             instance.lighting_origin = data.m_LightingOrigin;
+            if (partition.Count() && int(data.m_FirstLeaf) + data.m_LeafCount <= leaf_count)
+            {
+                WorldPartition::Membership worlds;
+                for (int j = 0; j < data.m_LeafCount; ++j)
+                {
+                    StaticPropLeafLump_t ref;
+                    std::memcpy(&ref, prop_leaves + (data.m_FirstLeaf + j) * sizeof(ref), sizeof(ref));
+                    worlds.Add(partition.LeafWorld(ref.m_Leaf));
+                }
+                instance.world = worlds.World();
+            }
         };
 
         if (static_prop_lump_info->version == 4)
@@ -1910,7 +2025,6 @@ void LoadBsp(char const* filename, RenderScene& io_scene, gpu::DevicePtr const& 
     }
 
     io_scene.min_world_light = (hdr.version >= 20 ? 1.0f : 20.0f) / 256.0f;
-    ReadStaticProps(bsp_bytes, bsp_size, hdr, out_static_props);
     ReadStaticDecals(bsp_bytes, bsp_size, hdr, out_decal_data.static_decals);
     io_scene.sun_spread_angle = ReadSunSpreadAngle(bsp_bytes, bsp_size, hdr);
     BspLoadData bsp = {};
@@ -1922,6 +2036,19 @@ void LoadBsp(char const* filename, RenderScene& io_scene, gpu::DevicePtr const& 
     out_lightmap_atlas.world_max = bsp.models[0].maxs;
     out_lightmap_atlas.source_hash = rtlight::Hash(bsp_bytes, bsp_size);
     if (!LoadBspLightingLumps(bsp_bytes, bsp_size, hdr, bsp, out_lightmap_atlas)) return;
+
+    auto face_worlds = BuildWorldPartition(bsp_bytes, bsp_size, hdr, bsp, io_scene.partition);
+    for (auto& light : out_lightmap_atlas.local_sources)
+    {
+        light.world = io_scene.partition.AtPoint(light.origin.Base());
+        // Emissive faces may lie exactly on the solid side of the BSP split.
+        if (!light.world && light.type == emit_surface)
+        {
+            Vector const sample = light.origin + light.direction * (1.f / 32.f);
+            light.world = io_scene.partition.AtPoint(sample.Base());
+        }
+    }
+    ReadStaticProps(bsp_bytes, bsp_size, hdr, io_scene.partition, out_static_props);
 
     // Keep only the metadata here. Studio models request the nearest baked probe on demand.
     std::vector<dcubemapsample_t> probes;
@@ -1987,7 +2114,8 @@ void LoadBsp(char const* filename, RenderScene& io_scene, gpu::DevicePtr const& 
         material_manager,
         out_lightmap_atlas,
         {},
-        {}
+        {},
+        std::move(face_worlds)
     };
 
     geometry_builder.BuildWorldGeometry(caster_bytes.data(), caster_bytes.size(), caster_hdr);

@@ -77,6 +77,8 @@ void SourceRenderableEntityAdapter::UpdateRenderableEntities(RenderScene& scene,
     scene.bones.Clear();
     scene.ambient_cubes.Truncate(build_cache.static_lighting_count);
     scene.instances.Truncate(scene.static_instance_count);
+    if (scene.partition.Count())
+        scene.instance_worlds.resize(scene.static_instance_count);
     scene.static_casters.resize(scene.static_instance_count);
 
     auto bind_reflections = [&](uint32_t first_instance, Vector const& lighting_origin)
@@ -124,6 +126,7 @@ void SourceRenderableEntityAdapter::UpdateRenderableEntities(RenderScene& scene,
                     RenderInstance::kInvalidBoneOffset, 0, device, cmd_buffer, image_layouts, texture_manager, material_manager,
                     nullptr, &prop))
                 continue;
+            scene.SetInstanceWorld(first, prop.world);
             bind_reflections(first, lighting_origin);
             // Legacy maps often disable shadows for the whole fence. Include the
             // opaque frame along with the mesh when the selected skin has a grate.
@@ -497,13 +500,17 @@ void SourceRenderableEntityAdapter::UpdateRenderableEntities(RenderScene& scene,
             continue;
         }
 
-        if (scene.local_atlas)
+        if (scene.local_atlas || scene.partition.Count())
         {
             Vector lo, hi;
             renderable->GetRenderBoundsWorldspace(lo, hi);
-            scene.static_casters.resize(scene.instances.Size());
-            for (uint32_t i = first_instance; i < scene.instances.Size(); ++i)
-                scene.static_casters[i] = {(hi + lo) * .5f, (hi - lo) * .5f};
+            scene.SetInstanceWorld(first_instance, scene.partition.ForBounds(lo.Base(), hi.Base()));
+            if (scene.local_atlas)
+            {
+                scene.static_casters.resize(scene.instances.Size());
+                for (uint32_t i = first_instance; i < scene.instances.Size(); ++i)
+                    scene.static_casters[i] = {(hi + lo) * .5f, (hi - lo) * .5f};
+            }
         }
 
         // A model's mesh ranges share a transform and palette. Preserve gaps

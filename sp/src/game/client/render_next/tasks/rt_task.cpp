@@ -48,9 +48,9 @@ constexpr uint32_t kResolveReflection = 1;
 
 // Opaque surfaces the rays may reach, whatever this frame's visibility: static props switch between
 // drawn and shadow-only as they enter and leave the view, so rt_resolve.cs decides per frame from the
-// instance table which hits count. The world's faces draw as kColorOnly instances and cast through one
-// merged kShadowOnly batch with a single material; CollectStatic keeps the faces, marked as casters,
-// and only the batch's invisible casters.
+// instance table which hits count. World faces draw as kColorOnly instances and cast through
+// merged kShadowOnly batches per world. CollectStatic keeps the faces, marked as casters,
+// and only the batches' invisible casters.
 bool IsTraced(RenderScene const& scene, RenderInstance const& instance)
 {
     if (instance.index_count < 3 || instance.material_index >= scene.materials.Size())
@@ -368,11 +368,11 @@ void RayTracingTask::EnsureTargets(RenderTaskContext& context)
     raster_ids_ = device_->CreateImage(width, height, gpu::ImageFormat::kRG32_UInt,
         gpu::ImageFlags::kRenderTarget | gpu::ImageFlags::kShaderResource);
     reflection_ = device_->CreateImage(width, height, gpu::ImageFormat::kRGBA16_Float,
-        gpu::ImageFlags::kStorage | gpu::ImageFlags::kShaderResource);
+        gpu::ImageFlags::kRenderTarget | gpu::ImageFlags::kStorage | gpu::ImageFlags::kShaderResource);
     depth_ = device_->CreateImage(width, height, gpu::ImageFormat::kR32_Typeless,
         gpu::ImageFlags::kDepthStencil | gpu::ImageFlags::kShaderResource);
     visibility_ = device_->CreateImage(width, height, gpu::ImageFormat::kR16_Float,
-        gpu::ImageFlags::kStorage | gpu::ImageFlags::kShaderResource);
+        gpu::ImageFlags::kRenderTarget | gpu::ImageFlags::kStorage | gpu::ImageFlags::kShaderResource);
 }
 
 // World space triangles of an instance: through its transform, or positions when skinned.
@@ -421,6 +421,7 @@ void RayTracingTask::AppendTriangles(RenderScene const& scene, uint32_t instance
 void RayTracingTask::CollectStatic(RenderScene const& scene, std::vector<uint32_t> const& casters)
 {
     static_casters_ = casters;
+    static_world_ = scene.active_world;
     static_collected_ = true;
     has_alpha_triangles_ = false;
     static_.triangles.clear();
@@ -455,6 +456,8 @@ void RayTracingTask::CollectStatic(RenderScene const& scene, std::vector<uint32_
     std::vector<Vector> const& sky = scene.sky_triangles;
     for (size_t i = 0; i + 2 < sky.size(); i += 3)
     {
+        if (!WorldPartition::Matches(scene.active_world, scene.sky_worlds[i / 3]))
+            continue;
         Triangle triangle = {};
         for (int axis = 0; axis < 3; ++axis)
         {
@@ -479,7 +482,7 @@ void RayTracingTask::CollectDynamic(RenderScene const& scene, uint32_t static_co
     for (uint32_t i = static_count; i < scene.instances.Size(); ++i)
     {
         RenderInstance const& instance = scene.instances[i];
-        if (!IsTraced(scene, instance))
+        if (!scene.InActiveWorld(i) || !IsTraced(scene, instance))
             continue;
         if (!IsSkinned(instance))
         {
@@ -590,7 +593,7 @@ void RayTracingTask::DrawPrepass(RenderTaskContext& context)
     ForEachInstanceGrouped(context.scene, 0, scene.instances.Size(), [&](uint32_t index)
     {
         RenderInstance const& instance = scene.instances[index];
-        if (instance.index_count == 0 || instance.is_visible == RenderInstance::kHidden
+        if (!scene.InActiveWorld(index) || instance.index_count == 0 || instance.is_visible == RenderInstance::kHidden
             || instance.is_visible == RenderInstance::kShadowOnly || instance.is_visible == RenderInstance::kDecal)
             return;
         Material const& material = scene.materials[instance.material_index];
@@ -878,16 +881,33 @@ void RayTracingTask::Execute(RenderTaskContext& context)
         std::vector<uint32_t> static_casters;
         for (uint32_t i = 0; i < static_count; ++i)
         {
-            if (IsTraced(scene, scene.instances[i]))
+            if (scene.InActiveWorld(i) && IsTraced(scene, scene.instances[i]))
                 static_casters.push_back(i);
         }
-        if (!static_collected_ || static_casters != static_casters_)
+        if (!static_collected_ || static_world_ != scene.active_world || static_casters != static_casters_)
             CollectStatic(scene, static_casters);
         // AppendTriangles adds this frame's dynamic casters to the flag.
         has_alpha_triangles_ = static_has_alpha_;
         CollectDynamic(scene, static_count);
 
         EnsureTargets(context);
+        // The camera flags already enable RT sampling. A room with only native
+        // or translucent surfaces must not expose the previous view's results.
+        if (scene.active_world && static_.triangles.empty() && dynamic_.triangles.empty())
+        {
+            auto clear = [&](gpu::ImagePtr const& image, float value)
+            {
+                TransitionRenderImage(context.backend, image, gpu::ImageLayout::kRenderTarget);
+                context.backend.cmd_buffer->ClearImage(image, value, value, value, value);
+                TransitionRenderImage(context.backend, image, gpu::ImageLayout::kShaderRead);
+                return image;
+            };
+            if (shadows)
+                context.rt_sun_visibility = clear(visibility_, 1.f);
+            if (context.rt_reflections)
+                context.rt_reflection = clear(reflection_, 0.f);
+            return;
+        }
         BuildGeometry(context, static_, false);
         BuildGeometry(context, dynamic_, true);
         if (static_.built_count == 0 && dynamic_.built_count == 0)

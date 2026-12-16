@@ -28,6 +28,7 @@
 #include "materialsystem/imaterialsystemhardwareconfig.h"
 #include "ivrenderview.h"
 #include "view_shared.h"
+#include "view.h"
 #include "ienginevgui.h"
 #include "vgui_controls/Button.h"
 #include "vgui_controls/CheckButton.h"
@@ -141,6 +142,8 @@ void BeginFrame()
 
 static ConVar r_rendernext_taa("r_rendernext_taa", "1", FCVAR_ARCHIVE,
     "Enable RenderNext temporal anti-aliasing (sub-pixel projection jitter and history resolve).", true, 0.0f, true, 1.0f);
+static ConVar r_rendernext_world_partition("r_rendernext_world_partition", "1", 0,
+    "Restrict RenderNext views, local lights and shadow casters to the camera's connected BSP world.");
 static ConVar r_rendernext_water_reflection("r_rendernext_water_reflection", "1", FCVAR_ARCHIVE,
     "Render the water reflection view with RenderNext instead of Source's DX9 scene redraw.");
 
@@ -229,7 +232,7 @@ private:
     void RefreshShadowmaps();
     void UpdateDrawBindings();
     void UpdateLightStyles();
-    void UpdateDynamicLights();
+    void UpdateDynamicLights(WorldPartition::Id world);
     // secondary: a view besides the main one (the water reflection). It reuses this frame's
     // shadow maps and leaves the main view's TAA, velocity and exposure state alone.
     void PrepareFrame(CViewSetup const& view_setup, float fog_max_density, RenderBackendResources& resources,
@@ -390,7 +393,7 @@ void RenderImpl::Initialize()
     scene_.materials.Sync(backend_.device, *backend_.cmd_buffer);
     scene_.face_lightmaps.Sync(backend_.device, *backend_.cmd_buffer);
     UpdateLightStyles();
-    UpdateDynamicLights();
+    UpdateDynamicLights(scene_.active_world);
     sky_render_task_.Initialize(backend_.device, backend_resources_, scene_, texture_manager_);
     render_shadowmaps_task_.Initialize(backend_.device, scene_, texture_manager_);
     ray_tracing_task_.Initialize(backend_.device);
@@ -524,10 +527,18 @@ bool RenderImpl::RenderView(CViewSetup const& view_setup, float fog_max_density,
             taa_task_.ResetHistory(backend_);
             has_previous_view_projection_ = false;
         }
+        WorldPartition::Id const world = r_rendernext_world_partition.GetBool()
+            ? scene_.partition.AtPoint(view_setup.origin.Base()) : 0;
+        if (world != scene_.active_world)
+        {
+            scene_.active_world = world;
+            taa_task_.ResetHistory(backend_);
+            has_previous_view_projection_ = false;
+        }
         bool first_frame = !has_previous_view_projection_;
         { frame_timing::Scope t("RefreshShadowmaps"); RefreshShadowmaps(); }
         UpdateLightStyles();
-        UpdateDynamicLights();
+        UpdateDynamicLights(world);
         flashlight_active_ = gpGlobals->framecount - flashlight_frame_ <= 1;
         if (flashlight_active_)
         {
@@ -595,12 +606,19 @@ bool RenderImpl::RenderReflection(CViewSetup const& view_setup, float clip_z, fl
         ResizeRenderTargets(backend_, reflection_resources_, reflection_resources_.color_texture->GetWidth(),
             reflection_resources_.color_texture->GetHeight(), hdr_);
         UpdateLightStyles();
-        UpdateDynamicLights();
+        // The mirrored eye can be in solid, or inside another world below the water.
+        // This pass runs before the main view, including on the frame of a teleport.
+        WorldPartition::Id const world = r_rendernext_world_partition.GetBool()
+            ? scene_.partition.AtPoint(MainViewOrigin().Base()) : 0;
+        UpdateDynamicLights(world);
         scene_.track_motion = false;
         { frame_timing::Scope t("ReflEntities"); UpdateRenderableEntities(renderables); }
         scene_.track_motion = true;
         { frame_timing::Scope t("ReflPrepare"); PrepareFrame(view_setup, fog_max_density, reflection_resources_, clip_z, true); }
+        auto const previous_world = scene_.active_world;
+        scene_.active_world = world;
         DrawScene(false, reflection_resources_, true);
+        scene_.active_world = previous_world;
         { frame_timing::Scope t("ReflSubmit+wait"); FinalizeFrame(false, reflection_resources_, true); }
         ClearSharedTargets(reflection_resources_);
         return true;
@@ -764,7 +782,7 @@ void RenderImpl::SyncSceneToGpu()
     SyncRenderSceneToGpu(backend_.device, *backend_.cmd_buffer, backend_.image_layouts,
         scene_, texture_manager_, material_manager_);
     UpdateLightStyles();
-    UpdateDynamicLights();
+    UpdateDynamicLights(scene_.active_world);
     shadow_warning_ = false;
     shadowmaps_enabled_ = r_dynamic_shadows.GetBool() && scene_.no_sun_texture && scene_.lights.Size() == 1;
     ConfigureShadowmaps(backend_.device, *backend_.cmd_buffer, backend_.image_layouts, scene_, shadowmaps_enabled_,
@@ -836,7 +854,7 @@ void RenderImpl::UpdateLightStyles()
     light_style_values_ = values;
 }
 
-void RenderImpl::UpdateDynamicLights()
+void RenderImpl::UpdateDynamicLights(WorldPartition::Id world)
 {
     std::array<RuntimeLight, MAX_DLIGHTS> lights;
     if (!scene_.runtime_lights)
@@ -852,6 +870,9 @@ void RenderImpl::UpdateDynamicLights()
     {
         dlight_t const& source = *active[i];
         if (source.radius <= 0.0f || (source.flags & DLIGHT_DISPLACEMENT_MASK))
+            continue;
+
+        if (world && !WorldPartition::Matches(world, scene_.partition.AtPoint(source.origin.Base())))
             continue;
 
         float intensity = source.style >= 0 && source.style < LightmapAtlas::kStyleCount

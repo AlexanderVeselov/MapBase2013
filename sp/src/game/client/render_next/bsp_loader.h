@@ -2,6 +2,7 @@
 
 #include "mathlib/mathlib.h"
 #include "mirrored_buffer.h"
+#include "world_partition.h"
 #include "rt_lightmaps.h"
 #include "source_adapter/source_material_manager.h"
 #include "source_adapter/source_texture_manager.h"
@@ -59,6 +60,7 @@ struct LocalSource
     Vector intensity, attenuation;
     float inner, exponent;
     uint32_t in_ambient;
+    WorldPartition::Id world = 0;
 };
 
 struct LightmapAtlas
@@ -93,6 +95,7 @@ struct StaticPropInstance
     std::string model_name;
     Vector origin;
     QAngle angles;
+    WorldPartition::Id world = 0;
     int skin = 0;
     int index = 0;
     unsigned char flags = 0;
@@ -113,6 +116,7 @@ struct BrushModelSourceRange
 // vertex/index buffers; indices are relative to first_vertex.
 struct DecalSurface
 {
+    WorldPartition::Id world = 0;
     uint32_t first_vertex = 0;
     uint32_t first_index = 0;
     uint32_t index_count = 0;

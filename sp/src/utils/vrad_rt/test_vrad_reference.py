@@ -113,15 +113,29 @@ def run(sdk, baker, root):
         points.append(np.column_stack([pos[valid],np.zeros(valid.sum())]))
         targets.append((reference-bounce)[start:start+width*height][valid])
     fixture = root/'inputs.bin'
-    with fixture.open('wb') as out:
-        for record in [struct.pack('<f',1),grid,lights,np.concatenate(points).astype('<f4').tobytes()]:
-            out.write(struct.pack('<I',len(record)))
-            out.write(record)
     tests = Path(__file__).resolve().parent
     output = root/'direct.bin'
-    subprocess.run([baker.with_name('test_render_math.exe'),tests/'../../game/client/render_next/shaders',
-                    tests/'test_local_direct.hlsl',fixture,output],cwd=root,check=True)
-    compare('pixel loop', np.fromfile(output,dtype='<f4').reshape(-1,3), np.concatenate(targets))
+
+    def pixel_loop(enabled=range(1,8)):
+        for light_id in range(1,8):
+            faces = 0 if light_id in enabled else 0xffffffff
+            struct.pack_into('<I', lights, 72*light_id+12, faces)
+        with fixture.open('wb') as out:
+            for record in [struct.pack('<f',1),grid,lights,np.concatenate(points).astype('<f4').tobytes()]:
+                out.write(struct.pack('<I',len(record)))
+                out.write(record)
+        subprocess.run([baker.with_name('test_render_math.exe'),tests/'../../game/client/render_next/shaders',
+                        tests/'test_local_direct.hlsl',fixture,output],cwd=root,check=True)
+        return np.fromfile(output,dtype='<f4').reshape(-1,3)
+
+    direct = pixel_loop()
+    compare('pixel loop', direct, np.concatenate(targets))
+    # Change worlds without rebuilding the grid. A disabled light must lose
+    # even its static contribution, unlike a light without a dynamic tile.
+    assert np.array_equal(pixel_loop([]), np.zeros_like(direct)), 'light from disconnected world'
+    odd, even = pixel_loop([1,3,5,7]), pixel_loop([2,4,6])
+    assert odd.any() and even.any()
+    np.testing.assert_allclose(odd + even, direct, rtol=1e-5)
 
 
 def compare(label, actual, reference):

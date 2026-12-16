@@ -326,6 +326,7 @@ void SourceDecalManager::BuildWorld(BspDecalData&& decal_data, RenderScene& scen
 
     pending_static_decals_ = std::move(decal_data.static_decals);
     static_decal_instances_.clear();
+    static_decal_worlds_.clear();
 
     pool_first_vertex_ = scene.vertices.Append(std::vector<Vertex>(kPoolVertexCount)).offset;
     pool_first_index_ = scene.indices.Append(std::vector<uint32_t>(kPoolIndexCount, 0u)).offset;
@@ -392,6 +393,7 @@ void SourceDecalManager::BuildStaticDecals(RenderScene& scene, gpu::DevicePtr co
             instance.lightmap_index = surfaces_[piece.surface].lightmap_index;
             instance.is_visible = RenderInstance::kDecal;
             static_decal_instances_.push_back(instance);
+            static_decal_worlds_.push_back(surfaces_[piece.surface].world);
         }
     }
     pending_static_decals_.clear();
@@ -406,6 +408,11 @@ void SourceDecalManager::Update(RenderScene& scene, gpu::DevicePtr const& device
 
     if (!pending_static_decals_.empty())
         BuildStaticDecals(scene, device, cmd_buffer, image_layouts, texture_manager, material_manager);
+    if (scene.partition.Count())
+    {
+        scene.instance_worlds.resize(scene.instances.Size());
+        scene.instance_worlds.insert(scene.instance_worlds.end(), static_decal_worlds_.begin(), static_decal_worlds_.end());
+    }
     scene.instances.Append(static_decal_instances_.begin(), static_decal_instances_.end());
 
     static ConVarRef r_decals("r_decals");
@@ -466,6 +473,7 @@ void SourceDecalManager::Update(RenderScene& scene, gpu::DevicePtr const& device
     {
         uint32_t instance = AddRenderInstance(scene.instances, decal.first_vertex, decal.first_index, decal.index_count,
             decal.material_index, 0, surfaces_[decal.surface].lightmap_index, decal.color);
+        scene.SetInstanceWorld(instance, surfaces_[decal.surface].world);
         scene.instances.Data()[instance].is_visible = RenderInstance::kDecal;
     }
 }

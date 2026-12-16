@@ -286,7 +286,7 @@ LocalTile MakeTile(LocalSource const& light, Frame const& f, int16_t const (&rec
 bool CastsLocalShadow(RenderScene const& scene, uint32_t index)
 {
     RenderInstance const& instance = scene.instances[index];
-    if (instance.index_count == 0 || instance.is_visible == RenderInstance::kHidden
+    if (!scene.InActiveWorld(index) || instance.index_count == 0 || instance.is_visible == RenderInstance::kHidden
         || instance.is_visible == RenderInstance::kColorOnly || instance.is_visible == RenderInstance::kDecal)
         return false;
     return instance.material_index >= scene.materials.Size()
@@ -466,8 +466,18 @@ void SelectLocalLights(RenderTaskContext& context, LocalSelection& out)
     // prop cache survives small motion.
     std::vector<local_shadows::Candidate> candidates;
     std::vector<Caster> near;
+    auto* bindings = scene.local_bindings.Data();
     for (auto const& light : scene.lightmap_atlas.local_sources)
     {
+        // The grid and model light IDs are immutable. Update their shared binding
+        // immediately on a world change, even for lights without a shadow tile.
+        bool const visible = WorldPartition::Matches(scene.active_world, light.world);
+        bindings[light.id].faces = visible ? 0u : RenderScene::kLocalDisabled;
+        if (!visible)
+        {
+            scene.local_fades[light.id] = 0;
+            continue;
+        }
         auto* state = &scene.local_faces[6 * light.id];
         Vector delta = light.origin - context.camera_origin;
         float dist = delta.Length();
@@ -575,7 +585,6 @@ void SelectLocalLights(RenderTaskContext& context, LocalSelection& out)
 
     // Faces that keep casters keep their place and size unless the wanted
     // size moved a whole level away. Everything else is released first.
-    auto* bindings = scene.local_bindings.Data();
     auto* matrices = scene.shadow_matrices.Data();
     struct Request { LocalSource const* light; int face; uint32_t slot; float want; };
     std::vector<Request> requests;
@@ -586,7 +595,6 @@ void SelectLocalLights(RenderTaskContext& context, LocalSelection& out)
     {
         float fade = scene.local_fades[light.id];
         auto& binding = bindings[light.id];
-        binding.faces = 0;
         bool spot = SingleProjection(light);
         for (int face = 0; face < 6; ++face)
         {
@@ -886,7 +894,7 @@ void RenderShadowmapsTask::Execute(RenderTaskContext& context)
         auto accept = [&](uint32_t instance_index)
         {
             RenderInstance const& instance = scene.instances[instance_index];
-            if (instance.index_count == 0 || instance.is_visible == RenderInstance::kHidden
+            if (!scene.InActiveWorld(instance_index) || instance.index_count == 0 || instance.is_visible == RenderInstance::kHidden
                 || instance.is_visible == RenderInstance::kColorOnly || instance.is_visible == RenderInstance::kDecal)
             {
                 return false;
@@ -922,7 +930,8 @@ void RenderShadowmapsTask::Execute(RenderTaskContext& context)
                 while (instance_index + 1 < end)
                 {
                     auto const& next = scene.instances[instance_index + 1];
-                    if (next.transform_index != instance.transform_index || next.vertex_offset != instance.vertex_offset
+                    if (!scene.InActiveWorld(instance_index + 1) || next.transform_index != instance.transform_index
+                        || next.vertex_offset != instance.vertex_offset
                         || next.index_offset != instance.index_offset + count || next.is_visible != instance.is_visible
                         || next.bone_count || next.ambient_cube_offset != RenderInstance::kInvalidAmbientCubeOffset
                         || scene.materials[next.material_index].alpha_test

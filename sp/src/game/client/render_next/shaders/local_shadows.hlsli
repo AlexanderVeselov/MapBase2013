@@ -1,5 +1,7 @@
 #include "vrad_light.hlsli"
 
+static const uint kLocalDisabled = 0xffffffffu; // RenderScene::kLocalDisabled
+
 struct LocalBinding
 {
     float3 origin;
@@ -175,6 +177,7 @@ float2 LocalVisibility(uint id, LocalBinding light, float3 p, float3 normal, boo
 float ModelFalloff(uint id, float3 p, float3 normal, float3 L)
 {
     LocalBinding light = g_local_bindings[id];
+    if (light.faces == kLocalDisabled) return 0;
     float3 delta = light.origin-p;
     float falloff = VradFalloff(light.type,dot(delta,delta),dot(-L,light.direction),
         light.attenuation,light.inner,light.outer,light.exponent,GridFloat3(5*id+2));
@@ -193,7 +196,7 @@ void AccumulateLocal(float3 p, float3 plane, float3 N, float3 S, float3 T,
     {
         uint id = g_grid[i];
         LocalBinding light = g_local_bindings[id];
-        if (leafAmbient && light.in_ambient) continue;
+        if (light.faces == kLocalDisabled || (leafAmbient && light.in_ambient)) continue;
         float3 delta = light.origin-p;
         float d2 = dot(delta,delta);
         if (d2 <= 1.e-8 || (!halfLambert && dot(delta,N) <= 0)) continue;

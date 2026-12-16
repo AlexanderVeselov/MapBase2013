@@ -270,7 +270,7 @@ void DrawSceneTask::Execute(RenderTaskContext& context)
     auto visit = [&](uint32_t instance_index)
     {
         RenderInstance const& instance = context.scene.instances[instance_index];
-        if (instance.index_count == 0 || instance.is_visible == RenderInstance::kHidden
+        if (!context.scene.InActiveWorld(instance_index) || instance.index_count == 0 || instance.is_visible == RenderInstance::kHidden
             || instance.is_visible == RenderInstance::kShadowOnly)
         {
             return;

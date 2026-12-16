@@ -136,6 +136,7 @@ private:
     // World, static props and sky faces, rebuilt when the static casters change.
     std::vector<uint32_t> static_casters_;
     bool static_collected_ = false;
+    uint16_t static_world_ = 0;
     Geometry static_;
     // Moving props and animated models in world space, rebuilt every frame.
     Geometry dynamic_;
