@@ -1,5 +1,8 @@
 #include "cbase.h"
 #include "gpu_scene_resources.h"
+#include "../core/render_scene.h"
+#include "../source_adapter/materials/source_texture_manager.h"
+#include "rt_lightmaps.h"
 #include "render_backend.h"
 
 #include "mathlib/compressed_vector.h"
@@ -257,12 +260,8 @@ void UploadLightmapPair(gpu::DevicePtr const& device, gpu::CommandBuffer& cmd_bu
 }
 
 void SyncRenderSceneToGpu(gpu::DevicePtr const& device, gpu::CommandBuffer& cmd_buffer,
-    std::unordered_map<gpu::Image*, gpu::ImageLayout>& image_layouts, RenderScene& scene,
-    SourceTextureManager& texture_manager, SourceMaterialManager& material_manager)
+    std::unordered_map<gpu::Image*, gpu::ImageLayout>& image_layouts, RenderScene& scene)
 {
-    (void)texture_manager;
-    (void)material_manager;
-
     scene.EnsureFallbackTextures(device, cmd_buffer, image_layouts);
 
     UploadLightmapPair(device, cmd_buffer, image_layouts, scene);
@@ -313,7 +312,7 @@ void ConfigureShadowmaps(gpu::DevicePtr const& device, gpu::CommandBuffer& cmd_b
     scene.local_faces.assign(6 * scene.local_fades.size(), {});
     scene.local_bindings.Clear();
     for (size_t i = 0; i < scene.local_fades.size(); ++i)
-        scene.local_bindings.Append(RenderScene::LocalBinding{Vector(0,0,0), 0});
+        scene.local_bindings.Append(LocalShadowBinding{Vector(0,0,0), 0});
     if (local)
         for (auto const& light : scene.lightmap_atlas.local_sources)
             scene.local_bindings.Data()[light.id] = {light.origin,0,light.intensity,light.type,

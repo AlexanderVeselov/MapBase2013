@@ -1,11 +1,20 @@
 #pragma once
 
-#include "../../core/render_scene.h"
+#include "../../core/render_types.h"
+
+#include "gpu_command_buffer.hpp"
+#include "gpu_device.hpp"
+#include "gpu_image.hpp"
 
 #include <cstdint>
 #include <string>
 #include <unordered_map>
 #include <vector>
+
+class SourceMaterialManager;
+class SourceTextureManager;
+struct RenderScene;
+struct StaticPropInstance;
 
 // Appends Source's model lighting at a point as a six-axis ambient cube; returns its offset.
 uint32_t AppendAmbientCube(Vector const& world_position, bool ambient_boost, RenderScene& io_scene);

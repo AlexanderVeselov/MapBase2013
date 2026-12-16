@@ -1,5 +1,7 @@
 #include "cbase.h"
 #include "taa_task.h"
+#include "../../core/render_task_context.h"
+#include "../../backend/render_backend.h"
 
 static ConVar r_rendernext_taa_history_filter("r_rendernext_taa_history_filter", "1", FCVAR_ARCHIVE,
     "RenderNext TAA history resampling: 0 = bilinear (softens with motion), 1 = Catmull-Rom bicubic.",

@@ -1,8 +1,11 @@
 #include "cbase.h"
 #include "rt_task.h"
+#include "../../core/render_task_context.h"
+#include "../../backend/render_backend.h"
+#include "../../source_adapter/materials/source_texture_manager.h"
+#include "../../core/render_scene.h"
 
 #include "rt_radeonrays_interop.h"
-#include "../../backend/render_backend.h"
 #include "gpu_device.hpp"
 
 #include <algorithm>

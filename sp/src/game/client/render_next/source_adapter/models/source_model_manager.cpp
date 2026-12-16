@@ -1,6 +1,8 @@
 #include "cbase.h"
 #include "../../core/frame_timing.h"
 #include "source_model_manager.h"
+#include "../bsp/bsp_types.h"
+#include "../materials/source_material_manager.h"
 
 #include "bone_setup.h"
 #include "datacache/imdlcache.h"

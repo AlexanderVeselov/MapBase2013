@@ -1,7 +1,5 @@
 #pragma once
 
-#include "../core/render_scene.h"
-
 #include "gpu_api.hpp"
 #include "gpu_buffer.hpp"
 #include "gpu_command_buffer.hpp"

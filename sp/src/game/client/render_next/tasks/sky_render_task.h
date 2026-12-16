@@ -1,13 +1,15 @@
 #pragma once
 
-#include "../core/render_graph.h"
-#include "../source_adapter/materials/source_texture_manager.h"
-
-#include "../backend/gpu_scene_resources.h"
+#include "../core/render_task.h"
 
 #include "gpu_descriptor_set.hpp"
+#include "gpu_device.hpp"
 #include "gpu_pipeline.hpp"
 #include "gpu_sampler.hpp"
+
+class SourceTextureManager;
+struct RenderScene;
+struct RenderBackendResources;
 
 class SkyRenderTask final : public RenderTask
 {
@@ -25,4 +27,3 @@ private:
     gpu::DescriptorSetPtr background_descriptor_set_;
     gpu::SamplerPtr sky_sampler_;
 };
-

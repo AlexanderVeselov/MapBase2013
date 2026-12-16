@@ -1,11 +1,14 @@
 #pragma once
 
-#include "../source_adapter/bsp/bsp_loader.h"
+#include "lightmap.h"
+#include "material.h"
+#include "motion_history.h"
+#include "render_types.h"
+#include "shadow_resources.h"
+#include "world_partition.h"
+#include "../backend/mirrored_buffer.h"
 #include "../tasks/shadows/local_shadow_cache.h"
 #include "../tasks/shadows/sun_cascades.h"
-#include "../backend/mirrored_buffer.h"
-#include "motion_history.h"
-#include "../source_adapter/materials/source_material_manager.h"
 
 #include "gpu_command_buffer.hpp"
 #include "gpu_image.hpp"
@@ -17,164 +20,6 @@
 #include <map>
 #include <tuple>
 #include <vector>
-
-struct SceneTransform
-{
-    float m[4][4] = {};
-};
-
-inline SceneTransform MakeIdentitySceneTransform()
-{
-    SceneTransform transform = {};
-    transform.m[0][0] = 1.0f;
-    transform.m[1][1] = 1.0f;
-    transform.m[2][2] = 1.0f;
-    transform.m[3][3] = 1.0f;
-    return transform;
-}
-
-inline SceneTransform MakeSceneTransform(matrix3x4_t const& source_transform)
-{
-    SceneTransform transform = {};
-
-    transform.m[0][0] = source_transform[0][0];
-    transform.m[0][1] = source_transform[1][0];
-    transform.m[0][2] = source_transform[2][0];
-    transform.m[0][3] = 0.0f;
-
-    transform.m[1][0] = source_transform[0][1];
-    transform.m[1][1] = source_transform[1][1];
-    transform.m[1][2] = source_transform[2][1];
-    transform.m[1][3] = 0.0f;
-
-    transform.m[2][0] = source_transform[0][2];
-    transform.m[2][1] = source_transform[1][2];
-    transform.m[2][2] = source_transform[2][2];
-    transform.m[2][3] = 0.0f;
-
-    transform.m[3][0] = source_transform[0][3];
-    transform.m[3][1] = source_transform[1][3];
-    transform.m[3][2] = source_transform[2][3];
-    transform.m[3][3] = 1.0f;
-
-    return transform;
-}
-
-struct RenderInstance
-{
-    static constexpr uint32_t kShadowOnly = 2;
-    static constexpr uint32_t kColorOnly = 3;
-    // Overlays and decals: drawn over the opaque scene before translucents, never cast shadows.
-    static constexpr uint32_t kDecal = 4;
-    static constexpr uint32_t kInvalidAmbientCubeOffset = UINT32_MAX;
-    static constexpr uint32_t kInvalidBoneOffset = UINT32_MAX;
-    static constexpr uint32_t kVisible = 1;
-    static constexpr uint32_t kHidden = 0;
-
-    float color[4] = {1.0f, 1.0f, 1.0f, 1.0f};
-    uint32_t vertex_offset = 0;
-    uint32_t index_offset = 0;
-    uint32_t index_count = 0;
-    uint32_t material_index = 0;
-    uint32_t transform_index = 0;
-    uint32_t local_cubemap = 0;
-    uint32_t ambient_cube_offset = kInvalidAmbientCubeOffset;
-    uint32_t bone_offset = kInvalidBoneOffset;
-    uint32_t bone_count = 0;
-    uint32_t is_visible = kVisible;
-    uint32_t static_color_offset = UINT32_MAX;
-    uint32_t lightmap_index = 0;
-    uint32_t use_coverage = 0;
-};
-
-static_assert(sizeof(RenderInstance) == 68, "RenderInstance must match HLSL InstanceData layout");
-
-struct AmbientCubeColorData
-{
-    float color[4] = {};
-};
-
-struct SceneBoneMatrix
-{
-    float m[4][4] = {};
-};
-
-struct SceneLight
-{
-    static constexpr uint32_t kInvalidShadowmapIndex = UINT32_MAX;
-
-    float direction[3] = {0.0f, 0.0f, -1.0f};
-    uint32_t shadowmap_index = kInvalidShadowmapIndex;
-    float radiance[3] = {};
-};
-
-static_assert(sizeof(SceneLight) == 28, "SceneLight must match HLSL Light layout");
-
-struct RuntimeLight
-{
-    float position[3];
-    float radius;
-    float color[3];
-    uint32_t flags;
-    float direction[3];
-    float outer_cos;
-    float inner_cos;
-    float min_light;
-};
-static_assert(sizeof(RuntimeLight) == 56, "RuntimeLight must match HLSL");
-
-struct ShadowMatrix
-{
-    float m[4][4] = {};
-    float split = 0, fade_start = 0, texel_size = 0, inv_resolution = 0;
-    uint32_t atlas_tile = 0;  // local shadow tile corner x | y << 8 in 128-texel cells, kNoTile without casters
-    float padding[3] = {};
-};
-static_assert(sizeof(ShadowMatrix) == 96, "CSM buffer layout");
-
-inline ShadowMatrix MakeIdentityShadowMatrix()
-{
-    ShadowMatrix matrix = {};
-    matrix.m[0][0] = 1.0f;
-    matrix.m[1][1] = 1.0f;
-    matrix.m[2][2] = 1.0f;
-    matrix.m[3][3] = 1.0f;
-    return matrix;
-}
-
-inline SceneBoneMatrix MakeSceneBoneMatrix(matrix3x4_t const& source_transform)
-{
-    SceneBoneMatrix bone_matrix = {};
-
-    bone_matrix.m[0][0] = source_transform[0][0];
-    bone_matrix.m[0][1] = source_transform[1][0];
-    bone_matrix.m[0][2] = source_transform[2][0];
-    bone_matrix.m[0][3] = 0.0f;
-
-    bone_matrix.m[1][0] = source_transform[0][1];
-    bone_matrix.m[1][1] = source_transform[1][1];
-    bone_matrix.m[1][2] = source_transform[2][1];
-    bone_matrix.m[1][3] = 0.0f;
-
-    bone_matrix.m[2][0] = source_transform[0][2];
-    bone_matrix.m[2][1] = source_transform[1][2];
-    bone_matrix.m[2][2] = source_transform[2][2];
-    bone_matrix.m[2][3] = 0.0f;
-
-    bone_matrix.m[3][0] = source_transform[0][3];
-    bone_matrix.m[3][1] = source_transform[1][3];
-    bone_matrix.m[3][2] = source_transform[2][3];
-    bone_matrix.m[3][3] = 1.0f;
-
-    return bone_matrix;
-}
-
-struct ReflectionProbe
-{
-    Vector origin;
-    std::string texture_name;
-    uint32_t texture_id = UINT32_MAX;
-};
 
 struct RenderScene
 {
@@ -219,21 +64,7 @@ struct RenderScene
     };
     std::vector<LocalFace> local_faces;  // six per BSP light ID
     local_shadows::StaticProjectionCache local_projections;
-    struct LocalBinding
-    {
-        Vector origin;
-        uint32_t faces;
-        Vector intensity;
-        uint32_t type;
-        Vector direction;
-        float inner;
-        Vector attenuation;
-        float outer;
-        float exponent;
-        uint32_t in_ambient;
-    };
-    static_assert(sizeof(LocalBinding) == 72);
-    MirroredBuffer<LocalBinding> local_bindings{gpu::BufferFlags::kShaderResource};
+    MirroredBuffer<LocalShadowBinding> local_bindings{gpu::BufferFlags::kShaderResource};
     std::map<std::tuple<float, float, float, int>, uint32_t> local_ids;
     std::vector<float> local_fades;
     uint32_t world_instance_count = 0;

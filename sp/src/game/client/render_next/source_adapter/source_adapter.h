@@ -1,6 +1,6 @@
 #pragma once
 
-#include "engine_adapter.h"
+#include "materials/source_texture_manager.h"
 #include "decals/source_decal_manager.h"
 #include "lighting/source_light_adapter.h"
 #include "models/source_model_manager.h"
@@ -9,22 +9,27 @@
 
 #include <array>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
-class SourceAdapter final : public EngineAdapter
+class CClientRenderablesList;
+class SourceMaterialManager;
+struct RenderScene;
+
+class SourceAdapter final
 {
 public:
-    char const* GetLevelName() const override;
-    char const* GetSkyName() const override;
-    void GetSkyboxFaces(std::array<SkyFaceSource, 6>& out_texture_names) const override;
+    char const* GetLevelName() const;
+    char const* GetSkyName() const;
+    void GetSkyboxFaces(std::array<SkyFaceSource, 6>& out_texture_names) const;
 
     void BuildWorldScene(char const* level_name, RenderScene& out_scene, gpu::DevicePtr const& device,
         gpu::CommandBuffer& cmd_buffer, std::unordered_map<gpu::Image*, gpu::ImageLayout>& image_layouts,
-        SourceTextureManager& texture_manager, SourceMaterialManager& material_manager) override;
+        SourceTextureManager& texture_manager, SourceMaterialManager& material_manager);
     void UpdateRenderableEntities(RenderScene& scene, CClientRenderablesList const* renderables,
         gpu::DevicePtr const& device, gpu::CommandBuffer& cmd_buffer,
         std::unordered_map<gpu::Image*, gpu::ImageLayout>& image_layouts, SourceTextureManager& texture_manager,
-        SourceMaterialManager& material_manager) override;
+        SourceMaterialManager& material_manager);
 
     void UnloadWorld();
 

@@ -12,6 +12,7 @@ set(CLIENT_HL2_RENDER_NEW_SOURCES
     "${SOURCE_SDK_ROOT}/game/client/render_next/backend/dx9_interop.cpp"
     "${SOURCE_SDK_ROOT}/game/client/render_next/tasks/draw_scene_task.cpp"
     "${SOURCE_SDK_ROOT}/game/client/render_next/backend/gpu_scene_resources.cpp"
+    "${SOURCE_SDK_ROOT}/game/client/render_next/backend/instanced_draws.cpp"
     "${SOURCE_SDK_ROOT}/game/client/render_next/backend/render_backend.cpp"
     "${SOURCE_SDK_ROOT}/game/client/render_next/tasks/shadows/render_shadowmaps_task.cpp"
     "${SOURCE_SDK_ROOT}/game/client/render_next/tasks/raytracing/rt_radeonrays_interop.cpp"
@@ -25,6 +26,7 @@ set(CLIENT_HL2_RENDER_NEW_SOURCES
     "${SOURCE_SDK_ROOT}/game/client/render_next/source_adapter/models/source_model_manager.cpp"
     "${SOURCE_SDK_ROOT}/game/client/render_next/source_adapter/materials/source_texture_manager.cpp"
     "${SOURCE_SDK_ROOT}/game/client/render_next/core/render_graph.cpp"
+    "${SOURCE_SDK_ROOT}/game/client/render_next/core/frame_timing.cpp"
     "${SOURCE_SDK_ROOT}/game/client/render_next/tasks/sky_render_task.cpp"
     "${SOURCE_SDK_ROOT}/game/client/render_next/tasks/postprocess/taa_task.cpp"
     "${SOURCE_SDK_ROOT}/game/client/render_next/tasks/postprocess/post_process_task.cpp"
@@ -641,4 +643,3 @@ endif()
 list(APPEND CLIENT_HL2_SOURCES
     ${CLIENT_HL2_TOOLFRAMEWORK_SOURCES}
 )
-

@@ -1,7 +1,7 @@
 #pragma once
 
-#include "../bsp/bsp_loader.h"
-#include "../../core/render_scene.h"
+#include "../bsp/bsp_types.h"
+#include "../../core/render_types.h"
 
 #include "gpu_command_buffer.hpp"
 #include "gpu_device.hpp"
@@ -14,6 +14,7 @@
 
 class SourceTextureManager;
 class SourceMaterialManager;
+struct RenderScene;
 
 // World decals for RenderNext. The engine keeps its decals internally and draws them as part of
 // the world it no longer renders, so RenderNext rebuilds them: infodecals from the entity lump at

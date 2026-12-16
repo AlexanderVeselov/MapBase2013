@@ -1,6 +1,7 @@
 #pragma once
 
-#include "../core/render_scene.h"
+#include "bsp/bsp_types.h"
+#include "../core/render_types.h"
 #include "lighting/source_static_prop_lighting.h"
 
 #include <unordered_map>

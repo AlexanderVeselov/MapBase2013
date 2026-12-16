@@ -1,5 +1,7 @@
 #include "cbase.h"
 #include "post_process_task.h"
+#include "../../core/render_task_context.h"
+#include "../../backend/render_backend.h"
 #include "convar.h"
 
 #include <algorithm>

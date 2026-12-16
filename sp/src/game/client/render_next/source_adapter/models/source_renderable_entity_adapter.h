@@ -1,13 +1,19 @@
 #pragma once
 
-#include "model_types.h"
-#include "../../core/render_scene.h"
-#include "source_model_manager.h"
-#include "../source_scene_cache.h"
+#include "gpu_command_buffer.hpp"
+#include "gpu_device.hpp"
+#include "gpu_image.hpp"
+
+#include <unordered_map>
 #include <unordered_set>
 
-class IClientRenderable;
 class CClientRenderablesList;
+class IClientRenderable;
+class SourceMaterialManager;
+class SourceModelManager;
+class SourceTextureManager;
+struct RenderScene;
+struct SourceSceneBuildCache;
 
 class SourceRenderableEntityAdapter
 {

@@ -1,9 +1,11 @@
 #pragma once
 
-#include "../../core/render_graph.h"
+#include "../../core/render_task.h"
+#include "../../backend/render_backend.h"
 
 #include "gpu_buffer.hpp"
 #include "gpu_descriptor_set.hpp"
+#include "gpu_device.hpp"
 #include "gpu_pipeline.hpp"
 
 // r_rendernext_autoexposure: measures the luminance histogram of the HDR scene color in place of

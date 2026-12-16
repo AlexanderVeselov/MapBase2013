@@ -1,5 +1,7 @@
 #include "cbase.h"
 #include "auto_exposure_task.h"
+#include "../../core/render_task_context.h"
+#include "../../backend/render_backend.h"
 #include "convar.h"
 
 #include <algorithm>

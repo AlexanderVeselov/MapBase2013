@@ -156,6 +156,7 @@ $Project "Client (Episodic)"
 				$File "render_next\backend\dx9_interop.h"
 				$File "render_next\backend\gpu_scene_resources.cpp"
 				$File "render_next\backend\gpu_scene_resources.h"
+				$File "render_next\backend\instanced_draws.cpp"
 				$File "render_next\backend\instanced_draws.h"
 				$File "render_next\backend\mirrored_buffer.h"
 				$File "render_next\backend\render_backend.cpp"
@@ -163,16 +164,22 @@ $Project "Client (Episodic)"
 			}
 			$Folder "Core"
 			{
+				$File "render_next\core\frame_timing.cpp"
 				$File "render_next\core\frame_timing.h"
+				$File "render_next\core\lightmap.h"
+				$File "render_next\core\material.h"
 				$File "render_next\core\motion_history.h"
 				$File "render_next\core\render_graph.cpp"
 				$File "render_next\core\render_graph.h"
 				$File "render_next\core\render_scene.h"
+				$File "render_next\core\render_task.h"
+				$File "render_next\core\render_task_context.h"
+				$File "render_next\core\render_types.h"
+				$File "render_next\core\shadow_resources.h"
 				$File "render_next\core\world_partition.h"
 			}
 			$Folder "Source Adapter"
 			{
-				$File "render_next\source_adapter\engine_adapter.h"
 				$File "render_next\source_adapter\source_adapter.cpp"
 				$File "render_next\source_adapter\source_adapter.h"
 				$File "render_next\source_adapter\source_occlusion_query.h"
@@ -191,6 +198,7 @@ $Project "Client (Episodic)"
 						}
 					}
 					$File "render_next\source_adapter\bsp\bsp_loader.h"
+					$File "render_next\source_adapter\bsp\bsp_types.h"
 					$File "render_next\source_adapter\bsp\lightmap_baker.cpp"
 					{
 						$Configuration

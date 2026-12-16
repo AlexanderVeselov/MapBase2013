@@ -1,6 +1,6 @@
 #pragma once
 
-#include "../bsp/bsp_loader.h"
+#include "../../core/render_types.h"
 
 #include <cmath>
 #include <cstdint>

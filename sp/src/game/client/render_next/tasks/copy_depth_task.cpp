@@ -1,5 +1,7 @@
 #include "cbase.h"
 #include "copy_depth_task.h"
+#include "../core/render_task_context.h"
+#include "../backend/render_backend.h"
 
 void CopyDepthTask::Initialize(gpu::DevicePtr const& device)
 {
@@ -29,4 +31,3 @@ void CopyDepthTask::Execute(RenderTaskContext& context)
     context.backend.cmd_buffer->Dispatch((context.viewport_width + 15) / 16, (context.viewport_height + 15) / 16, 1);
     context.backend.cmd_buffer->StorageBarrier(context.backend_resources.shared_depth_texture);
 }
-

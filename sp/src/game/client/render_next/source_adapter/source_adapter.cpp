@@ -1,5 +1,7 @@
 #include "cbase.h"
 #include "source_adapter.h"
+#include "../core/render_scene.h"
+#include "materials/source_material_manager.h"
 
 #include "bsp/bsp_loader.h"
 #include "source_occlusion_query.h"

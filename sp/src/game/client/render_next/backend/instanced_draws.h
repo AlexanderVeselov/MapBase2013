@@ -1,10 +1,9 @@
 #pragma once
 
 #include "render_backend.h"
+#include "../core/render_scene.h"
 
 #include <algorithm>
-#include <numeric>
-#include <tuple>
 
 // One DrawIndexed of the same geometry for several scene instances. The vertex shader reads the
 // scene instance from the pass's id buffer at first_id + SV_InstanceID (g_draw_instance_ids, t16).
@@ -22,24 +21,7 @@ struct InstancedDraw
 
 // Static instances [0, static_instance_count) sorted so that instances which share geometry and
 // material are adjacent. Built again whenever the static instances change.
-inline std::vector<uint32_t> const& StaticInstanceOrder(RenderScene& scene)
-{
-    if (scene.static_order_count == scene.static_instance_count
-        && scene.static_order.size() == scene.static_instance_count)
-        return scene.static_order;
-
-    scene.static_order.resize(scene.static_instance_count);
-    std::iota(scene.static_order.begin(), scene.static_order.end(), 0u);
-    auto key = [&](uint32_t i)
-    {
-        RenderInstance const& instance = scene.instances[i];
-        return std::make_tuple(instance.vertex_offset, instance.index_offset, instance.index_count, instance.material_index);
-    };
-    std::stable_sort(scene.static_order.begin(), scene.static_order.end(),
-        [&](uint32_t a, uint32_t b) { return key(a) < key(b); });
-    scene.static_order_count = scene.static_instance_count;
-    return scene.static_order;
-}
+std::vector<uint32_t> const& StaticInstanceOrder(RenderScene& scene);
 
 // Calls f(instance_index) for the instances [first, end), static ones in StaticInstanceOrder.
 template <class F>

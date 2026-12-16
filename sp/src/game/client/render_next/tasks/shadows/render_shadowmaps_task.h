@@ -1,14 +1,17 @@
 #pragma once
 
-#include "../../core/render_graph.h"
+#include "../../core/render_task.h"
 #include "../../backend/instanced_draws.h"
-#include "../../source_adapter/materials/source_texture_manager.h"
 
 #include "gpu_buffer.hpp"
 #include "gpu_descriptor_set.hpp"
+#include "gpu_device.hpp"
 #include "gpu_pipeline.hpp"
 #include "gpu_sampler.hpp"
 #include "mathlib/vmatrix.h"
+
+class SourceTextureManager;
+struct RenderScene;
 
 class RenderShadowmapsTask final : public RenderTask
 {

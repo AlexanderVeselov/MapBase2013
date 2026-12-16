@@ -1,11 +1,12 @@
 #pragma once
 
-#include "../../core/render_graph.h"
+#include "../../core/render_task.h"
 #include "../../backend/instanced_draws.h"
-#include "../../source_adapter/materials/source_texture_manager.h"
 
 #include "gpu_buffer.hpp"
 #include "gpu_descriptor_set.hpp"
+#include "gpu_device.hpp"
+#include "gpu_image.hpp"
 #include "gpu_pipeline.hpp"
 #include "gpu_sampler.hpp"
 
@@ -13,6 +14,9 @@
 
 #include <array>
 #include <vector>
+
+class SourceTextureManager;
+struct RenderScene;
 
 // Experimental ray traced passes, intersected by RadeonRays' DX12 compute backend (the client is
 // 32-bit, where D3D12 exposes no DXR). RadeonRays finds the closest hits in two BVHs: the static

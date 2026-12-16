@@ -1,5 +1,8 @@
 #include "cbase.h"
 #include "source_renderable_entity_adapter.h"
+#include "model_types.h"
+#include "../source_scene_cache.h"
+#include "../materials/source_texture_manager.h"
 
 #include "c_baseanimating.h"
 #include "cliententitylist.h"

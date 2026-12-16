@@ -1,4 +1,6 @@
 #include "bsp_loader.h"
+#include "../materials/source_material_manager.h"
+#include "../materials/source_texture_manager.h"
 #include "rt_lightmaps.h"
 #include "lightmap_baker.h"
 #include "cdll_int.h"

@@ -1,5 +1,9 @@
 #include "cbase.h"
 #include "draw_scene_task.h"
+#include "../core/render_task_context.h"
+#include "../backend/render_backend.h"
+#include "../source_adapter/materials/source_texture_manager.h"
+#include "../core/render_scene.h"
 
 #include <algorithm>
 

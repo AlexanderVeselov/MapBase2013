@@ -1,8 +1,10 @@
 #pragma once
 
-#include "../../core/render_graph.h"
+#include "../../core/render_task.h"
 
 #include "gpu_descriptor_set.hpp"
+#include "gpu_device.hpp"
+#include "gpu_image.hpp"
 #include "gpu_pipeline.hpp"
 #include "gpu_sampler.hpp"
 
