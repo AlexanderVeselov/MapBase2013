@@ -296,7 +296,7 @@ bool EnsureFlashlightShadowmap(gpu::DevicePtr const& device, RenderScene& scene)
 void ConfigureShadowmaps(gpu::DevicePtr const& device, gpu::CommandBuffer& cmd_buffer,
     std::unordered_map<gpu::Image*, gpu::ImageLayout>& image_layouts, RenderScene& scene, bool enabled, bool local)
 {
-    scene.local_static_key.clear();
+    scene.local_static_depth = {};
     if (local && !scene.local_atlas)
     {
         scene.local_atlas = CreateShadowmapImage(device, RenderScene::kLocalResolution);

@@ -55,6 +55,7 @@ ConVar local_quality("r_dynamic_shadows_local_quality", "1", FCVAR_ARCHIVE,
     "full, all of them drop a size.", true, .125f, true, 4);
 // Caster rectangles snap outward to this many cells across the full face.
 constexpr int kRectCells = 32;
+static_assert(kRectCells <= 255); // one byte per StaticProjection coordinate
 
 struct LocalTile
 {
@@ -292,6 +293,71 @@ bool CastsLocalShadow(RenderScene const& scene, uint32_t index)
         || scene.materials[instance.material_index].blend == Material::kOpaque;
 }
 
+struct Caster
+{
+    uint32_t instance;
+    float radius;
+};
+
+void GatherNearCasters(RenderScene const& scene, LocalSource const& light, bool spot,
+    std::vector<Caster> const& casters, std::vector<Caster>& near)
+{
+    near.clear();
+    for (auto const& c : casters)
+    {
+        Vector delta = scene.static_casters[c.instance].center - light.origin;
+        if (delta.LengthSqr() < Square(light.radius + c.radius)
+            && (spot || InsideCone(light, delta, c.radius)))
+            near.push_back(c);
+    }
+}
+
+// BSP lights (including their final grid radii) and static AABBs live until
+// RenderScene::Reset. Props can arrive after world creation, on the first view.
+// Cache geometry only: the live shadow policy can change even for a static prop.
+void BuildStaticProjections(RenderScene& scene)
+{
+    auto& cache = scene.local_projections;
+    cache = {};
+    cache.instance_count = scene.static_instance_count;
+    cache.faces.resize(scene.local_faces.size());
+    std::vector<Caster> casters, near;
+    auto const& bounds = scene.static_casters;
+    for (uint32_t i = scene.world_instance_count; i < scene.static_instance_count && i < bounds.size(); ++i)
+        if (bounds[i].extent.LengthSqr() > 0)
+            casters.push_back({i, bounds[i].extent.Length()});
+
+    for (auto const& light : scene.lightmap_atlas.local_sources)
+    {
+        bool const spot = SingleProjection(light);
+        GatherNearCasters(scene, light, spot, casters, near);
+        for (int face = 0; face < (spot ? 1 : 6); ++face)
+        {
+            Frame const f = FaceFrame(light, face, !spot);
+            auto& range = cache.faces[6 * light.id + face];
+            range.first = uint32_t(cache.projections.size());
+            for (auto const& c : near)
+            {
+                auto const& box = bounds[c.instance];
+                int16_t r[4];
+                if (!CasterRect(f, box.center - light.origin, box.extent, r))
+                    continue;
+                // Bound memory in the 32-bit client. Keep the instance count so
+                // an oversized scene falls back to live projection without retrying.
+                constexpr size_t max_entries = (16u << 20) / sizeof(local_shadows::StaticProjection);
+                if (cache.projections.size() == max_entries)
+                {
+                    cache.faces.clear();
+                    std::vector<local_shadows::StaticProjection>().swap(cache.projections);
+                    return;
+                }
+                cache.projections.push_back({c.instance, local_shadows::StaticProjection::Pack(r)});
+            }
+            range.count = uint32_t(cache.projections.size()) - range.first;
+        }
+    }
+}
+
 struct LocalSelection
 {
     struct Tile
@@ -305,13 +371,72 @@ struct LocalSelection
     uint32_t lights = 0, casters = 0, unbounded = 0;
 };
 
+std::vector<size_t> DirtyStaticTiles(RenderScene& scene, LocalSelection const& selection)
+{
+    auto& cache = scene.local_static_depth;
+    uint32_t const count = scene.static_instance_count - scene.world_instance_count;
+    bool const reset = !cache.initialized || cache.casters.size() != count;
+    cache.casters.resize(count);
+    std::vector<uint32_t> changed;
+    for (uint32_t i = scene.world_instance_count; i < scene.static_instance_count; ++i)
+    {
+        std::array<uint32_t, 4> key{};
+        if (CastsLocalShadow(scene, i))
+        {
+            key[0] = 1;
+            auto const& instance = scene.instances[i];
+            if (instance.material_index < scene.materials.Size() && scene.materials[instance.material_index].alpha_test)
+            {
+                auto const& material = scene.materials[instance.material_index];
+                // SampleLayers uses model alpha after applying detail.
+                bool const model = instance.static_color_offset != UINT32_MAX
+                    || instance.ambient_cube_offset != RenderInstance::kInvalidAmbientCubeOffset
+                    || instance.bone_count || instance.use_coverage;
+                key = {material.detail_texture_id && model ? 3u : 2u, material.albedo_texture_id,
+                    material.albedo2_texture_id, material.detail_texture_id};
+            }
+        }
+        auto& previous = cache.casters[i - scene.world_instance_count];
+        if (!reset && previous != key)
+            changed.push_back(i);
+        previous = key;
+    }
+
+    std::vector<size_t> dirty;
+    std::vector<local_shadows::DepthTile> current;
+    current.reserve(selection.tiles.size());
+    for (auto const& tile : selection.tiles)
+    {
+        local_shadows::DepthTile key{tile.x, tile.y, tile.size, {}};
+        std::memcpy(key.matrix.data(), scene.shadow_matrices[tile.slot].m, sizeof(key.matrix));
+        // Use the same conservative bound as collect(), including casters
+        // that stopped casting this frame. Their old depth must be erased.
+        auto affects_tile = [&](uint32_t i) {
+            auto const& bounds = scene.static_casters;
+            return i >= bounds.size() || bounds[i].extent.LengthSqr() <= 0 || !OutsideTile(bounds[i], tile.frustum);
+        };
+        if (reset || !cache.Contains(key) || std::any_of(changed.begin(), changed.end(), affects_tile))
+            dirty.push_back(current.size());
+        current.push_back(key);
+    }
+    // Drop vacated regions: a larger tile may overwrite several smaller ones.
+    cache.tiles.swap(current);
+    cache.initialized = true;
+    return dirty;
+}
+
 void SelectLocalLights(RenderTaskContext& context, LocalSelection& out)
 {
     auto& scene = context.scene;
     auto const& bounds = scene.static_casters;
+    auto const& cache = scene.local_projections;
+    if (cache.instance_count != scene.static_instance_count)
+        BuildStaticProjections(scene);
 
-    // Casters with known bounds, one sphere per run of instances that share them.
-    struct Caster { Vector center, extent; float radius; };
+    // Zero disables a cached projection. Test visibility once per instance, not
+    // once per face, and share the camera distance between all lights.
+    uint32_t const first_live = cache.faces.empty() ? scene.world_instance_count : scene.static_instance_count;
+    std::vector<float> camera_distance(first_live - scene.world_instance_count);
     std::vector<Caster> casters;
     for (uint32_t i = scene.world_instance_count; i < scene.instances.Size(); ++i)
     {
@@ -322,11 +447,19 @@ void SelectLocalLights(RenderTaskContext& context, LocalSelection& out)
             ++out.unbounded;
             continue;
         }
-        Caster c{bounds[i].center, bounds[i].extent, bounds[i].extent.Length()};
-        if (casters.empty() || casters.back().center != c.center || casters.back().extent != c.extent)
-            casters.push_back(c);
+        auto const& box = bounds[i];
+        float radius = box.extent.Length();
+        if (i < first_live)
+        {
+            camera_distance[i - scene.world_instance_count] =
+                (std::max)(context.camera_origin.DistTo(box.center) - radius, 16.f);
+            ++out.casters;
+        }
+        else if (casters.empty() || bounds[casters.back().instance].center != box.center
+            || bounds[casters.back().instance].extent != box.extent)
+            casters.push_back({i, radius});
     }
-    out.casters = uint32_t(casters.size());
+    out.casters += uint32_t(casters.size());
 
     // Face rectangles of every candidate. Faces keep their previous rectangle
     // while the casters stay inside it and fill a quarter of it, so the static
@@ -352,11 +485,7 @@ void SelectLocalLights(RenderTaskContext& context, LocalSelection& out)
         uint32_t cost = 0;
         if (importance > .001f || scene.local_fades[light.id] > 0)
         {
-            near.clear();
-            for (auto const& c : casters)
-                if ((c.center - light.origin).LengthSqr() < Square(light.radius + c.radius)
-                    && (spot || InsideCone(light, c.center - light.origin, c.radius)))
-                    near.push_back(c);
+            GatherNearCasters(scene, light, spot, casters, near);
             ViewVolume view = MakeViewVolume(context, light);
             for (int face = 0; face < (spot ? 1 : 6); ++face)
             {
@@ -379,24 +508,30 @@ void SelectLocalLights(RenderTaskContext& context, LocalSelection& out)
                 // the density: the shadow of a pipe next to the player matters
                 // more than the mean of a corridor full of props.
                 float ratio = 0;
-                for (auto const& c : near)
+                if (visible[0] < visible[2] && visible[1] < visible[3])
                 {
-                    int16_t r[4];
-                    if (!CasterRect(f, c.center - light.origin, c.extent, r))
-                        continue;
-                    for (int i = 0; i < 2; ++i)
+                    if (!cache.faces.empty())
                     {
-                        r[i] = (std::max)(r[i], visible[i]);
-                        r[i + 2] = (std::min)(r[i + 2], visible[i + 2]);
+                        auto const range = cache.faces[6 * light.id + face];
+                        for (uint32_t j = 0; j < range.count; ++j)
+                        {
+                            auto const& p = cache.projections[range.first + j];
+                            float to_camera = camera_distance[p.instance - scene.world_instance_count];
+                            int16_t r[4];
+                            p.Unpack(r);
+                            if (to_camera && local_shadows::IncludeProjection(r, visible, rect))
+                                ratio = (std::max)(ratio, light.origin.DistTo(bounds[p.instance].center) / to_camera);
+                        }
                     }
-                    if (r[0] >= r[2] || r[1] >= r[3])
-                        continue;
-                    float to_camera = (std::max)(context.camera_origin.DistTo(c.center) - c.radius, 16.f);
-                    ratio = (std::max)(ratio, light.origin.DistTo(c.center) / to_camera);
-                    for (int i = 0; i < 2; ++i)
+                    for (auto const& c : near)
                     {
-                        rect[i] = (std::min)(rect[i], r[i]);
-                        rect[i + 2] = (std::max)(rect[i + 2], r[i + 2]);
+                        auto const& box = bounds[c.instance];
+                        int16_t r[4];
+                        if (!CasterRect(f, box.center - light.origin, box.extent, r)
+                            || !local_shadows::IncludeProjection(r, visible, rect))
+                            continue;
+                        float to_camera = (std::max)(context.camera_origin.DistTo(box.center) - c.radius, 16.f);
+                        ratio = (std::max)(ratio, light.origin.DistTo(box.center) / to_camera);
                     }
                 }
                 bool empty = rect[0] >= rect[2];
@@ -813,44 +948,16 @@ void RenderShadowmapsTask::Execute(RenderTaskContext& context)
         // Source's flashlight depth pass: everything opaque, the world included.
         flashlight_draws = collect(scene.flashlight_slot, &flashlight_tile, 0, scene.instances.Size());
     }
-    bool rebuild = false;
+    bool const initialize_atlas = !scene.local_static_depth.initialized;
+    std::vector<size_t> dirty_tiles;
     std::vector<TargetDraws> local_static_draws, local_dynamic_draws;
     if (local)
     {
-        // The BSP is immutable. A change of atlas assignment, caster policy or
-        // animated cutout frame invalidates the static-prop depth. Changes from
-        // shadow-only to visible, camera motion and fade weights do not.
-        std::vector<uint32_t> key{scene.static_instance_count};
-        for (auto const& tile : selection.tiles)
+        dirty_tiles = DirtyStaticTiles(scene, selection);
+        for (size_t i : dirty_tiles)
         {
-            // Matrices are exactly determined by light, face, rectangle and size.
-            uint32_t words[16];
-            std::memcpy(words, scene.shadow_matrices[tile.slot].m, sizeof(words));
-            key.push_back(uint32_t(tile.x) | uint32_t(tile.y) << 16);
-            key.push_back(uint32_t(tile.size));
-            key.insert(key.end(), words, words + 16);
-        }
-        key.push_back(0);
-        for (uint32_t i = scene.world_instance_count; i < scene.static_instance_count; ++i)
-        {
-            auto const& instance = scene.instances[i];
-            if (instance.is_visible != RenderInstance::kVisible && instance.is_visible != RenderInstance::kShadowOnly)
-                continue;
-            key.push_back(i);
-            auto const& material = scene.materials[instance.material_index];
-            if (material.alpha_test)
-            {
-                key.push_back(material.albedo_texture_id);
-                key.push_back(material.albedo2_texture_id);
-                key.push_back(material.detail_texture_id);
-            }
-        }
-        rebuild = key != scene.local_static_key;
-        if (rebuild)
-        {
-            for (auto const& tile : selection.tiles)
-                local_static_draws.push_back(collect(tile.slot, &tile.frustum, scene.world_instance_count, scene.static_instance_count));
-            scene.local_static_key.swap(key);
+            auto const& tile = selection.tiles[i];
+            local_static_draws.push_back(collect(tile.slot, &tile.frustum, scene.world_instance_count, scene.static_instance_count));
         }
         for (auto const& tile : selection.tiles)
             local_dynamic_draws.push_back(collect(tile.slot, &tile.frustum, scene.static_instance_count, scene.instances.Size()));
@@ -904,40 +1011,51 @@ void RenderShadowmapsTask::Execute(RenderTaskContext& context)
     {
         auto const& image = scene.local_atlas;
         auto const& cached = scene.local_static_atlas;
-        auto draw_tiles = [&](std::vector<TargetDraws> const& tile_draws)
+        auto draw_tile = [&](size_t i, TargetDraws const& draws)
         {
-            uint32_t draws = 0;
-            for (size_t i = 0; i < selection.tiles.size(); ++i)
-            {
-                viewport(selection.tiles[i].x, selection.tiles[i].y, selection.tiles[i].size);
-                draws += record(tile_draws[i]);
-            }
-            return draws;
+            auto const& tile = selection.tiles[i];
+            viewport(tile.x, tile.y, tile.size);
+            return record(draws);
         };
         uint32_t static_draws = 0;
-        if (rebuild)
+        if (initialize_atlas || !dirty_tiles.empty())
         {
-            target(cached);
-            static_draws = draw_tiles(local_static_draws);
+            if (initialize_atlas || dirty_tiles.size() == selection.tiles.size())
+                target(cached);
+            else
+            {
+                TransitionRenderImage(context.backend, cached, gpu::ImageLayout::kRenderTarget);
+                commands.SetRenderTargets({}, cached);
+                std::vector<gpu::Rect> regions;
+                for (size_t i : dirty_tiles)
+                {
+                    auto const& tile = selection.tiles[i];
+                    regions.push_back({tile.x, tile.y, tile.size, tile.size});
+                }
+                ClearDepthRegions(context.backend, cached, regions);
+            }
+            for (size_t j = 0; j < dirty_tiles.size(); ++j)
+                static_draws += draw_tile(dirty_tiles[j], local_static_draws[j]);
             TransitionRenderImage(context.backend, cached, gpu::ImageLayout::kCopySrc);
         }
         TransitionRenderImage(context.backend, image, gpu::ImageLayout::kCopyDst);
         commands.CopyImage(image, cached);
         TransitionRenderImage(context.backend, image, gpu::ImageLayout::kRenderTarget);
         commands.SetRenderTargets({}, image);
-        uint32_t const dynamic_draws = draw_tiles(local_dynamic_draws);
-        if (local_stats.GetBool() && (rebuild || gpGlobals->framecount % 60 == 0))
+        uint32_t dynamic_draws = 0;
+        for (size_t i = 0; i < local_dynamic_draws.size(); ++i)
+            dynamic_draws += draw_tile(i, local_dynamic_draws[i]);
+        if (local_stats.GetBool() && (!dirty_tiles.empty() || gpGlobals->framecount % 60 == 0))
         {
             int sizes[kLevels] = {};
             for (auto const& tile : selection.tiles)
                 for (int level = 0; level < kLevels; ++level)
                     sizes[level] += tile.size == kMinTile << level;
             Msg("Local shadows: %u lights, %u tiles (128..2048: %d %d %d %d %d, %.0f%% of atlas), %u casters "
-                "(%u without bounds), %u static draws (%s), %u dynamic draws.\n", selection.lights,
+                "(%u without bounds), %u static draws (%u dirty tiles), %u dynamic draws.\n", selection.lights,
                 unsigned(selection.tiles.size()), sizes[0], sizes[1], sizes[2], sizes[3], sizes[4],
                 100.0 * selection.texels / (double(RenderScene::kLocalResolution) * RenderScene::kLocalResolution),
-                selection.casters, selection.unbounded, static_draws,
-                rebuild ? "rebuild" : "cached", dynamic_draws);
+                selection.casters, selection.unbounded, static_draws, unsigned(dirty_tiles.size()), dynamic_draws);
         }
     }
 

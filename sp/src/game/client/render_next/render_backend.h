@@ -15,6 +15,7 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 struct RenderBackendContext
 {
@@ -49,6 +50,8 @@ bool ResizeRenderTargets(RenderBackendContext& context, RenderBackendResources& 
     bool hdr);
 void EnsureRenderCommandBuffer(RenderBackendContext& context);
 void TransitionRenderImage(RenderBackendContext& context, gpu::ImagePtr const& image, gpu::ImageLayout desired_layout);
+void ClearDepthRegions(RenderBackendContext& context, gpu::ImagePtr const& image,
+    std::vector<gpu::Rect> const& regions);
 void SubmitRenderCommandsAndWait(RenderBackendContext& context);
 // Before a shader writes a buffer: GpuApi does not track buffers bound to descriptor sets.
 void ToUnorderedAccess(RenderBackendContext& context, gpu::BufferPtr const& buffer);

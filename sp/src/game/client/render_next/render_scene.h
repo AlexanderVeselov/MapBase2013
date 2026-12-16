@@ -1,6 +1,7 @@
 #pragma once
 
 #include "bsp_loader.h"
+#include "local_shadow_cache.h"
 #include "sun_cascades.h"
 #include "mirrored_buffer.h"
 #include "motion_history.h"
@@ -212,6 +213,7 @@ struct RenderScene
         float ratio = 0;       // max light / camera distance of the face's casters, sets the tile size
     };
     std::vector<LocalFace> local_faces;  // six per BSP light ID
+    local_shadows::StaticProjectionCache local_projections;
     struct LocalBinding
     {
         Vector origin;
@@ -232,7 +234,7 @@ struct RenderScene
     uint32_t world_instance_count = 0;
     gpu::BufferPtr light_grid, grid_staging;
     gpu::ImagePtr local_atlas, local_static_atlas;
-    std::vector<uint32_t> local_static_key;
+    local_shadows::StaticDepthCache local_static_depth;
     gpu::ImagePtr flashlight_depth;  // created on first use
     uint32_t flashlight_slot = 0;    // its matrix, after the CSM and local slots
     bool has_light_grid = false;
@@ -295,12 +297,13 @@ struct RenderScene
         local_ids.clear();
         local_fades.clear();
         local_faces.clear();
+        local_projections = {};
         world_instance_count = 0;
         light_grid.reset();
         grid_staging.reset();
         local_atlas.reset();
         local_static_atlas.reset();
-        local_static_key.clear();
+        local_static_depth = {};
         flashlight_depth.reset();
         flashlight_slot = 0;
         has_light_grid = false;

@@ -653,7 +653,7 @@ void RenderImpl::ReloadPipelines()
     }
 
     gpu::PipelineReloadResult result = backend_.device->ReloadPipelines();
-    scene_.local_static_key.clear();
+    scene_.local_static_depth = {};
     UpdateDrawBindings();
 
     if (result.success)

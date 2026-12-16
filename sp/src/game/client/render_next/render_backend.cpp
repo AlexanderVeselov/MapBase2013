@@ -114,6 +114,23 @@ void EnsureRenderCommandBuffer(RenderBackendContext& context)
     }
 }
 
+void ClearDepthRegions(RenderBackendContext& context, gpu::ImagePtr const& image,
+    std::vector<gpu::Rect> const& regions)
+{
+    // GpuApi's ClearDepthImage ignores the scissor and clears the whole DSV.
+    // D3D12 also treats an empty rectangle list as a full clear.
+    if (regions.empty())
+        return;
+    std::vector<D3D12_RECT> rects;
+    rects.reserve(regions.size());
+    for (auto const& r : regions)
+        rects.push_back({r.x, r.y, r.x + r.width, r.y + r.height});
+    auto* list = static_cast<gpu::D3D12CommandBuffer&>(*context.cmd_buffer).GetCommandList();
+    auto& depth = static_cast<gpu::D3D12Image&>(*image);
+    list->ClearDepthStencilView(depth.GetDSVHandle(), D3D12_CLEAR_FLAG_DEPTH, 1.f, 0,
+        UINT(rects.size()), rects.data());
+}
+
 void TransitionRenderImage(RenderBackendContext& context, gpu::ImagePtr const& image, gpu::ImageLayout desired_layout)
 {
     gpu::ImageLayout& current_layout = context.image_layouts[image.get()];
