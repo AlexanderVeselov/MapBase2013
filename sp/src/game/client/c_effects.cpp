@@ -24,6 +24,7 @@
 #include "tier0/vprof.h"
 #include "viewrender.h"
 #include "raytrace.h"
+#include "particles/particles.h"
 
 // memdbgon must be the last include file in a .cpp file!!!
 #include "tier0/memdbgon.h"
@@ -935,6 +936,10 @@ void CClient_Precipitation::CreateParticlePrecip( void )
 		InitializeParticlePrecip();
 	}
 
+	// A mod without the precipitation's particle system would retry creating it, and print
+	// a warning, every frame.
+	if ( !g_pParticleSystemMgr->FindParticleSystem( m_pParticleInnerNearDef ) )
+		return;
 
 	C_BasePlayer *pPlayer = C_BasePlayer::GetLocalPlayer();
 
