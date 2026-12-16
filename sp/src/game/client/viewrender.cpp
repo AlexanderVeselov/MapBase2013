@@ -2826,8 +2826,9 @@ void CViewRender::DrawWorldAndEntities( bool bDrawSkybox, const CViewSetup &view
 	WaterRenderInfo_t info;
 	DetermineWaterRenderInfo( fogVolumeInfo, info );
 #ifdef SOURCE_SDK_RENDER_NEXT
-	if ( !info.m_bCheapWater && !fogVolumeInfo.m_bEyeInFogVolume && GetRenderNext()
-		&& g_RenderNextWaterOcclusion.IsHidden() )
+	// The query measures the main view only; monitors and fake world portals keep Source's choice.
+	if ( !info.m_bCheapWater && !fogVolumeInfo.m_bEyeInFogVolume && CurrentViewID() == VIEW_MAIN
+		&& GetRenderNext() && g_RenderNextWaterOcclusion.IsHidden() )
 	{
 		// The same water info Source uses for water out of the cheap water LOD range.
 		info.m_bCheapWater = true;
