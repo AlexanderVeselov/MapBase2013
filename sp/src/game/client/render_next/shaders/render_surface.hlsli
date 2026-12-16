@@ -63,6 +63,7 @@ Texture2D<float> g_rt_sun_visibility : register(t2, space3);
 // r_rendernext_rt_reflections: radiance seen along each opaque pixel's envmap reflection, a = 0 where
 // the ray left the map or reached the sky and the cubemap stays.
 Texture2D<float4> g_rt_reflection : register(t3, space3);
+static const uint SUN_SHADOWS_BAKED = 0;
 static const uint SUN_SHADOWS_RT = 2;
 // The ray traced images match only the pixels of the opaque pass; translucents keep the baked sun
 // and the cubemaps.
@@ -148,6 +149,10 @@ float SunDepth(float3 p)
 
 float BakedSunWeight(float depth)
 {
+    // The baked mode keeps the shadow map lighting setup but takes the lightmap and the models'
+    // baked sun visibility everywhere, as beyond the last cascade.
+    if (g_sun_shadow_mode == SUN_SHADOWS_BAKED)
+        return 1;
     SunCascade last = g_cascades[RENDER_NEXT_MAX_SHADOWMAPS-1];
     return smoothstep(last.fade_start,last.split_depth,depth);
 }

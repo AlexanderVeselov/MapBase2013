@@ -67,6 +67,7 @@ struct VSOutput
     float4 tangent : TEXCOORD13;
     nointerpolation uint use_coverage : TEXCOORD14;
     nointerpolation uint instance_id : TEXCOORD15;
+    float clip_distance : SV_ClipDistance0;
 };
 
 float3 VertexShaderAmbientLight(const float3 worldNormal, uint ambient_cube_offset)
@@ -146,6 +147,7 @@ VSOutput main(VSInput input, uint vertex_id : SV_VertexID, uint draw_instance : 
     // SkinPositionNormalAndTangentSpace leaves the tangent unnormalized.
     output.tangent = float4(world_tangent, input.tangent.w);
     output.world_position = world_position_xyz;
+    output.clip_distance = world_position_xyz.z - g_clip_z;
     output.texcoord = input.texcoord;
     output.lightmap_texcoord = input.lightmap_texcoord;
     output.material_index = instance_data.material_index;

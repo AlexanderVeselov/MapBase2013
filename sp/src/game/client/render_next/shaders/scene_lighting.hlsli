@@ -35,7 +35,7 @@ cbuffer CameraCB : register(b0)
     float g_flashlight_shadow_atten;
     float g_flashlight_filter;         // PCF disk radius in texture space
     uint g_flashlight_slot;            // its shadow matrix in g_cascades
-    float g_flashlight_padding;
+    float g_clip_z;                    // Source's height clip: geometry below is clipped (water reflection)
 };
 
 uint LocalLightCount() { return g_local_flags & 65535u; }

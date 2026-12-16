@@ -54,8 +54,12 @@ char const* TaaTask::GetName() const
 
 void TaaTask::Execute(RenderTaskContext& context)
 {
-    EnsureHistoryTexture(context);
-    gpu::ImagePtr const& history_input = has_valid_history_
+    // A secondary view only copies its color to the output and keeps the main view's history.
+    bool const history = !context.secondary_view;
+    if (history)
+        EnsureHistoryTexture(context);
+    bool const valid_history = history && has_valid_history_;
+    gpu::ImagePtr const& history_input = valid_history
         ? history_texture_
         : context.backend_resources.scene_color_texture;
     // HDR: resolve linear color for the post-processing pass. LDR: resolve straight into the shared target.
@@ -72,7 +76,7 @@ void TaaTask::Execute(RenderTaskContext& context)
     descriptor_set_->Clear();
     // Filter premultiplied history in linear light. A disabled resolve is a byte-for-byte copy.
     gpu::ImageView color_view;
-    color_view.srgb = !context.hdr && context.taa_enabled && has_valid_history_;
+    color_view.srgb = !context.hdr && context.taa_enabled && valid_history;
     descriptor_set_->BindImage(*context.backend_resources.scene_color_texture, color_view, 0);
     descriptor_set_->BindImage(*context.backend_resources.velocity_texture, 1);
     descriptor_set_->BindImage(*context.backend_resources.depth_texture, 2);
@@ -95,12 +99,14 @@ void TaaTask::Execute(RenderTaskContext& context)
     else
         constants.clip_reprojection.Identity();
     constants.taa_enabled = context.taa_enabled ? 1u : 0u;
-    constants.has_history = has_valid_history_ ? 1u : 0u;
+    constants.has_history = valid_history ? 1u : 0u;
     constants.hdr = context.hdr ? 1u : 0u;
     constants.history_filter = r_rendernext_taa_history_filter.GetInt();
     context.backend.cmd_buffer->SetRootConstants(&constants, sizeof(constants));
     context.backend.cmd_buffer->Dispatch((context.viewport_width + 15) / 16, (context.viewport_height + 15) / 16, 1);
     context.backend.cmd_buffer->StorageBarrier(output);
+    if (!history)
+        return;
 
     TransitionRenderImage(context.backend, output, gpu::ImageLayout::kCopySrc);
     TransitionRenderImage(context.backend, history_texture_, gpu::ImageLayout::kCopyDst);

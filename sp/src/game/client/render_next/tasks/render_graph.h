@@ -25,6 +25,10 @@ struct RenderTaskContext
     VMatrix const* clip_reprojection = nullptr; // current clip -> previous clip, row-vector convention
     Vector2D jitter_ndc = Vector2D(0.0f, 0.0f);
     bool taa_enabled = false;
+    // A view besides the main one (the water reflection): no TAA history, velocity or readbacks.
+    bool secondary_view = false;
+    // HDR: linear scale of the tone mapped color (Source renders the water reflection at 1/4).
+    float output_scale = 1.0f;
     // r_rendernext_hdr: scene color is linear RGBA16F and PostProcessTask writes the shared 8-bit target.
     bool hdr = false;
     // r_rendernext_autoexposure mode (0: Source measures the framebuffer) and the exposure the frame

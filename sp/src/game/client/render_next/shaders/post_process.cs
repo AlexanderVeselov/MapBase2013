@@ -18,6 +18,7 @@ cbuffer g_RootConstants : register(b1)
     uint g_dither;
     float g_filmic_white;         // Uncharted 2: linear white point
     float g_filmic_exposure_bias; // Uncharted 2: exposure applied before the curve
+    float g_output_scale;         // linear scale after tone mapping (the water reflection: 1/4)
 };
 
 // AgX (Troy Sobotka), minimal fit by Benjamin Wrensch (iolite-engine.com, 2023): sRGB primaries,
@@ -148,7 +149,7 @@ void main(uint3 dispatch_thread_id : SV_DispatchThreadID)
         color.rgb = lerp(color.rgb, bloom * color.a, g_bloom_intensity);
     }
 
-    float3 encoded = LinearToSrgb(ToneMap(color.rgb));
+    float3 encoded = LinearToSrgb(ToneMap(color.rgb) * g_output_scale);
     if (g_dither != 0)
     {
         // Triangular noise of +-1 LSB hides the 8-bit banding of smooth gradients.

@@ -69,7 +69,8 @@ void SourceRenderableEntityAdapter::UpdateRenderableEntities(RenderScene& scene,
     SourceMaterialManager& material_manager)
 {
     drawn_entities_.clear();
-    scene.motion_history.BeginFrame();
+    if (scene.track_motion)
+        scene.motion_history.BeginFrame();
     scene.prev_transforms.Truncate(build_cache.static_transform_count);
     scene.prev_bones.Clear();
     scene.transforms.Truncate(build_cache.static_transform_count);
@@ -513,13 +514,16 @@ void SourceRenderableEntityAdapter::UpdateRenderableEntities(RenderScene& scene,
         if (scene.prev_bones.Size() < scene.bones.Size())
             scene.prev_bones.Append(scene.bones.Data() + scene.prev_bones.Size(), scene.bones.Data() + scene.bones.Size());
         C_BaseEntity* parent = base_entity ? base_entity->GetMoveParent() : nullptr;
-        scene.motion_history.Update(entity_index,
-            {static_cast<uint32_t>(entity->GetRefEHandle().ToInt()), model,
-                parent ? static_cast<uint32_t>(parent->GetRefEHandle().ToInt()) : UINT32_MAX,
-                static_cast<uint8_t>(base_entity ? base_entity->GetParentAttachment() : 0),
-                static_cast<uint8_t>(base_entity ? base_entity->m_ubInterpolationFrame : 0)},
-            scene.prev_transforms.Data()[instance.transform_index],
-            instance.bone_count ? scene.prev_bones.Data() + instance.bone_offset : nullptr, instance.bone_count);
+        if (scene.track_motion)
+        {
+            scene.motion_history.Update(entity_index,
+                {static_cast<uint32_t>(entity->GetRefEHandle().ToInt()), model,
+                    parent ? static_cast<uint32_t>(parent->GetRefEHandle().ToInt()) : UINT32_MAX,
+                    static_cast<uint8_t>(base_entity ? base_entity->GetParentAttachment() : 0),
+                    static_cast<uint8_t>(base_entity ? base_entity->m_ubInterpolationFrame : 0)},
+                scene.prev_transforms.Data()[instance.transform_index],
+                instance.bone_count ? scene.prev_bones.Data() + instance.bone_offset : nullptr, instance.bone_count);
+        }
         drawn_entities_.insert(renderable);
     }
 }

@@ -11,10 +11,12 @@
 #include <wrl/client.h>
 
 #include <array>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <stdexcept>
 #include <utility>
+#include <vector>
 
 namespace
 {
@@ -36,6 +38,17 @@ struct SharedFrame
     bool pending = false;
 };
 
+// The shared images of one render-target size. The main view and the water reflection
+// composite into targets of different sizes every frame.
+struct SharedTarget
+{
+    std::array<SharedFrame, 2> frames;
+    size_t next_frame = 0;
+    UINT width = 0;
+    UINT height = 0;
+    uint64_t last_use = 0;
+};
+
 struct InteropState
 {
     ComPtr<IDirect3DDevice9Ex> device;
@@ -44,11 +57,13 @@ struct InteropState
     ComPtr<IDirect3DPixelShader9> pixel_shader;
     ComPtr<IDirect3DVertexDeclaration9> declaration;
     ComPtr<IDirect3DStateBlock9> saved_state;
-    std::array<SharedFrame, 2> frames;
-    size_t next_frame = 0;
-    UINT width = 0;
-    UINT height = 0;
+    std::vector<SharedTarget> targets;
+    // The target of the last PrepareDX9Frame, which CompositeDX9Frame draws.
+    size_t current = 0;
+    uint64_t use_counter = 0;
 };
+
+constexpr size_t kMaxSharedTargets = 4;
 
 InteropState interop;
 
@@ -273,13 +288,33 @@ bool PrepareDX9Frame(gpu::Device& device, gpu::ImagePtr& color, gpu::ImagePtr& d
         InitializeCompositor();
     }
 
-    if (viewport.Width != interop.width || viewport.Height != interop.height)
+    size_t current = interop.targets.size();
+    for (size_t i = 0; i < interop.targets.size(); ++i)
     {
-        for (auto& frame : interop.frames)
-            WaitForDX9(frame);
+        if (interop.targets[i].width == viewport.Width && interop.targets[i].height == viewport.Height)
+            current = i;
+    }
+    if (current == interop.targets.size())
+    {
+        if (interop.targets.size() == kMaxSharedTargets)
+        {
+            // Replace the least recently used size, after DX9 has finished reading it.
+            current = 0;
+            for (size_t i = 1; i < interop.targets.size(); ++i)
+            {
+                if (interop.targets[i].last_use < interop.targets[current].last_use)
+                    current = i;
+            }
+            for (auto& frame : interop.targets[current].frames)
+                WaitForDX9(frame);
+        }
+        else
+        {
+            interop.targets.emplace_back();
+        }
 
-        std::array<SharedFrame, 2> frames;
-        for (auto& frame : frames)
+        SharedTarget target;
+        for (auto& frame : target.frames)
         {
             frame.color = CreateSharedImage(d3d12_device, viewport.Width, viewport.Height);
             frame.depth = CreateSharedImage(d3d12_device, viewport.Width, viewport.Height);
@@ -288,12 +323,15 @@ bool PrepareDX9Frame(gpu::Device& device, gpu::ImagePtr& color, gpu::ImagePtr& d
             Check(source_device->CreateQuery(D3DQUERYTYPE_EVENT, &frame.background_copied),
                 "Create DX9 background query");
         }
-        interop.frames = std::move(frames);
-        interop.width = viewport.Width;
-        interop.height = viewport.Height;
+        target.width = viewport.Width;
+        target.height = viewport.Height;
+        interop.targets[current] = std::move(target);
     }
+    interop.current = current;
+    SharedTarget& shared = interop.targets[current];
+    shared.last_use = ++interop.use_counter;
 
-    auto& frame = interop.frames[interop.next_frame];
+    auto& frame = shared.frames[shared.next_frame];
     WaitForDX9(frame);
     color = frame.color.image;
     depth = frame.depth.image;
@@ -323,8 +361,11 @@ bool PrepareDX9Frame(gpu::Device& device, gpu::ImagePtr& color, gpu::ImagePtr& d
 
 void CompositeDX9Frame(bool preserve_background, bool replay_debug)
 {
-    size_t index = replay_debug ? (interop.next_frame + interop.frames.size() - 1) % interop.frames.size() : interop.next_frame;
-    auto& frame = interop.frames[index];
+    if (interop.current >= interop.targets.size())
+        return;
+    SharedTarget& target = interop.targets[interop.current];
+    size_t index = replay_debug ? (target.next_frame + target.frames.size() - 1) % target.frames.size() : target.next_frame;
+    auto& frame = target.frames[index];
     if (replay_debug && (!interop.device || !frame.pending))
         return;
     auto& device = *interop.device.Get();
@@ -364,7 +405,7 @@ void CompositeDX9Frame(bool preserve_background, bool replay_debug)
             Check(device.SetRenderState(state.type, state.value), "Set DX9 composite render state");
 
         // DX9 evaluates at integer pixel centers. Offset the triangle by half a pixel.
-        float const pixel_offset[] = {-1.0f / interop.width, 1.0f / interop.height, 0, 0};
+        float const pixel_offset[] = {-1.0f / target.width, 1.0f / target.height, 0, 0};
         Check(device.SetVertexShaderConstantF(0, pixel_offset, 1), "Set DX9 pixel-center offset");
         CompositeVertex const triangle[] = {{-1, 1, 0, 0}, {3, 1, 2, 0}, {-1, -3, 0, 2}};
         Check(device.DrawPrimitiveUP(D3DPT_TRIANGLELIST, 1, triangle, sizeof(CompositeVertex)), "Composite Source color and depth");
@@ -380,7 +421,7 @@ void CompositeDX9Frame(bool preserve_background, bool replay_debug)
     frame.pending = true;
     // Signal after the last read of this image, including a diagnostic replay.
     if (!replay_debug)
-        interop.next_frame = (interop.next_frame + 1) % interop.frames.size();
+        target.next_frame = (target.next_frame + 1) % target.frames.size();
 }
 
 void ReleaseDX9Interop()

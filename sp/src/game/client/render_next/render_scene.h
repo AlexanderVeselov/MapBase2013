@@ -193,6 +193,9 @@ struct RenderScene
     MirroredBuffer<SceneBoneMatrix> bones{gpu::BufferFlags::kShaderResource};
     MirroredBuffer<SceneBoneMatrix> prev_bones{gpu::BufferFlags::kShaderResource};
     MotionHistory<SceneTransform, SceneBoneMatrix> motion_history;
+    // False while a secondary view (the water reflection) updates the entities: it renders no
+    // velocity and must leave the main view's previous poses alone.
+    bool track_motion = true;
     MirroredBuffer<AmbientCubeColorData> ambient_cubes{gpu::BufferFlags::kShaderResource, 512};
     MirroredBuffer<SceneLight> lights{gpu::BufferFlags::kShaderResource};
     // ShadowMatrix[0..3] are sun cascades. The remaining slots describe the

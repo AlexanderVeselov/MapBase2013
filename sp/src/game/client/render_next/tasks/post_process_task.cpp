@@ -167,10 +167,11 @@ void PostProcessTask::Execute(RenderTaskContext& context)
         uint32_t dither;
         float filmic_white;
         float filmic_exposure_bias;
+        float output_scale;
     } constants = {static_cast<uint32_t>(r_rendernext_tonemapper.GetInt()), bloom ? (std::min)(bloom_intensity, 1.0f) : 0.0f,
         bloom ? 1.0f / bloom_mips_.size() : 0.0f, frame_index_++, static_cast<uint32_t>(r_rendernext_agx_look.GetInt()),
         r_rendernext_dither.GetBool() ? 1u : 0u, r_rendernext_filmic_white.GetFloat(),
-        r_rendernext_filmic_exposure_bias.GetFloat()};
+        r_rendernext_filmic_exposure_bias.GetFloat(), context.output_scale};
     context.backend.cmd_buffer->BindPipeline(pipeline_);
     context.backend.cmd_buffer->BindDescriptorSet(descriptor_set_);
     context.backend.cmd_buffer->SetRootConstants(&constants, sizeof(constants));

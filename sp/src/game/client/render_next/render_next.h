@@ -32,6 +32,14 @@ public:
     virtual void UnloadLevel() {}
     virtual bool RenderView(CViewSetup const& view_setup, float fog_max_density, bool flashlight_on,
         bool preserve_background, CClientRenderablesList const* renderables) = 0;
+    // Source's water reflection view, into the render target it has bound. clip_z: geometry below
+    // this height is clipped (-FLT_MAX: none). False leaves the view to Source.
+    virtual bool RenderReflection(CViewSetup const& view_setup, float clip_z, float fog_max_density,
+        CClientRenderablesList const* renderables)
+    {
+        (void)view_setup; (void)clip_z; (void)fog_max_density; (void)renderables;
+        return false;
+    }
     virtual bool DrawsEntity(IClientRenderable const* renderable) const = 0;
     virtual void ReloadPipelines() = 0;
     virtual void PresentDebugView() {}

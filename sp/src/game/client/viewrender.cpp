@@ -6172,7 +6172,8 @@ void CBaseWorldView::DrawExecute( float waterHeight, view_id_t viewID, float wat
 	{
 		bool bRenderNextComposited = false;
 #ifdef SOURCE_SDK_RENDER_NEXT
-		if ( viewID == VIEW_MAIN && m_pMainView->GetRenderNext() )
+		bool bRenderNextReflection = viewID == VIEW_REFLECTION && ( m_DrawFlags & DF_RENDER_REFLECTION );
+		if ( ( viewID == VIEW_MAIN || bRenderNextReflection ) && m_pMainView->GetRenderNext() )
 		{
 			// Raw DX9 calls must see the active hardware view in Source's submission order.
 			CMatRenderContextPtr pHardwareContext( materials );
@@ -6181,10 +6182,21 @@ void CBaseWorldView::DrawExecute( float waterHeight, view_id_t viewID, float wat
 				pHardwareContext->Flush();
 				C_BasePlayer *pPlayer = C_BasePlayer::GetLocalPlayer();
 				float fogMaxDensity = GetFogMaxDensity( pPlayer ? pPlayer->GetFogParams() : NULL );
-				bool bFlashlightOn = pPlayer && pPlayer->IsEffectActive( EF_DIMLIGHT );
-				// Source can already have drawn the 3D sky or cleared to the far fog color.
-				bool preserveBackground = !( m_DrawFlags & DF_DRAWSKYBOX );
-				bRenderNextComposited = m_pMainView->GetRenderNext()->RenderView( *this, fogMaxDensity, bFlashlightOn, preserveBackground, m_pRenderablesList );
+				if ( bRenderNextReflection )
+				{
+					// The height clip of PushView: the reflection keeps what is above the water.
+					float clipZ = -FLT_MAX;
+					if ( ( m_DrawFlags & DF_CLIP_Z ) && ( m_DrawFlags & DF_CLIP_BELOW ) && mat_clipz.GetBool() )
+						clipZ = waterHeight + ( ( m_DrawFlags & DF_FUDGE_UP ) ? 2.0f : -2.0f );
+					bRenderNextComposited = m_pMainView->GetRenderNext()->RenderReflection( *this, clipZ, fogMaxDensity, m_pRenderablesList );
+				}
+				else
+				{
+					bool bFlashlightOn = pPlayer && pPlayer->IsEffectActive( EF_DIMLIGHT );
+					// Source can already have drawn the 3D sky or cleared to the far fog color.
+					bool preserveBackground = !( m_DrawFlags & DF_DRAWSKYBOX );
+					bRenderNextComposited = m_pMainView->GetRenderNext()->RenderView( *this, fogMaxDensity, bFlashlightOn, preserveBackground, m_pRenderablesList );
+				}
 			}
 		}
 #endif

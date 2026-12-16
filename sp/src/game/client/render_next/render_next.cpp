@@ -141,6 +141,8 @@ void BeginFrame()
 
 static ConVar r_rendernext_taa("r_rendernext_taa", "1", FCVAR_ARCHIVE,
     "Enable RenderNext temporal anti-aliasing (sub-pixel projection jitter and history resolve).", true, 0.0f, true, 1.0f);
+static ConVar r_rendernext_water_reflection("r_rendernext_water_reflection", "1", FCVAR_ARCHIVE,
+    "Render the water reflection view with RenderNext instead of Source's DX9 scene redraw.");
 
 namespace
 {
@@ -199,6 +201,8 @@ public:
     void LoadLevel(char const* level_name) override;
     void UnloadLevel() override;
     bool RenderView(CViewSetup const& view_setup, float fog_max_density, bool flashlight_on, bool preserve_background, CClientRenderablesList const* renderables) override;
+    bool RenderReflection(CViewSetup const& view_setup, float clip_z, float fog_max_density,
+        CClientRenderablesList const* renderables) override;
     AutoExposure UpdateAutoExposure(float min_exposure, float max_exposure, float current_exposure,
         float* value) override;
     bool DrawsBloom() const override { return bloom_frame_ == gpGlobals->framecount; }
@@ -218,7 +222,7 @@ public:
 
 private:
     void Initialize();
-    void ClearSharedTargets();
+    void ClearSharedTargets(RenderBackendResources& resources);
     void BuildScene(char const* level_name);
     void SyncSceneToGpu();
     void UploadSkyboxTextures();
@@ -226,9 +230,12 @@ private:
     void UpdateDrawBindings();
     void UpdateLightStyles();
     void UpdateDynamicLights();
-    void PrepareFrame(CViewSetup const& view_setup, float fog_max_density);
-    void DrawScene(bool preserve_background);
-    void FinalizeFrame(bool preserve_background);
+    // secondary: a view besides the main one (the water reflection). It reuses this frame's
+    // shadow maps and leaves the main view's TAA, velocity and exposure state alone.
+    void PrepareFrame(CViewSetup const& view_setup, float fog_max_density, RenderBackendResources& resources,
+        float clip_z, bool secondary);
+    void DrawScene(bool preserve_background, RenderBackendResources& resources, bool secondary);
+    void FinalizeFrame(bool preserve_background, RenderBackendResources& resources, bool secondary);
     void UpdateRenderableEntities(CClientRenderablesList const* renderables);
 
 private:
@@ -236,6 +243,9 @@ private:
     RenderBackendContext backend_;
     RenderBackendResources backend_resources_;
     RenderGraph render_graph_;
+    // The water reflection view: its own targets, sharing the camera buffers.
+    RenderBackendResources reflection_resources_;
+    RenderGraph reflection_graph_;
     SkyRenderTask sky_render_task_;
     RenderShadowmapsTask render_shadowmaps_task_;
     RayTracingTask ray_tracing_task_;
@@ -276,6 +286,7 @@ private:
     bool hdr_ = false;
     uint32_t auto_exposure_ = 0;
     float frame_exposure_ = 1.0f;
+    float view_output_scale_ = 1.0f;
     int exposure_frame_ = -1;
     AutoExposureTask::Measurement exposure_measurement_;
     double exposure_print_time_ = 0.0;
@@ -351,7 +362,8 @@ void RenderImpl::Shutdown()
     backend_.cmd_buffer.reset();
     if (backend_.device)
         backend_.device->WaitIdle();
-    ClearSharedTargets();
+    ClearSharedTargets(backend_resources_);
+    ClearSharedTargets(reflection_resources_);
     ReleaseDX9Interop();
 }
 
@@ -405,6 +417,18 @@ void RenderImpl::Initialize()
     render_graph_.AddTask(post_process_task_);
     render_graph_.AddTask(auto_exposure_task_);
     render_graph_.AddTask(copy_depth_task_);
+
+    reflection_resources_.camera_buffer = backend_resources_.camera_buffer;
+    reflection_resources_.camera_staging_buffer = backend_resources_.camera_staging_buffer;
+    reflection_resources_.inverse_view_proj_buffer = backend_resources_.inverse_view_proj_buffer;
+    reflection_resources_.inverse_view_proj_staging_buffer = backend_resources_.inverse_view_proj_staging_buffer;
+    reflection_graph_.Reset();
+    reflection_graph_.AddTask(sky_render_task_);
+    reflection_graph_.AddTask(draw_opaque_scene_task_);
+    reflection_graph_.AddTask(draw_translucent_scene_task_);
+    reflection_graph_.AddTask(taa_task_);
+    reflection_graph_.AddTask(post_process_task_);
+    reflection_graph_.AddTask(copy_depth_task_);
 }
 
 // RenderNext lights the world and its models with the flashlight while this
@@ -426,6 +450,10 @@ void RenderImpl::UnloadLevel()
     backend_resources_.scene_color_texture.reset();
     backend_resources_.velocity_texture.reset();
     backend_resources_.depth_texture.reset();
+    reflection_resources_.scene_color_texture.reset();
+    reflection_resources_.hdr_color_texture.reset();
+    reflection_resources_.velocity_texture.reset();
+    reflection_resources_.depth_texture.reset();
     taa_task_.ResetHistory(backend_);
     backend_.image_layouts.clear();
     texture_manager_.Reset();
@@ -526,12 +554,12 @@ bool RenderImpl::RenderView(CViewSetup const& view_setup, float fog_max_density,
             && mat_dynamic_tonemapping.IsValid() && mat_dynamic_tonemapping.GetBool()
             && g_pMaterialSystemHardwareConfig->GetHDRType() == HDR_TYPE_INTEGER
             ? static_cast<uint32_t>(r_rendernext_autoexposure.GetInt()) : 0u;
-        { frame_timing::Scope t("PrepareFrame"); PrepareFrame(view_setup, fog_max_density); }
-        DrawScene(preserve_background);
-        { frame_timing::Scope t("Finalize+GPU wait"); FinalizeFrame(preserve_background); }
+        { frame_timing::Scope t("PrepareFrame"); PrepareFrame(view_setup, fog_max_density, backend_resources_, -FLT_MAX, false); }
+        DrawScene(preserve_background, backend_resources_, false);
+        { frame_timing::Scope t("Finalize+GPU wait"); FinalizeFrame(preserve_background, backend_resources_, false); }
         debug_frame_ = debug_view_ ? gpGlobals->framecount : -1;
         composited_frame_ = gpGlobals->framecount;
-        ClearSharedTargets();
+        ClearSharedTargets(backend_resources_);
         if (first_frame)
             DevMsg("RenderNext: composited the first frame into Source.\n");
         return true;
@@ -541,7 +569,49 @@ bool RenderImpl::RenderView(CViewSetup const& view_setup, float fog_max_density,
         Warning("RenderNext frame failed, restoring Source rendering: %s\n", error.what());
         ready_ = false;
         backend_.cmd_buffer.reset();
-        ClearSharedTargets();
+        ClearSharedTargets(backend_resources_);
+        return false;
+    }
+}
+
+// Source's water reflection view (CAboveWaterView::CReflectionView), drawn before the main view
+// into the reflection render target it has bound. It reuses the shadow maps and bindings of the
+// main view, which keeps rendering them every frame.
+bool RenderImpl::RenderReflection(CViewSetup const& view_setup, float clip_z, float fog_max_density,
+    CClientRenderablesList const* renderables)
+{
+    if (!ready_ || !level_loaded_ || !r_rendernext.GetBool() || !r_rendernext_water_reflection.GetBool())
+        return false;
+    // Wait for the main view to set up the frame state the reflection reuses.
+    if (gpGlobals->framecount - composited_frame_ > 2)
+        return false;
+
+    frame_timing::Scope frame_scope("Reflection");
+    try
+    {
+        if (!PrepareDX9Frame(*backend_.device, reflection_resources_.color_texture,
+            reflection_resources_.shared_depth_texture, nullptr))
+            return false;
+        ResizeRenderTargets(backend_, reflection_resources_, reflection_resources_.color_texture->GetWidth(),
+            reflection_resources_.color_texture->GetHeight(), hdr_);
+        UpdateLightStyles();
+        UpdateDynamicLights();
+        scene_.track_motion = false;
+        { frame_timing::Scope t("ReflEntities"); UpdateRenderableEntities(renderables); }
+        scene_.track_motion = true;
+        { frame_timing::Scope t("ReflPrepare"); PrepareFrame(view_setup, fog_max_density, reflection_resources_, clip_z, true); }
+        DrawScene(false, reflection_resources_, true);
+        { frame_timing::Scope t("ReflSubmit+wait"); FinalizeFrame(false, reflection_resources_, true); }
+        ClearSharedTargets(reflection_resources_);
+        return true;
+    }
+    catch (std::exception const& error)
+    {
+        scene_.track_motion = true;
+        Warning("RenderNext reflection failed, restoring Source rendering: %s\n", error.what());
+        ready_ = false;
+        backend_.cmd_buffer.reset();
+        ClearSharedTargets(reflection_resources_);
         return false;
     }
 }
@@ -634,14 +704,14 @@ RenderNext::AutoExposure RenderImpl::UpdateAutoExposure(float min_exposure, floa
     return AutoExposure::kExposure;
 }
 
-void RenderImpl::ClearSharedTargets()
+void RenderImpl::ClearSharedTargets(RenderBackendResources& resources)
 {
-    backend_.image_layouts.erase(backend_resources_.color_texture.get());
-    backend_.image_layouts.erase(backend_resources_.shared_depth_texture.get());
-    backend_.image_layouts.erase(backend_resources_.background_texture.get());
-    backend_resources_.color_texture.reset();
-    backend_resources_.shared_depth_texture.reset();
-    backend_resources_.background_texture.reset();
+    backend_.image_layouts.erase(resources.color_texture.get());
+    backend_.image_layouts.erase(resources.shared_depth_texture.get());
+    backend_.image_layouts.erase(resources.background_texture.get());
+    resources.color_texture.reset();
+    resources.shared_depth_texture.reset();
+    resources.background_texture.reset();
 }
 
 void RenderImpl::ReloadPipelines()
@@ -672,6 +742,10 @@ void RenderImpl::BuildScene(char const* level_name)
     backend_resources_.scene_color_texture.reset();
     backend_resources_.velocity_texture.reset();
     backend_resources_.depth_texture.reset();
+    reflection_resources_.scene_color_texture.reset();
+    reflection_resources_.hdr_color_texture.reset();
+    reflection_resources_.velocity_texture.reset();
+    reflection_resources_.depth_texture.reset();
     taa_task_.ResetHistory(backend_);
     backend_.image_layouts.clear();
     texture_manager_.Reset();
@@ -806,7 +880,8 @@ void RenderImpl::UpdateDynamicLights()
     }
 }
 
-void RenderImpl::PrepareFrame(CViewSetup const& view_setup, float fog_max_density)
+void RenderImpl::PrepareFrame(CViewSetup const& view_setup, float fog_max_density, RenderBackendResources& resources,
+    float clip_z, bool secondary)
 {
     struct CameraFrameData
     {
@@ -842,12 +917,12 @@ void RenderImpl::PrepareFrame(CViewSetup const& view_setup, float fog_max_densit
         float flashlight_shadow_atten;
         float flashlight_filter;
         uint32_t flashlight_slot;
-        float flashlight_padding;
+        float clip_z;
     };
     static_assert(sizeof(CameraFrameData) == 368 && sizeof(CameraFrameData) <= 512, "CameraCB layout and render_backend.cpp camera_size");
 
-    viewport_width_ = backend_resources_.color_texture->GetWidth();
-    viewport_height_ = backend_resources_.color_texture->GetHeight();
+    viewport_width_ = resources.color_texture->GetWidth();
+    viewport_height_ = resources.color_texture->GetHeight();
     EnsureRenderCommandBuffer(backend_);
     backend_.cmd_buffer->SetViewport(gpu::Viewport{0.0f, 0.0f, static_cast<float>(viewport_width_),
         static_cast<float>(viewport_height_), 0.0f, 1.0f});
@@ -865,12 +940,16 @@ void RenderImpl::PrepareFrame(CViewSetup const& view_setup, float fog_max_densit
     VMatrix inverse_view_projection_matrix;
     MatrixInverseGeneral(view_projection_matrix, inverse_view_projection_matrix);
     MatrixTranspose(inverse_view_projection_matrix, inverse_view_projection_matrix);
-    MatrixTranspose(view_projection_matrix, current_view_projection_matrix_);
+    VMatrix current_view_projection;
+    MatrixTranspose(view_projection_matrix, current_view_projection);
+    // The main view's matrix becomes the previous one of the next frame.
+    if (!secondary)
+        current_view_projection_matrix_ = current_view_projection;
 
     // TAA: offset the rasterized positions by a sub-pixel Halton sample. Velocity and every
     // matrix shared with Source stay unjittered; the depth copy removes the offset again.
     jitter_ndc_.Init(0.0f, 0.0f);
-    if (taa_enabled_)
+    if (taa_enabled_ && !secondary)
     {
         uint32_t sample_index = jitter_frame_index_++ % 8u + 1u;
         jitter_ndc_.x = (ComputeHalton(sample_index, 2) - 0.5f) * 2.0f / static_cast<float>(Max(viewport_width_, 1u));
@@ -879,26 +958,31 @@ void RenderImpl::PrepareFrame(CViewSetup const& view_setup, float fog_max_densit
 
     // Maps current clip-space positions to the previous frame (row-vector convention like the shaders).
     VMatrix previous_view_projection;
-    MatrixTranspose(has_previous_view_projection_ ? previous_view_projection_matrix_ : current_view_projection_matrix_,
+    MatrixTranspose(has_previous_view_projection_ && !secondary ? previous_view_projection_matrix_ : current_view_projection,
         previous_view_projection);
     VMatrix clip_reprojection;
     MatrixMultiply(previous_view_projection, inverse_view_projection_matrix.Transpose(), clip_reprojection);
     MatrixTranspose(clip_reprojection, clip_reprojection_matrix_);
 
     CameraFrameData camera_frame_data = {};
-    camera_frame_data.current_view_projection = current_view_projection_matrix_;
-    camera_frame_data.previous_view_projection = has_previous_view_projection_
+    camera_frame_data.current_view_projection = current_view_projection;
+    camera_frame_data.previous_view_projection = has_previous_view_projection_ && !secondary
         ? previous_view_projection_matrix_
-        : current_view_projection_matrix_;
+        : current_view_projection;
     camera_frame_data.shadow_light_count = scene_.shadowmap_textures.empty() ? 0 : scene_.lights.Size();
-    camera_frame_data.sun_shadow_mode = camera_frame_data.shadow_light_count == 0 ? 0u : rt_sun_shadows_ ? 2u : 1u;
+    // The water reflection keeps only static shadows, like Source's: the cascades and the local
+    // shadow atlas are fitted to the main camera, so it takes the lightmaps and the models' baked
+    // lighting instead.
+    camera_frame_data.sun_shadow_mode = camera_frame_data.shadow_light_count == 0 || secondary ? 0u
+        : rt_sun_shadows_ ? 2u : 1u;
     static ConVarRef r_rendernext_rt_reflections_debug("r_rendernext_rt_reflections_debug");
-    camera_frame_data.rt_reflections = !rt_reflections_ ? 0u
+    camera_frame_data.rt_reflections = !rt_reflections_ || secondary ? 0u
         : r_rendernext_rt_reflections_debug.GetInt() != 0 ? 3u
         : static_cast<uint32_t>(r_rendernext_rt_reflections.GetInt());
     camera_frame_data.hdr_output = hdr_ ? 1u : 0u;
-    camera_frame_data.local_flags = scene_.local_atlas ? scene_.lightmap_atlas.world_light_count : 0;
-    if (debug_view_ == 10) camera_frame_data.local_flags |= 65536u;
+    camera_frame_data.local_flags = scene_.local_atlas && !secondary ? scene_.lightmap_atlas.world_light_count : 0;
+    if (debug_view_ == 10 && !secondary) camera_frame_data.local_flags |= 65536u;
+    camera_frame_data.clip_z = clip_z;
     if (flashlight_active_)
     {
         VMatrix world_to_texture;
@@ -937,7 +1021,7 @@ void RenderImpl::PrepareFrame(CViewSetup const& view_setup, float fog_max_densit
     scene_.coverage_samples = alpha_coverage.IsValid() && alpha_coverage.GetBool()
         ? (std::max)(1, materials->GetCurrentConfigForVideoCard().m_nAASamples) : 1;
     camera_frame_data.coverage_samples = scene_.coverage_samples;
-    camera_frame_data.jitter_ndc = jitter_ndc_;
+    camera_frame_data.jitter_ndc = secondary ? Vector2D(0.0f, 0.0f) : jitter_ndc_;
     static ConVarRef mat_fullbright("mat_fullbright", true);
     camera_frame_data.fullbright = mat_fullbright.IsValid() ? static_cast<uint32_t>(mat_fullbright.GetInt()) : 0u;
     camera_frame_data.linear_tone_scale = 1.0f;
@@ -947,42 +1031,63 @@ void RenderImpl::PrepareFrame(CViewSetup const& view_setup, float fog_max_densit
         camera_frame_data.linear_tone_scale = render_context->GetToneMappingScaleLinear().x;
     }
 
-    scene_.sky_exposure = camera_frame_data.linear_tone_scale;
-    frame_exposure_ = camera_frame_data.linear_tone_scale;
-    UploadBufferData(backend_.device, *backend_.cmd_buffer, backend_resources_.camera_staging_buffer,
-        backend_resources_.camera_buffer, &camera_frame_data, sizeof(camera_frame_data));
-    UploadBufferData(backend_.device, *backend_.cmd_buffer, backend_resources_.inverse_view_proj_staging_buffer,
-        backend_resources_.inverse_view_proj_buffer, inverse_view_projection_matrix.Base(), sizeof(VMatrix));
+    // Source renders the water reflection at 1/4 of the exposure (SetLightmapScaleForWater in
+    // viewrender.cpp). The render context still reports the unscaled value, so apply it here. The
+    // HDR path tone maps at the full exposure and scales the result, so the curve sees the same
+    // values as in the main view.
+    view_output_scale_ = 1.0f;
+    if (secondary && g_pMaterialSystemHardwareConfig->GetHDRType() == HDR_TYPE_INTEGER)
+    {
+        if (hdr_)
+            view_output_scale_ = 0.25f;
+        else
+            camera_frame_data.linear_tone_scale *= 0.25f;
+    }
 
-    TransitionRenderImage(backend_, backend_resources_.depth_texture, gpu::ImageLayout::kRenderTarget);
+    scene_.sky_exposure = camera_frame_data.linear_tone_scale;
+    if (!secondary)
+        frame_exposure_ = camera_frame_data.linear_tone_scale;
+    UploadBufferData(backend_.device, *backend_.cmd_buffer, resources.camera_staging_buffer,
+        resources.camera_buffer, &camera_frame_data, sizeof(camera_frame_data));
+    UploadBufferData(backend_.device, *backend_.cmd_buffer, resources.inverse_view_proj_staging_buffer,
+        resources.inverse_view_proj_buffer, inverse_view_projection_matrix.Base(), sizeof(VMatrix));
+
+    TransitionRenderImage(backend_, resources.depth_texture, gpu::ImageLayout::kRenderTarget);
 }
 
-void RenderImpl::DrawScene(bool preserve_background)
+void RenderImpl::DrawScene(bool preserve_background, RenderBackendResources& resources, bool secondary)
 {
-    RenderTaskContext task_context{backend_, backend_resources_, scene_, tan_half_fov_,
+    RenderTaskContext task_context{backend_, resources, scene_, tan_half_fov_,
         viewport_width_, viewport_height_, shadowmaps_enabled_, preserve_background, camera_origin_, camera_forward_,
         camera_right_, camera_up_,
-        &clip_reprojection_matrix_, jitter_ndc_, taa_enabled_};
-    task_context.debug_view = debug_view_ != 0;
-    task_context.rt_sun_shadows = rt_sun_shadows_;
-    task_context.rt_reflections = rt_reflections_;
+        &clip_reprojection_matrix_, secondary ? Vector2D(0.0f, 0.0f) : jitter_ndc_, taa_enabled_ && !secondary};
+    task_context.secondary_view = secondary;
+    task_context.debug_view = debug_view_ != 0 && !secondary;
+    task_context.rt_sun_shadows = rt_sun_shadows_ && !secondary;
+    task_context.rt_reflections = rt_reflections_ && !secondary;
     task_context.flashlight = flashlight_active_ ? &flashlight_ : nullptr;
     task_context.hdr = hdr_;
-    task_context.auto_exposure = auto_exposure_;
+    task_context.auto_exposure = secondary ? 0u : auto_exposure_;
     task_context.exposure = frame_exposure_;
-    task_context.bloom_enabled = bloom_enabled_;
+    task_context.bloom_enabled = bloom_enabled_ && !secondary;
     task_context.bloom_amount = GetSourceBloomAmount();
-    render_graph_.Execute(task_context);
+    task_context.output_scale = view_output_scale_;
+    (secondary ? reflection_graph_ : render_graph_).Execute(task_context);
 }
 
-void RenderImpl::FinalizeFrame(bool preserve_background)
+void RenderImpl::FinalizeFrame(bool preserve_background, RenderBackendResources& resources, bool secondary)
 {
     // GpuApi maps kUndefined to DX12 COMMON. Return both imports to it before the DX9 reads.
-    TransitionRenderImage(backend_, backend_resources_.color_texture, gpu::ImageLayout::kUndefined);
-    TransitionRenderImage(backend_, backend_resources_.shared_depth_texture, gpu::ImageLayout::kUndefined);
-    if (backend_resources_.background_texture)
-        TransitionRenderImage(backend_, backend_resources_.background_texture, gpu::ImageLayout::kUndefined);
+    TransitionRenderImage(backend_, resources.color_texture, gpu::ImageLayout::kUndefined);
+    TransitionRenderImage(backend_, resources.shared_depth_texture, gpu::ImageLayout::kUndefined);
+    if (resources.background_texture)
+        TransitionRenderImage(backend_, resources.background_texture, gpu::ImageLayout::kUndefined);
     SubmitRenderCommandsAndWait(backend_);
+    if (secondary)
+    {
+        CompositeDX9Frame(preserve_background);
+        return;
+    }
     exposure_frame_ = auto_exposure_task_.Resolve(&exposure_measurement_) ? gpGlobals->framecount : -1;
     bloom_frame_ = bloom_enabled_ ? gpGlobals->framecount : -1;
     previous_view_projection_matrix_ = current_view_projection_matrix_;
@@ -1010,7 +1115,7 @@ void RenderImpl::UpdateRenderableEntities(CClientRenderablesList const* renderab
     };
     auto previous_buffer_sizes = draw_buffer_sizes();
     uint32_t texture_count_before_update = texture_manager_.GetTextureCount();
-    if (!has_previous_view_projection_)
+    if (!has_previous_view_projection_ && scene_.track_motion)
         scene_.motion_history = {};
     {
         frame_timing::Scope t("Adapter");
