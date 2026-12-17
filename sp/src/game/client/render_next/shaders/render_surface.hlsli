@@ -21,6 +21,22 @@ struct PSInput
     nointerpolation uint view_model : TEXCOORD16;
 };
 
+// A model pixel's interpolated vertex normal, zero elsewhere (TerminatorBlend).
+static float3 s_model_normal = 0;
+
+// Source lights models through half-Lambert, which reaches past the terminator onto faces
+// turned away from the light; a closed mesh always shadows those itself, along the edges of
+// its flat triangles. Where the smooth normal turns away from the light, fade a model's own
+// per-pixel shadow towards the coarse visibility that ignores it. Returns the per-pixel share.
+// The coarse visibility ignores other movers and props too, so inside the band their shadows
+// fade with the model's own; half-Lambert gives that band at most 0.42 of the light.
+static const float kTerminatorBand = 0.3f;
+float TerminatorBlend(float3 to_light)
+{
+    if (all(s_model_normal == 0)) return 1;
+    return saturate(dot(s_model_normal, to_light) / kTerminatorBand);
+}
+
 static const uint RENDER_NEW_MAX_TEXTURES = 8192;
 static const uint RENDER_NEXT_MAX_SHADOWMAPS = 4;
 
@@ -181,18 +197,24 @@ float ModelSunVisibility(Light light, float3 p, float3 plane_normal, float far_v
 {
     if (light.shadowmap_index >= RENDER_NEXT_MAX_SHADOWMAPS) return 1;
     if (s_reflection_hit) return far_visibility;
+    // far_visibility: whether the model's lighting origin sees the sky, as Source decides it.
+    float pixel = TerminatorBlend(-light.direction);
     if (g_sun_shadow_mode == SUN_SHADOWS_RT)
-        return s_opaque_pixel ? RtSunVisibility() : far_visibility;
+        return s_opaque_pixel ? lerp(far_visibility, RtSunVisibility(), pixel) : far_visibility;
     float depth = SunDepth(p);
     float fade = BakedSunWeight(depth);
     if (fade >= 1) return far_visibility;
-    return lerp(SunVisibility(p,plane_normal,depth),far_visibility,fade);
+    return lerp(far_visibility, SunVisibility(p,plane_normal,depth), pixel * (1 - fade));
 }
 
-float3 EvaluateShadowedModelLighting(float3 position, float3 normal, float3 plane_normal, float far_visibility)
+// common_vertexlitgeneric_dx9.h DiffuseTerm: half-Lambert squares 0.5 * N.L + 0.5.
+float3 EvaluateShadowedModelLighting(float3 position, float3 normal, float3 plane_normal, float far_visibility,
+    bool half_lambert)
 {
     Light light = g_scene_lights[0];
-    float diffuse = saturate(dot(normal,-light.direction));
+    float cosine = dot(normal,-light.direction);
+    float wrapped = saturate(cosine * 0.5f + 0.5f);
+    float diffuse = half_lambert ? wrapped * wrapped : saturate(cosine);
     if (diffuse <= 0) return 0;
     return light.radiance * diffuse * ModelSunVisibility(light,position,plane_normal,far_visibility);
 }
@@ -532,6 +554,8 @@ float4 ShadeSurface(PSInput input, bool translucent_pass, bool front_face)
 #ifdef RN_LOCAL_SHADOWS
     s_local_plane_normal = plane_normal;
 #endif
+    if (input.lighting_kind == 2)
+        s_model_normal = normalize(input.normal);
     // LightmappedGeneric reflects off the normal map texel moved to world space without
     // normalizing it or the interpolated basis.
     float3 envmap_normal = input.normal;
@@ -666,7 +690,8 @@ float4 ShadeSurface(PSInput input, bool translucent_pass, bool front_face)
         if (g_shadow_light_count != 0 && input.lighting_kind == 2)
         {
             far_visibility = g_scene_ambient_cubes[input.ambient_cube_offset+1].w;
-            lighting += EvaluateShadowedModelLighting(input.world_position, normal, plane_normal, far_visibility);
+            lighting += EvaluateShadowedModelLighting(input.world_position, normal, plane_normal, far_visibility,
+                (material.flags & MATERIAL_HALF_LAMBERT) != 0);
         }
 
 #ifdef RN_LOCAL_SHADOWS
@@ -712,7 +737,7 @@ float4 ShadeSurface(PSInput input, bool translucent_pass, bool front_face)
                     bool leaf = g_scene_ambient_cubes[input.ambient_cube_offset+3].w != 0;
                     float3 sums[4] = {float3(0,0,0),float3(0,0,0),float3(0,0,0),float3(0,0,0)};
                     AccumulateLocal(input.world_position,plane_normal,normal,0,0,false,true,
-                        leaf,halfLambert,phong,reflection,exponent,specular,sums);
+                        leaf,halfLambert,phong,reflection,exponent,specular,sums,input.ambient_cube_offset);
                     lighting += sums[0];
                 }
 #endif

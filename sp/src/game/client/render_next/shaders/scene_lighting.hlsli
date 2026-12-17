@@ -69,7 +69,7 @@ StructuredBuffer<float4> g_scene_ambient_cubes : register(t5);
 
 // common_vs_fxc.h VertexAttenInternal and CosineTermInternal for one local light.
 float3 EvaluateModelLocalLight(uint light_offset, float3 position, float3 normal, bool half_lambert,
-    out float3 to_light)
+    out float3 to_light, out float3 specular_color)
 {
     float4 color_type = g_scene_ambient_cubes[light_offset];
     uint light_id = (uint)color_type.w >> 2;
@@ -105,6 +105,8 @@ float3 EvaluateModelLocalLight(uint light_offset, float3 position, float3 normal
     }
 #endif
     float cosine = dot(normal, to_light);
+    // common_vertexlitgeneric_dx9.h SpecularAndRimTerms masks with N.L, even under half-Lambert.
+    specular_color = color_type.rgb * atten * saturate(cosine);
     if (half_lambert)
     {
         cosine = cosine * 0.5f + 0.5f;
@@ -125,11 +127,11 @@ float3 EvaluateModelLocalLights(uint cube_offset, float3 position, float3 normal
     [loop]
     for (uint i = 0; i < count; ++i)
     {
-        float3 to_light;
-        float3 radiance = EvaluateModelLocalLight(cube_offset + 6 + i * 4, position, normal, half_lambert, to_light);
-        diffuse += radiance;
+        float3 to_light, specular_color;
+        diffuse += EvaluateModelLocalLight(cube_offset + 6 + i * 4, position, normal, half_lambert, to_light,
+            specular_color);
         if (phong)
-            specular += radiance * pow(saturate(dot(eye_reflection, to_light)), phong_exponent);
+            specular += specular_color * pow(saturate(dot(eye_reflection, to_light)), phong_exponent);
     }
     return diffuse;
 }
@@ -166,17 +168,19 @@ float3 EvaluateDynamicLights(float3 position, float3 normal, float3 eye_reflecti
         float attenuation = lighting_kind == 0
             ? WorldLightFalloff(distance_squared, radius_squared, light.min_light)
             : edge * (half_lambert ? wrapped * wrapped : saturate(cosine));
+        float spot = 1.0f;
         if (light.outer_cos > -1.0f)
         {
             float cone = dot(-to_light, light.direction);
-            attenuation *= saturate((cone - light.outer_cos) / max(light.inner_cos - light.outer_cos, 1e-4f));
+            spot = saturate((cone - light.outer_cos) / max(light.inner_cos - light.outer_cos, 1e-4f));
         }
-        float3 radiance = light.color * attenuation;
         // The studio ambient cube already comes from the engine's model light cache.
         if (lighting_kind != 2)
-            diffuse += radiance;
+            diffuse += light.color * (attenuation * spot);
+        // SpecularAndRimTerms masks with N.L, even under half-Lambert.
+        float specular_attenuation = lighting_kind == 0 ? attenuation : edge * saturate(cosine);
         if (phong)
-            specular += radiance * pow(saturate(dot(eye_reflection, to_light)), phong_exponent);
+            specular += light.color * (specular_attenuation * spot * pow(saturate(dot(eye_reflection, to_light)), phong_exponent));
     }
 
     return diffuse;

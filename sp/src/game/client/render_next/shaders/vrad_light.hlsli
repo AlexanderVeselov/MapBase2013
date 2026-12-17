@@ -1,11 +1,14 @@
 // GatherSampleStandardLightSSE (utils/vrad/lightmap.cpp), before the
 // receiver cosine. WORLDLIGHTS intensity already contains VRAD's /255.
 // fade = (start, end, cap). _distance is NOT a hard cut in this path.
+// Models take the material light Source makes of it instead (WorldLightToMaterialLight,
+// common_vs_fxc.h VertexAttenInternal): no cone cosine, so a surface is a 90 degree step
+// and a spotlight only fades through its fringe.
 float VradFalloff(uint type, float distance2, float cone, float3 attenuation,
-    float inner, float outer, float exponent, float3 fade)
+    float inner, float outer, float exponent, float3 fade, bool model = false)
 {
     if (distance2 <= 1.e-8) return 0;
-    if (type == 0) return max(cone, 0) / distance2;
+    if (type == 0) return (model ? (cone > 0 ? 1 : 0) : max(cone, 0)) / distance2;
     float d = max(1.0, sqrt(distance2));
     float r = fade.z > 0 ? min(d, fade.z) : d;
     float denom = dot(attenuation, float3(1,r,r*r));
@@ -13,7 +16,8 @@ float VradFalloff(uint type, float distance2, float cone, float3 attenuation,
     if (type == 2)
     {
         if (cone <= outer) return 0;
-        intensity *= cone;
+        if (!model)
+            intensity *= cone;
         if (cone < inner)
         {
             float t = saturate((cone - outer) / (inner - outer));

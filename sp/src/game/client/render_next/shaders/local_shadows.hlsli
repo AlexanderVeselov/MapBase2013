@@ -167,8 +167,9 @@ float2 LocalVisibility(uint id, LocalBinding light, float3 p, float3 normal, boo
 {
     float visible = StaticVisibility(id,light,p,normal);
     float2 result = visible;
+    // Near a model's terminator only the BSP shadows it (TerminatorBlend).
     [branch] if (dynamicShadows && visible > 0 && light.faces)
-        result.y *= 1 - DynamicOcclusion(light,p,normal);
+        result.y *= 1 - DynamicOcclusion(light,p,normal) * TerminatorBlend(normalize(light.origin - p));
     return result;
 }
 
@@ -180,15 +181,27 @@ float ModelFalloff(uint id, float3 p, float3 normal, float3 L)
     if (light.faces == kLocalDisabled) return 0;
     float3 delta = light.origin-p;
     float falloff = VradFalloff(light.type,dot(delta,delta),dot(-L,light.direction),
-        light.attenuation,light.inner,light.outer,light.exponent,GridFloat3(5*id+2));
+        light.attenuation,light.inner,light.outer,light.exponent,GridFloat3(5*id+2),true);
     float2 visibility = LocalVisibility(id,light,p,normal,true);
     s_local_loss = max(s_local_loss, visibility.x-visibility.y);
     return falloff * visibility.y;
 }
 
+// Whether Source made this light one of the model's material lights: the Source lighting block
+// tags them with their binding id (source_model_manager.cpp AppendLightingBlock).
+bool ModelSelectsLight(uint block, uint id)
+{
+    uint count = (uint)g_scene_ambient_cubes[block].w;
+    for (uint i = 0; i < count; ++i)
+        if (((uint)g_scene_ambient_cubes[block + 6 + i * 4].w >> 2) == id)
+            return true;
+    return false;
+}
+
 void AccumulateLocal(float3 p, float3 plane, float3 N, float3 S, float3 T,
     bool bumped, bool dynamicShadows, bool leafAmbient, bool halfLambert,
-    bool phong, float3 reflection, float exponent, inout float3 specular, inout float3 direct[4])
+    bool phong, float3 reflection, float exponent, inout float3 specular, inout float3 direct[4],
+    uint model_block = 0xffffffffu)
 {
     uint2 range = ClusterRange(p);
     float3 total = 0, blocked = 0;
@@ -206,8 +219,12 @@ void AccumulateLocal(float3 p, float3 plane, float3 N, float3 S, float3 T,
         if (d2 >= radius*radius) continue;
         float3 L = delta * rsqrt(d2);
         // The rest of the light is baked into BounceSky (VradRuntimeWeight).
+        // A model takes the material light shape (no cone cosine) from the lights Source picked
+        // for it; a surface light it folded into the ambient cube keeps its cosine
+        // (WorldLightAngle), as does the share the CPU took out of that cube.
+        bool material = model_block != 0xffffffffu && (light.type != 0 || ModelSelectsLight(model_block, id));
         float attenuation = VradRuntimeWeight(sqrt(d2),radius) * VradFalloff(light.type,d2,dot(-L,light.direction),
-            light.attenuation,light.inner,light.outer,light.exponent,fade);
+            light.attenuation,light.inner,light.outer,light.exponent,fade,material);
         if (attenuation <= 0) continue;
         float2 shadows = LocalVisibility(id,light,p,plane,dynamicShadows);
         float visibility = shadows.y;
@@ -219,8 +236,9 @@ void AccumulateLocal(float3 p, float3 plane, float3 N, float3 S, float3 T,
             cosine *= cosine;
         }
         float3 flat = energy * saturate(cosine);
+        // SpecularAndRimTerms masks with N.L, even under half-Lambert.
         if (phong)
-            specular += flat * (visibility * pow(saturate(dot(reflection,L)), exponent));
+            specular += energy * (saturate(dot(N,L)) * visibility * pow(saturate(dot(reflection,L)), exponent));
         // The debug view shows only what props and movers take away.
         total += flat * shadows.x;
         blocked += flat * (shadows.x-visibility);

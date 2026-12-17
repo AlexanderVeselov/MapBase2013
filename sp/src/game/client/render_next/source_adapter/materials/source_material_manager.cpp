@@ -184,8 +184,25 @@ void ResolveMaterialProperties(IMaterial* material, Material& out_material)
         out_material.flags |= Material::kSsBump;
     if (auto* value = DefinedMaterialVar(material, "$nodiffusebumplighting"); value && value->GetIntValue())
         out_material.flags |= Material::kNoDiffuseBump;
-    if (auto* value = DefinedMaterialVar(material, "$phong"); value && value->GetIntValue())
+    // vertexlitgeneric_dx9_helper.cpp WantsSkinShader: $phong draws through the skin shader only
+    // with a $lightwarptexture, $basemapalphaphongmask 1 or a $bumpmap; otherwise it is ignored.
+    auto is_texture = [&](char const* name)
+    {
+        IMaterialVar* var = DefinedMaterialVar(material, name);
+        return var && var->IsTexture();
+    };
+    auto* phong_mask_in_base = DefinedMaterialVar(material, "$basemapalphaphongmask");
+    if (auto* value = DefinedMaterialVar(material, "$phong"); value && value->GetIntValue()
+        && (is_texture("$lightwarptexture") || (phong_mask_in_base && phong_mask_in_base->GetIntValue() == 1)
+            || is_texture("$bumpmap")))
+    {
+        // skin_ps20b always lights its diffuse with half-Lambert; Mapbase's
+        // $phongdisablehalflambert turns that off.
         out_material.flags |= Material::kPhong;
+        auto* disable_half_lambert = DefinedMaterialVar(material, "$phongdisablehalflambert");
+        if (!disable_half_lambert || !disable_half_lambert->GetIntValue())
+            out_material.flags |= Material::kHalfLambert;
+    }
     if (auto* value = DefinedMaterialVar(material, "$basemapalphaphongmask"); value && value->GetIntValue())
         out_material.flags |= Material::kPhongBaseAlpha;
     if (auto* value = DefinedMaterialVar(material, "$invertphongmask"); value && value->GetIntValue())
