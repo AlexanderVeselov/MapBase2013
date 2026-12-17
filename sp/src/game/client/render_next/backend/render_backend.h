@@ -42,7 +42,10 @@ struct RenderBackendResources
     gpu::BufferPtr inverse_view_proj_staging_buffer;
 };
 
-void InitializeRenderBackend(char const* source_file_path, RenderBackendContext& context,
+class OutputTarget;
+
+// Creates the device through output, on the adapter the host presents from.
+void InitializeRenderBackend(char const* source_file_path, OutputTarget& output, RenderBackendContext& context,
     RenderBackendResources& resources);
 bool ResizeRenderTargets(RenderBackendContext& context, RenderBackendResources& resources, uint32_t width, uint32_t height,
     bool hdr);

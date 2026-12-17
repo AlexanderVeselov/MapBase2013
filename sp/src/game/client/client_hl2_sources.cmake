@@ -9,7 +9,7 @@ set(CLIENT_HL2_RENDER_NEW_FACADE_SOURCES
 set(CLIENT_HL2_RENDER_NEW_SOURCES
     "${SOURCE_SDK_ROOT}/game/client/render_next/source_adapter/bsp/bsp_loader.cpp"
     "${SOURCE_SDK_ROOT}/game/client/render_next/tasks/copy_depth_task.cpp"
-    "${SOURCE_SDK_ROOT}/game/client/render_next/backend/dx9_interop.cpp"
+    "${SOURCE_SDK_ROOT}/game/client/render_next/source_adapter/dx9_interop.cpp"
     "${SOURCE_SDK_ROOT}/game/client/render_next/tasks/draw_scene_task.cpp"
     "${SOURCE_SDK_ROOT}/game/client/render_next/backend/gpu_scene_resources.cpp"
     "${SOURCE_SDK_ROOT}/game/client/render_next/backend/instanced_draws.cpp"

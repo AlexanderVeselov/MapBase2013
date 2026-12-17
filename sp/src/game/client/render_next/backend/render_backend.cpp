@@ -8,7 +8,7 @@
 #include "d3d12_device.hpp"
 #include "d3d12_image.hpp"
 #pragma pop_macro("Verify")
-#include "dx9_interop.h"
+#include "../core/output_target.h"
 
 #include <cstring>
 #include <stdexcept>
@@ -47,7 +47,7 @@ D3D12_RESOURCE_STATES DepthState(gpu::ImageLayout layout)
 }
 }
 
-void InitializeRenderBackend(char const* source_file_path, RenderBackendContext& context,
+void InitializeRenderBackend(char const* source_file_path, OutputTarget& output, RenderBackendContext& context,
     RenderBackendResources& resources)
 {
     context.api.reset(gpu::Api::Create(gpu::ApiType::kD3D12));
@@ -55,7 +55,7 @@ void InitializeRenderBackend(char const* source_file_path, RenderBackendContext&
     context.shader_dir = GetShaderDirectory(source_file_path);
     context.api->SetShaderPath(context.shader_dir.c_str());
 
-    context.device = CreateD3D12DeviceForD3D9Adapter(*context.api);
+    context.device = output.CreateDevice(*context.api);
     context.graphics_queue = &context.device->GetQueue(gpu::QueueType::kGraphics);
 
     // CameraFrameData in render_next.cpp, rounded up to the 256-byte constant buffer granularity.

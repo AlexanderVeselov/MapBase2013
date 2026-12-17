@@ -22,7 +22,7 @@
 #include "tasks/postprocess/post_process_task.h"
 #include "tasks/postprocess/auto_exposure_task.h"
 #include "tasks/copy_depth_task.h"
-#include "backend/dx9_interop.h"
+#include "source_adapter/dx9_interop.h"
 #include "mathlib/vmatrix.h"
 #include "convar.h"
 #include "cdll_client_int.h"
@@ -212,6 +212,7 @@ private:
     PostProcessTask post_process_task_;
     AutoExposureTask auto_exposure_task_;
     CopyDepthTask copy_depth_task_;
+    Dx9OutputTarget output_;
     RenderScene scene_;
     // Source's console variables, read at the start of each view.
     RenderSettings settings_;
@@ -299,7 +300,7 @@ void RenderImpl::Init()
         }
         catch (std::exception const& error)
         {
-            ReleaseDX9Interop();
+            output_.Release();
             Warning("RenderNext initialization failed: %s\n", error.what());
         }
     }
@@ -324,12 +325,12 @@ void RenderImpl::Shutdown()
         backend_.device->WaitIdle();
     ClearSharedTargets(backend_resources_);
     ClearSharedTargets(reflection_resources_);
-    ReleaseDX9Interop();
+    output_.Release();
 }
 
 void RenderImpl::Initialize()
 {
-    InitializeRenderBackend(__FILE__, backend_, backend_resources_);
+    InitializeRenderBackend(__FILE__, output_, backend_, backend_resources_);
     EnsureRenderCommandBuffer(backend_);
     texture_manager_.LoadTexture(backend_.device, *backend_.cmd_buffer, backend_.image_layouts, "");
     scene_.EnsureFallbackTextures(backend_.device, *backend_.cmd_buffer, backend_.image_layouts);
@@ -462,7 +463,7 @@ bool RenderImpl::RenderView(CViewSetup const& view_setup, float fog_max_density,
         // HDR: the native 3D skybox becomes part of the scene color, so exposure, TAA and the
         // post-processing see the whole view.
         hdr_ = r_rendernext_hdr.GetBool();
-        if (!PrepareDX9Frame(*backend_.device, backend_resources_.color_texture, backend_resources_.shared_depth_texture,
+        if (!output_.PrepareFrame(*backend_.device, backend_resources_.color_texture, backend_resources_.shared_depth_texture,
             hdr_ && preserve_background ? &backend_resources_.background_texture : nullptr))
         {
             has_previous_view_projection_ = false;
@@ -558,7 +559,7 @@ bool RenderImpl::RenderReflection(CViewSetup const& view_setup, float clip_z, fl
     frame_timing::Scope frame_scope("Reflection");
     try
     {
-        if (!PrepareDX9Frame(*backend_.device, reflection_resources_.color_texture,
+        if (!output_.PrepareFrame(*backend_.device, reflection_resources_.color_texture,
             reflection_resources_.shared_depth_texture, nullptr))
             return false;
         ResizeRenderTargets(backend_, reflection_resources_, reflection_resources_.color_texture->GetWidth(),
@@ -605,7 +606,7 @@ void RenderImpl::PresentDebugView()
     context->Flush();
     try
     {
-        CompositeDX9Frame(false, true);
+        output_.CompositeFrame(false, true);
     }
     catch (std::exception const& error)
     {
@@ -1062,7 +1063,7 @@ void RenderImpl::FinalizeFrame(bool preserve_background, RenderBackendResources&
     SubmitRenderCommandsAndWait(backend_);
     if (secondary)
     {
-        CompositeDX9Frame(preserve_background);
+        output_.CompositeFrame(preserve_background, false);
         return;
     }
     exposure_frame_ = auto_exposure_task_.Resolve(&exposure_measurement_) ? gpGlobals->framecount : -1;
@@ -1070,7 +1071,7 @@ void RenderImpl::FinalizeFrame(bool preserve_background, RenderBackendResources&
     previous_view_projection_matrix_ = current_view_projection_matrix_;
     has_previous_view_projection_ = true;
     scene_.grid_staging.reset();
-    CompositeDX9Frame(preserve_background);
+    output_.CompositeFrame(preserve_background, false);
 }
 
 void RenderImpl::UpdateRenderableEntities(CClientRenderablesList const* renderables)

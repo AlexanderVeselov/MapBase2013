@@ -1,5 +1,5 @@
 #include "dx9_interop.h"
-#include "../source_adapter/source_occlusion_query.h"
+#include "source_occlusion_query.h"
 
 #include "d3d12_api.hpp"
 #include "d3d12_device.hpp"
