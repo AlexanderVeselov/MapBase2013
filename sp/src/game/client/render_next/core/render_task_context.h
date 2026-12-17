@@ -7,7 +7,7 @@
 
 struct RenderBackendContext;
 struct RenderBackendResources;
-struct RenderNextFlashlight;
+struct Flashlight;
 struct RenderScene;
 struct RenderSettings;
 
@@ -50,7 +50,7 @@ struct RenderTaskContext
     bool rt_reflections = false;
     gpu::ImagePtr rt_reflection;
     // The player's flashlight while it is on, for its shadow map.
-    RenderNextFlashlight const* flashlight = nullptr;
+    Flashlight const* flashlight = nullptr;
     // The host's frame number and the time since its previous frame in seconds.
     uint32_t frame_index = 0;
     float frame_time = 0.0f;

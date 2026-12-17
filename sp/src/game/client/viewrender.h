@@ -15,7 +15,7 @@
 #include "iviewrender.h"
 #include "view_shared.h"
 #include "replay/ireplayscreenshotsystem.h"
-#include "render_next/render_next.h"
+#include "iscenerenderer.h"
 
 
 //-----------------------------------------------------------------------------
@@ -240,11 +240,11 @@ protected:
 	void			DrawWorld( float waterZAdjust );
 
 	// Draws all opaque/translucent renderables in leaves that were rendered
-	void			DrawOpaqueRenderables( ERenderDepthMode DepthMode, bool bRenderNextComposited = false );
-	void			DrawTranslucentRenderables( bool bInSkybox, bool bShadowDepth, bool bRenderNextComposited = false );
+	void			DrawOpaqueRenderables( ERenderDepthMode DepthMode, const ISceneRenderer *pSceneRenderer = NULL );
+	void			DrawTranslucentRenderables( bool bInSkybox, bool bShadowDepth, const ISceneRenderer *pSceneRenderer = NULL );
 
 	// Renders all translucent entities in the render list
-	void			DrawTranslucentRenderablesNoWorld( bool bInSkybox, bool bRenderNextComposited );
+	void			DrawTranslucentRenderablesNoWorld( bool bInSkybox, const ISceneRenderer *pSceneRenderer );
 
 	// Draws translucent renderables that ignore the Z buffer
 	void			DrawNoZBufferTranslucentRenderables( void );
@@ -416,7 +416,8 @@ public:
 	virtual void		  SetCurrentlyDrawingEntity( C_BaseEntity *pEnt );
 
 	virtual bool		UpdateShadowDepthTexture( ITexture *pRenderTarget, ITexture *pDepthTexture, const CViewSetup &shadowView );
-	RenderNext *		GetRenderNext() const { return m_RenderNext; }
+	virtual void		SetSceneRenderer( ISceneRenderer *pSceneRenderer ) { m_pSceneRenderer = pSceneRenderer; }
+	virtual ISceneRenderer *GetSceneRenderer() const { return m_pSceneRenderer; }
 
 	int GetBaseDrawFlags() { return m_BaseDrawFlags; }
 	virtual bool ShouldForceNoVis()  { return m_bForceNoVis; }
@@ -562,9 +563,7 @@ private:
 	CReplayScreenshotTaker	*m_pReplayScreenshotTaker;
 #endif
 
-#if 1
-	RenderNext* m_RenderNext = NULL;
-#endif
+	ISceneRenderer *m_pSceneRenderer = NULL;
 
 };
 

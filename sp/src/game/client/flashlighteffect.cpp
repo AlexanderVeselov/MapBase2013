@@ -14,10 +14,7 @@
 #include "tier0/vprof.h"
 #include "tier1/KeyValues.h"
 #include "toolframework_client.h"
-#ifdef SOURCE_SDK_RENDER_NEXT
-#include "render_next/render_next.h"
-#include "materialsystem/itexture.h"
-#endif
+#include "iscenerenderer.h"
 
 #ifdef HL2_CLIENT_DLL
 #include "c_basehlplayer.h"
@@ -164,65 +161,6 @@ public:
 		return true;
 	}
 };
-
-#ifdef SOURCE_SDK_RENDER_NEXT
-//-----------------------------------------------------------------------------
-// Hand a flashlight to RenderNext with the projection of
-// CClientShadowMgr::BuildPerspectiveWorldToFlashlightMatrix.
-//-----------------------------------------------------------------------------
-static void PublishRenderNextFlashlight( const FlashlightState_t &state, RenderNext *pRenderNext )
-{
-	matrix3x4_t orientation;
-	QuaternionMatrix( state.m_quatOrientation, orientation );
-	Vector vForward, vLeft, vUp;
-	MatrixGetColumn( orientation, 0, vForward );
-	MatrixGetColumn( orientation, 1, vLeft );
-	MatrixGetColumn( orientation, 2, vUp );
-
-	// BuildWorldToShadowMatrix, including its axis permutation.
-	VMatrix matBasis;
-	matBasis.Identity();
-	matBasis.SetForward( vLeft );
-	matBasis.SetLeft( vUp );
-	matBasis.SetUp( vForward );
-	VMatrix matWorldToShadowView = matBasis.Transpose();
-	Vector translation;
-	Vector3DMultiply( matWorldToShadowView, state.m_vecLightOrigin, translation );
-	matWorldToShadowView.SetTranslation( -translation );
-
-	VMatrix matPerspective, matWorldToTexture;
-	MatrixBuildPerspective( matPerspective, state.m_fHorizontalFOVDegrees, state.m_fVerticalFOVDegrees,
-		state.m_NearZ, state.m_FarZ );
-	MatrixMultiply( matPerspective, matWorldToShadowView, matWorldToTexture );
-
-	RenderNextFlashlight light = {};
-	for ( int i = 0; i < 4; ++i )
-		for ( int j = 0; j < 4; ++j )
-			light.world_to_texture[i][j] = matWorldToTexture[i][j];
-	Vector vRight = -vLeft;
-	state.m_vecLightOrigin.CopyToArray( light.origin );
-	vForward.CopyToArray( light.forward );
-	vRight.CopyToArray( light.right );
-	vUp.CopyToArray( light.up );
-	light.tan_half_fov[0] = tanf( DEG2RAD( state.m_fHorizontalFOVDegrees ) * 0.5f );
-	light.tan_half_fov[1] = tanf( DEG2RAD( state.m_fVerticalFOVDegrees ) * 0.5f );
-	light.near_z = state.m_NearZ;
-	light.far_z = state.m_FarZ;
-	light.attenuation[0] = state.m_fConstantAtten;
-	light.attenuation[1] = state.m_fLinearAtten;
-	light.attenuation[2] = state.m_fQuadraticAtten;
-	for ( int i = 0; i < 3; ++i )
-		light.color[i] = state.m_Color[i];
-	light.shadow_atten = state.m_flShadowAtten;
-	// DoShadowPoisson16Sample: a disk of 2 * m_flShadowFilterSize texels of a
-	// m_flShadowMapResolution map, here in texture space.
-	light.shadow_filter = 2.0f * state.m_flShadowFilterSize / MAX( state.m_flShadowMapResolution, 1.0f );
-	light.shadows = state.m_bEnableShadows;
-	if ( state.m_pSpotlightTexture )
-		Q_strncpy( light.texture, state.m_pSpotlightTexture->GetName(), sizeof( light.texture ) );
-	pRenderNext->SetFlashlight( light );
-}
-#endif
 
 //-----------------------------------------------------------------------------
 // Purpose: Do the headlight
@@ -415,18 +353,16 @@ void CFlashlightEffect::UpdateLightNew(const Vector &vecPos, const Vector &vecFo
 	state.m_flShadowSlopeScaleDepthBias = mat_slopescaledepthbias_shadowmap.GetFloat();
 	state.m_flShadowDepthBias = mat_depthbias_shadowmap.GetFloat();
 
-#ifdef SOURCE_SDK_RENDER_NEXT
-	// RenderNext lights and shadows the world and its models with this
-	// flashlight itself. Source no longer draws those, so its flashlight
+	// A scene renderer can light and shadow the world and its models with
+	// this flashlight itself. Source no longer draws those, so its flashlight
 	// passes only reach what it still draws (the view model, native
 	// entities): keep them, without the depth pass over the whole scene.
-	RenderNext *pRenderNext = GetRenderNextInstance();
-	if ( pRenderNext && pRenderNext->OwnsFlashlight() )
+	ISceneRenderer *pSceneRenderer = view ? view->GetSceneRenderer() : NULL;
+	if ( pSceneRenderer && pSceneRenderer->OwnsFlashlight() )
 	{
-		PublishRenderNextFlashlight( state, pRenderNext );
+		pSceneRenderer->SetFlashlight( state );
 		state.m_bEnableShadows = false;
 	}
-#endif
 
 	if( m_FlashlightHandle == CLIENTSHADOW_INVALID_HANDLE )
 	{

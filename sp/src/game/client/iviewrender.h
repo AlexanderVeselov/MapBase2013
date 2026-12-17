@@ -15,6 +15,8 @@
 
 #include "ivrenderview.h"
 
+class ISceneRenderer;
+
 
 // These are set as it draws reflections, refractions, etc, so certain effects can avoid 
 // drawing themselves in reflections.
@@ -145,6 +147,11 @@ public:
 	virtual void		FreezeFrame( float flFreezeTime ) = 0;
 
 	virtual IReplayScreenshotSystem *GetReplayScreenshotSystem() = 0;
+
+	// A renderer that draws the world and models of the main and water reflection
+	// views in place of the engine; NULL keeps the engine's. Set it before Init.
+	virtual void		SetSceneRenderer( ISceneRenderer *pSceneRenderer ) = 0;
+	virtual ISceneRenderer *GetSceneRenderer() const = 0;
 };
 
 extern IViewRender *view;

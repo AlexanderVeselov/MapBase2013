@@ -7,6 +7,8 @@
 #include "backend/render_backend.h"
 #include "source_adapter/source_adapter.h"
 #include "source_adapter/source_render_settings.h"
+#include "source_adapter/lighting/source_flashlight.h"
+#include "iscenerenderer.h"
 #include "source_adapter/bsp/bsp_loader.h"
 #include "source_adapter/materials/source_material_manager.h"
 #include "source_adapter/materials/source_texture_manager.h"
@@ -128,32 +130,33 @@ CON_COMMAND_F(rendernext_video_options, "Open the RenderNext graphics settings."
     dialog->DoModal();
 }
 
-class RenderImpl : public RenderNext
+class RenderImpl
 {
 public:
-    void Init() override;
-    void Shutdown() override;
-    void LoadLevel(char const* level_name) override;
-    void UnloadLevel() override;
-    bool RenderView(CViewSetup const& view_setup, float fog_max_density, bool flashlight_on, bool preserve_background, CClientRenderablesList const* renderables) override;
+    void Init();
+    void Shutdown();
+    void LoadLevel(char const* level_name);
+    // Release the level's scene before the engine loads the next map: a 32-bit process cannot hold both.
+    void UnloadLevel();
+    bool RenderView(CViewSetup const& view_setup, float fog_max_density, bool preserve_background, CClientRenderablesList const* renderables);
     bool RenderReflection(CViewSetup const& view_setup, float clip_z, float fog_max_density,
-        CClientRenderablesList const* renderables) override;
-    AutoExposure UpdateAutoExposure(float min_exposure, float max_exposure, float current_exposure,
-        float* value) override;
-    bool DrawsBloom() const override { return bloom_frame_ == gpGlobals->framecount; }
-    bool OwnsFlashlight() const override;
-    void SetFlashlight(RenderNextFlashlight const& flashlight) override
+        CClientRenderablesList const* renderables);
+    ISceneRenderer::AutoExposure_t UpdateAutoExposure(float min_exposure, float max_exposure, float current_exposure,
+        float* value);
+    bool DrawsBloom() const { return bloom_frame_ == gpGlobals->framecount; }
+    bool OwnsFlashlight() const;
+    void SetFlashlight(FlashlightState_t const& state)
     {
-        flashlight_ = flashlight;
+        flashlight_ = MakeSourceFlashlight(state);
         flashlight_frame_ = gpGlobals->framecount;
     }
 
-    bool DrawsEntity(IClientRenderable const* renderable) const override
+    bool DrawsEntity(IClientRenderable const* renderable) const
     {
         return engine_adapter_.DrawsEntity(renderable);
     }
-    void ReloadPipelines() override;
-    void PresentDebugView() override;
+    void ReloadPipelines();
+    void PresentDebugView();
 
 private:
     void Initialize();
@@ -202,7 +205,7 @@ private:
     gpu::BufferPtr dynamic_light_staging_buffer_;
     uint32_t dynamic_light_count_ = 0;
     // The player's flashlight, published each frame by CFlashlightEffect while it is on.
-    RenderNextFlashlight flashlight_ = {};
+    Flashlight flashlight_ = {};
     int flashlight_frame_ = -1000;
     bool flashlight_active_ = false;
     uint32_t flashlight_texture_ = 0;
@@ -396,12 +399,11 @@ void RenderImpl::LoadLevel(char const* level_name)
     level_loaded_ = true;
 }
 
-bool RenderImpl::RenderView(CViewSetup const& view_setup, float fog_max_density, bool flashlight_on, bool preserve_background, CClientRenderablesList const* renderables)
+bool RenderImpl::RenderView(CViewSetup const& view_setup, float fog_max_density, bool preserve_background, CClientRenderablesList const* renderables)
 {
     if (!ready_ || !level_loaded_)
         return false;
 
-    (void)flashlight_on; // RenderNext lights the flashlight itself (OwnsFlashlight).
     if (!r_rendernext.GetBool())
     {
         if (has_previous_view_projection_)
@@ -571,21 +573,21 @@ void RenderImpl::PresentDebugView()
     }
 }
 
-RenderNext::AutoExposure RenderImpl::UpdateAutoExposure(float min_exposure, float max_exposure,
+ISceneRenderer::AutoExposure_t RenderImpl::UpdateAutoExposure(float min_exposure, float max_exposure,
     float current_exposure, float* value)
 {
     if (exposure_frame_ != gpGlobals->framecount)
-        return AutoExposure::kNone;
+        return ISceneRenderer::AUTO_EXPOSURE_NONE;
     if (exposure_measurement_.mode == 1)
     {
         *value = exposure_measurement_.target_ratio;
-        return AutoExposure::kTargetRatio;
+        return ISceneRenderer::AUTO_EXPOSURE_TARGET_RATIO;
     }
     // Source can post-process more than once a frame: adapt once and repeat the result.
     if (exposure_adapted_frame_ == exposure_frame_)
     {
         *value = auto_exposure_task_.GetAdaptedExposure();
-        return AutoExposure::kExposure;
+        return ISceneRenderer::AUTO_EXPOSURE_EXPOSURE;
     }
     exposure_adapted_frame_ = exposure_frame_;
 
@@ -612,7 +614,7 @@ RenderNext::AutoExposure RenderImpl::UpdateAutoExposure(float min_exposure, floa
                 adapted.min_exposure, adapted.max_exposure);
         }
     }
-    return AutoExposure::kExposure;
+    return ISceneRenderer::AUTO_EXPOSURE_EXPOSURE;
 }
 
 void RenderImpl::ClearSharedTargets(RenderBackendResources& resources)
@@ -1028,21 +1030,63 @@ void RenderImpl::UpdateRenderableEntities(CClientRenderablesList const* renderab
 
 static std::unique_ptr<RenderImpl> renderer;
 
-RenderNext* GetRenderNextInstance()
+namespace
 {
-    if (!renderer)
-        renderer = std::make_unique<RenderImpl>();
-    return renderer.get();
+// RenderNext as CViewRender's scene renderer. It creates the renderer in Init and destroys it in
+// Shutdown: the D3D12 driver joins worker threads on device destruction, which must happen before
+// DLL detach.
+class RenderNextSceneRenderer final : public ISceneRenderer
+{
+public:
+    void Init() override
+    {
+        if (!renderer)
+            renderer = std::make_unique<RenderImpl>();
+        renderer->Init();
+    }
+    void Shutdown() override
+    {
+        if (renderer)
+        {
+            renderer->Shutdown();
+            renderer.reset();
+        }
+    }
+    void LevelInit(char const* map_name) override { if (renderer) renderer->LoadLevel(map_name); }
+    void LevelShutdown() override { if (renderer) renderer->UnloadLevel(); }
+
+    bool DrawMainView(CViewSetup const& view, float fog_max_density, bool preserve_background,
+        CClientRenderablesList const* renderables) override
+    {
+        return renderer && renderer->RenderView(view, fog_max_density, preserve_background, renderables);
+    }
+    bool DrawReflectionView(CViewSetup const& view, float clip_z, float fog_max_density,
+        CClientRenderablesList const* renderables) override
+    {
+        return renderer && renderer->RenderReflection(view, clip_z, fog_max_density, renderables);
+    }
+    bool DrawsRenderable(IClientRenderable const* renderable) const override
+    {
+        return renderer && renderer->DrawsEntity(renderable);
+    }
+
+    bool OwnsFlashlight() const override { return renderer && renderer->OwnsFlashlight(); }
+    void SetFlashlight(FlashlightState_t const& state) override { if (renderer) renderer->SetFlashlight(state); }
+    bool DrawsBloom() const override { return renderer && renderer->DrawsBloom(); }
+    AutoExposure_t UpdateAutoExposure(float min_exposure, float max_exposure, float current_exposure,
+        float* value) override
+    {
+        return renderer ? renderer->UpdateAutoExposure(min_exposure, max_exposure, current_exposure, value)
+            : AUTO_EXPOSURE_NONE;
+    }
+    void PresentDebugView() override { if (renderer) renderer->PresentDebugView(); }
+};
 }
 
-void DestroyRenderNextInstance()
+ISceneRenderer* GetRenderNextSceneRenderer()
 {
-    // The D3D12 driver joins worker threads on device destruction. Do this before DLL detach.
-    if (renderer)
-    {
-        renderer->Shutdown();
-        renderer.reset();
-    }
+    static RenderNextSceneRenderer scene_renderer;
+    return &scene_renderer;
 }
 
 CON_COMMAND_F(reloadpipelines, "Reload render_next GPU pipelines.", FCVAR_CLIENTDLL)
@@ -1073,30 +1117,6 @@ CON_COMMAND_F(bakemap, "bakemap <paths>: bake the RenderNext lightmaps of this m
     lightmaps.SetValue(3);
     RequestLightmapRebake(rays);
     Msg("bakemap: baking with %d paths per sample, the game waits for vrad_rt...\n", rays);
-}
-
-#else
-
-class RenderNull : public RenderNext
-{
-public:
-    void Init() override {}
-    void Shutdown() override {}
-    void LoadLevel(char const* level_name) override {}
-    bool RenderView(CViewSetup const&, float, bool, bool, CClientRenderablesList const*) override { return false; }
-    bool DrawsEntity(IClientRenderable const* renderable) const override { return false; }
-    void ReloadPipelines() override {}
-};
-
-RenderNext* GetRenderNextInstance()
-{
-    static RenderNull instance;
-    return &instance;
-}
-
-void DestroyRenderNextInstance()
-{
-    GetRenderNextInstance()->Shutdown();
 }
 
 #endif

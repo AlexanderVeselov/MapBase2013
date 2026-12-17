@@ -325,10 +325,8 @@ void CViewRender::Init( void )
 	m_flLastFOV = default_fov.GetFloat();
 #endif
 
-#if 1
-	m_RenderNext = GetRenderNextInstance();
-	m_RenderNext->Init();
-#endif
+	if ( m_pSceneRenderer )
+		m_pSceneRenderer->Init();
 }
 
 //-----------------------------------------------------------------------------
@@ -354,9 +352,8 @@ void CViewRender::LevelInit( void )
 	// Init all IScreenSpaceEffects
 	g_pScreenSpaceEffects->InitScreenSpaceEffects( );
 
-#if 1
-	m_RenderNext->LoadLevel(engine->GetLevelName());
-#endif
+	if ( m_pSceneRenderer )
+		m_pSceneRenderer->LevelInit( engine->GetLevelName() );
 }
 
 //-----------------------------------------------------------------------------
@@ -365,11 +362,12 @@ void CViewRender::LevelInit( void )
 void CViewRender::LevelShutdown( void )
 {
 	g_pScreenSpaceEffects->ShutdownScreenSpaceEffects( );
-#ifdef SOURCE_SDK_RENDER_NEXT
-	extern void RenderNext_ShutdownWaterOcclusion();
-	RenderNext_ShutdownWaterOcclusion();
-#endif
-	m_RenderNext->UnloadLevel();
+	if ( m_pSceneRenderer )
+	{
+		extern void SceneRenderer_ShutdownWaterOcclusion();
+		SceneRenderer_ShutdownWaterOcclusion();
+		m_pSceneRenderer->LevelShutdown();
+	}
 }
 
 //-----------------------------------------------------------------------------
@@ -377,10 +375,10 @@ void CViewRender::LevelShutdown( void )
 //-----------------------------------------------------------------------------
 void CViewRender::Shutdown( void )
 {
-	if ( m_RenderNext )
+	if ( m_pSceneRenderer )
 	{
-		DestroyRenderNextInstance();
-		m_RenderNext = NULL;
+		m_pSceneRenderer->Shutdown();
+		m_pSceneRenderer = NULL;
 	}
 
 	m_TranslucentSingleColor.Shutdown( );

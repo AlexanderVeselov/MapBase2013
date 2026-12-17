@@ -25,7 +25,8 @@
 #include "tier0/vprof.h"
 
 #include "proxyentity.h"
-#include "render_next/render_next.h"
+#include "iviewrender.h"
+#include "iscenerenderer.h"
 
 //-----------------------------------------------------------------------------
 // Globals
@@ -1638,7 +1639,7 @@ static float GetBloomAmount( void )
 	return flBloomAmount;
 }
 
-// The bloom amount of the last post-processed frame, for RenderNext's own bloom.
+// The bloom amount of the last post-processed frame, for a scene renderer's own bloom.
 static float s_flLastBloomAmount = 0.0f;
 float GetSourceBloomAmount()
 {
@@ -1811,27 +1812,28 @@ static void DoPreBloomTonemapping( IMatRenderContext *pRenderContext, int nX, in
 			s_bScreenEffectTextureIsUpdated = true;
 		}
 
-		// RenderNext measures its HDR scene color instead, without the occlusion query latency: either
-		// Source's target (a ratio to the current scale) or its own adapted exposure.
-		float flRenderNextValue = 1.0f;
-		RenderNext::AutoExposure eRenderNext = GetRenderNextInstance()->UpdateAutoExposure(
-			flAutoExposureMin, flAutoExposureMax, pRenderContext->GetToneMappingScaleLinear().x, &flRenderNextValue );
-		if ( eRenderNext == RenderNext::AutoExposure::kNone )
+		// A scene renderer can measure its HDR scene color instead, without the occlusion query latency:
+		// either Source's target (a ratio to the current scale) or its own adapted exposure.
+		ISceneRenderer *pSceneRenderer = view ? view->GetSceneRenderer() : NULL;
+		float flSceneRendererValue = 1.0f;
+		ISceneRenderer::AutoExposure_t eSceneRenderer = !pSceneRenderer ? ISceneRenderer::AUTO_EXPOSURE_NONE : pSceneRenderer->UpdateAutoExposure(
+			flAutoExposureMin, flAutoExposureMax, pRenderContext->GetToneMappingScaleLinear().x, &flSceneRendererValue );
+		if ( eSceneRenderer == ISceneRenderer::AUTO_EXPOSURE_NONE )
 			g_HDR_HistogramSystem.Update();
 		if ( mat_dynamic_tonemapping.GetInt() || mat_show_histogram.GetInt() )
 		{
 			float flTargetScalar = g_HDR_HistogramSystem.GetTargetTonemapScalar();
-			if ( eRenderNext == RenderNext::AutoExposure::kTargetRatio )
-				flTargetScalar = MAX( 0.001f, flRenderNextValue * pRenderContext->GetToneMappingScaleLinear().x );
-			else if ( eRenderNext == RenderNext::AutoExposure::kExposure )
-				flTargetScalar = flRenderNextValue;
-			// RenderNext's adapted exposure is already within its range, which may be wider than the map's.
-			float flTargetScalarClamped = eRenderNext == RenderNext::AutoExposure::kExposure ? flTargetScalar
+			if ( eSceneRenderer == ISceneRenderer::AUTO_EXPOSURE_TARGET_RATIO )
+				flTargetScalar = MAX( 0.001f, flSceneRendererValue * pRenderContext->GetToneMappingScaleLinear().x );
+			else if ( eSceneRenderer == ISceneRenderer::AUTO_EXPOSURE_EXPOSURE )
+				flTargetScalar = flSceneRendererValue;
+			// The scene renderer's adapted exposure is already within its range, which may be wider than the map's.
+			float flTargetScalarClamped = eSceneRenderer == ISceneRenderer::AUTO_EXPOSURE_EXPOSURE ? flTargetScalar
 				: MAX( flAutoExposureMin, MIN( flAutoExposureMax, flTargetScalar ) );
 			flTargetScalarClamped = MAX( 0.001f, flTargetScalarClamped ); // Don't let this go to 0!
 			if ( mat_dynamic_tonemapping.GetInt() )
 			{
-				if ( eRenderNext == RenderNext::AutoExposure::kExposure && mat_force_tonemap_scale.GetFloat() <= 0.0f
+				if ( eSceneRenderer == ISceneRenderer::AUTO_EXPOSURE_EXPOSURE && mat_force_tonemap_scale.GetFloat() <= 0.0f
 					&& mat_fullbright.GetInt() != 1 )
 				{
 					// Already adapted over time: skip Source's moving average and goal interpolation. The
@@ -2549,8 +2551,8 @@ void DoEnginePostProcessing( int x, int y, int w, int h, bool bFlashlightIsOn, b
 
 			// bloom, software-AA and colour-correction (applied in 1 pass, after generation of the bloom texture)
 			bool  bPerformSoftwareAA	= IsX360() && ( engine->GetDXSupportLevel() >= 90 ) && ( flAAStrength != 0.0f );
-			// RenderNext blooms its HDR scene color before tone mapping.
-			bool  bPerformBloom			= !GetRenderNextInstance()->DrawsBloom(); //!bPostVGui && ( flBloomScale > 0.0f ) && ( engine->GetDXSupportLevel() >= 90 );
+			// A scene renderer can bloom its HDR scene color before tone mapping.
+			bool  bPerformBloom			= !( view && view->GetSceneRenderer() && view->GetSceneRenderer()->DrawsBloom() ); //!bPostVGui && ( flBloomScale > 0.0f ) && ( engine->GetDXSupportLevel() >= 90 );
 			bool  bPerformColCorrect	= !bPostVGui && 
 										  ( g_pMaterialSystemHardwareConfig->GetDXSupportLevel() >= 90) &&
 										  ( g_pMaterialSystemHardwareConfig->GetHDRType() != HDR_TYPE_FLOAT ) &&

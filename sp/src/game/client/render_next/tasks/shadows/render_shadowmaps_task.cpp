@@ -6,7 +6,7 @@
 #include "../../core/render_scene.h"
 #include "../../core/render_settings.h"
 #include "../../core/log.h"
-#include "../../render_next.h"
+#include "../../core/flashlight.h"
 
 #include "local_shadow_budget.h"
 #include "mathlib/vmatrix.h"
@@ -734,7 +734,7 @@ void SelectLocalLights(RenderTaskContext& context, LocalSelection& out)
 
 // The flashlight's perspective in the convention of MakeTile, with its own
 // horizontal and vertical extents. fade_start holds the near plane.
-LocalTile UpdateFlashlightMatrix(RenderScene& scene, RenderNextFlashlight const& light)
+LocalTile UpdateFlashlightMatrix(RenderScene& scene, Flashlight const& light)
 {
     Vector origin(light.origin[0], light.origin[1], light.origin[2]);
     Vector forward(light.forward[0], light.forward[1], light.forward[2]);

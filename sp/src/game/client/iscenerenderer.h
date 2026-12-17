@@ -1,0 +1,71 @@
+//========= Copyright Valve Corporation, All rights reserved. ============//
+//
+// Purpose: A renderer that draws the world and its models in place of the engine.
+//
+//===========================================================================//
+#ifndef ISCENERENDERER_H
+#define ISCENERENDERER_H
+#ifdef _WIN32
+#pragma once
+#endif
+
+class CViewSetup;
+class CClientRenderablesList;
+class IClientRenderable;
+struct FlashlightState_t;
+
+//-----------------------------------------------------------------------------
+// Draws the world and the models of the main view and of the water reflection
+// into the render targets Source has bound. Source keeps everything else: the
+// view setup, the 3D skybox, the entities the scene renderer leaves to it, the
+// post-processing and the HUD.
+//
+// Install it with IViewRender::SetSceneRenderer before IViewRender::Init.
+// CViewRender then calls Init, LevelInit, LevelShutdown and Shutdown.
+//-----------------------------------------------------------------------------
+abstract_class ISceneRenderer
+{
+public:
+	virtual void	Init() = 0;
+	// The last call: the scene renderer releases all its resources.
+	virtual void	Shutdown() = 0;
+	virtual void	LevelInit( const char *pMapName ) = 0;
+	// Called before the engine loads the next map.
+	virtual void	LevelShutdown() = 0;
+
+	// Draws the main view's world and models. bPreserveBackground: Source has
+	// already drawn the 3D skybox or cleared to the fog color. False leaves the
+	// view to Source.
+	virtual bool	DrawMainView( const CViewSetup &view, float flFogMaxDensity, bool bPreserveBackground,
+						const CClientRenderablesList *pRenderables ) = 0;
+	// Draws the water reflection view. flClipZ: geometry below this height is
+	// clipped (-FLT_MAX: none). False leaves the view to Source.
+	virtual bool	DrawReflectionView( const CViewSetup &view, float flClipZ, float flFogMaxDensity,
+						const CClientRenderablesList *pRenderables ) = 0;
+	// True for the renderables it drew in the last view it drew, which Source skips.
+	virtual bool	DrawsRenderable( const IClientRenderable *pRenderable ) const = 0;
+
+	// True while it lights the world and its models with the player's flashlight.
+	// Source then keeps its flashlight only for what it still draws, without shadows.
+	virtual bool	OwnsFlashlight() const = 0;
+	// The flashlight of this frame, from CFlashlightEffect.
+	virtual void	SetFlashlight( const FlashlightState_t &state ) = 0;
+
+	// True when this frame's post-processing already applied bloom, so Source must not.
+	virtual bool	DrawsBloom() const = 0;
+
+	enum AutoExposure_t
+	{
+		AUTO_EXPOSURE_NONE = 0,		// Source measures the frame itself
+		AUTO_EXPOSURE_TARGET_RATIO,	// Source's target, as a factor of the current scale
+		AUTO_EXPOSURE_EXPOSURE,		// the adapted exposure, to use as the scale
+	};
+	// Called by Source's tone mapping with its exposure range and current scale.
+	virtual AutoExposure_t	UpdateAutoExposure( float flMinExposure, float flMaxExposure, float flCurrentExposure,
+						float *pValue ) = 0;
+
+	// After Source's screen space effects: shows a diagnostic view unmodified.
+	virtual void	PresentDebugView() = 0;
+};
+
+#endif // ISCENERENDERER_H

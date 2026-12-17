@@ -19,6 +19,7 @@ set(CLIENT_RENDER_NEW_SOURCES
     "${SOURCE_SDK_ROOT}/game/client/render_next/tasks/raytracing/rt_task.cpp"
     "${SOURCE_SDK_ROOT}/game/client/render_next/source_adapter/source_adapter.cpp"
     "${SOURCE_SDK_ROOT}/game/client/render_next/source_adapter/decals/source_decal_manager.cpp"
+    "${SOURCE_SDK_ROOT}/game/client/render_next/source_adapter/lighting/source_flashlight.cpp"
     "${SOURCE_SDK_ROOT}/game/client/render_next/source_adapter/lighting/source_light_adapter.cpp"
     "${SOURCE_SDK_ROOT}/game/client/render_next/source_adapter/lighting/source_static_prop_lighting.cpp"
     "${SOURCE_SDK_ROOT}/game/client/render_next/source_adapter/materials/source_material_manager.cpp"

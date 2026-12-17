@@ -813,6 +813,7 @@ $Project
 		$File	"iprofiling.h"
 		$File	"itextmessage.h"
 		$File	"ivieweffects.h"
+		$File	"iscenerenderer.h"
 		$File	"iviewrender.h"
 		$File	"iviewrender_beams.h"
 		$File	"ivmodemanager.h"
