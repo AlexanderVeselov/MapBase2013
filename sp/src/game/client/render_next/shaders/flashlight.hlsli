@@ -48,10 +48,11 @@ float FlashlightOcclusion(float3 p, float3 normal, float radius)
     return shadow / kLocalShadowTaps;
 }
 
-// Diffuse irradiance of the flashlight, before albedo. Phong surfaces add
-// DoSpecularFlashlight's highlight, which the diffuse term masks.
+// Diffuse irradiance of the flashlight, before albedo. Phong surfaces add the highlight:
+// DoSpecularFlashlight's (skin) is masked by the diffuse term, LightmappedGeneric's
+// (brush_phong) only by the attenuated color.
 float3 EvaluateFlashlight(float3 p, float3 plane, float3 N, bool phong, float3 reflection, float exponent,
-    inout float3 specular)
+    inout float3 specular, bool brush_phong = false)
 {
     if ((g_flashlight_flags & 1) == 0) return 0;
     float4 projected = mul(float4(p,1), g_flashlight_matrix);
@@ -80,6 +81,6 @@ float3 EvaluateFlashlight(float3 p, float3 plane, float3 N, bool phong, float3 r
     float3 L = delta / max(dist, 1e-4);
     float3 diffuse = color * (atten * saturate(dot(N, L)));
     if (phong)
-        specular += diffuse * pow(saturate(dot(reflection, L)), exponent);
+        specular += (brush_phong ? color * atten : diffuse) * PhongTerm(saturate(dot(reflection, L)), exponent);
     return diffuse;
 }

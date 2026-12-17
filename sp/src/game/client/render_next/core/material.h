@@ -15,7 +15,11 @@ struct Material
         kOpaqueAlpha = 262144, // The shader writes alpha 1 (UnlitTwoTexture).
         kNoDebugOverride = 1048576,
         kGrate = 524288, // Alpha-tested chain link or metal grating.
-        kEyes = 2097152 // Eyes shader: detail_texture_id is $iris, projected per eyeball.
+        kEyes = 2097152, // Eyes shader: detail_texture_id is $iris, projected per eyeball.
+        kBrushPhong = 4194304, // LightmappedGeneric $phong: a highlight from the flashlight only.
+        kRimLight = 8388608, // Skin $rimlight.
+        kPhongAlbedoTint = 16777216, // Skin $phongalbedotint: $phongexponenttexture's g tints by albedo.
+        kSkinEnvmapMask = 33554432 // Mapbase skin: $envmapmask holds the phong mask.
     };
 
     uint32_t albedo_texture_id = 0;
@@ -55,5 +59,11 @@ struct Material
     float phong_tint[3] = {1.0f, 1.0f, 1.0f};
     float phong_fresnel[3] = {0.0f, 0.5f, 1.0f};
     uint32_t phong_exponent_id = 0;
+    uint32_t light_warp_id = 0; // $lightwarptexture
+    uint32_t phong_warp_id = 0; // $phongwarptexture
+    float rim_exponent = 4.0f;
+    float rim_boost = 1.0f;
+    float rim_mask = 0.0f; // weight of $phongexponenttexture's alpha as the rim mask
+    float envmap_fresnel = 0.0f; // skin $envmapfresnel
 };
-static_assert(sizeof(Material) == 444, "Material must match HLSL MaterialData");
+static_assert(sizeof(Material) == 468, "Material must match HLSL MaterialData");

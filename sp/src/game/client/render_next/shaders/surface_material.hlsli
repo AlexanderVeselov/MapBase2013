@@ -1,6 +1,10 @@
 static const uint MATERIAL_NO_CULL = 131072u;
 static const uint MATERIAL_NO_DEBUG_OVERRIDE = 1048576u;
 static const uint MATERIAL_EYES = 2097152u; // detail_texture_id is $iris, at the iris projection
+static const uint MATERIAL_BRUSH_PHONG = 4194304u; // LightmappedGeneric $phong: flashlight highlight only
+static const uint MATERIAL_RIM_LIGHT = 8388608u;
+static const uint MATERIAL_PHONG_ALBEDO_TINT = 16777216u;
+static const uint MATERIAL_SKIN_ENVMAP_MASK = 33554432u;
 static const uint MATERIAL_UNLIT = 1u;
 static const uint MATERIAL_SELFILLUM = 2u;
 static const uint MATERIAL_SSBUMP = 8u;
@@ -57,6 +61,12 @@ struct MaterialData
     float3 phong_tint;
     float3 phong_fresnel;
     uint phong_exponent_id;
+    uint light_warp_id;
+    uint phong_warp_id;
+    float rim_exponent;
+    float rim_boost;
+    float rim_mask;
+    float envmap_fresnel;
 };
 
 float2 TransformMaterialUV(float2 uv, float4 rows[2])

@@ -67,9 +67,25 @@ StructuredBuffer<RuntimeLight> g_runtime_lights : register(t12);
 // direction + cos(outer), attenuation (constant, linear, quadratic) + 1 / (cos(inner) - cos(outer)).
 StructuredBuffer<float4> g_scene_ambient_cubes : register(t5);
 
-// common_vs_fxc.h VertexAttenInternal and CosineTermInternal for one local light.
+#ifndef RN_MATERIAL_LIGHT_TERMS
+// Vertex lighting has no warps or rim terms (render_surface.hlsli has the per-pixel ones).
+float3 LightDiffuse(float cosine, bool half_lambert)
+{
+    float result = saturate(half_lambert ? cosine * 0.5f + 0.5f : cosine);
+    return half_lambert ? result * result : result;
+}
+
+float3 LightSpecular(float3 normal, float3 to_light, float3 eye_reflection, float exponent, float3 color)
+{
+    float l_dot_r = saturate(dot(eye_reflection, to_light));
+    return (exponent > 0.0f ? pow(l_dot_r, exponent) : 1.0f) * (color * saturate(dot(normal, to_light)));
+}
+#endif
+
+// common_vs_fxc.h VertexAttenInternal and CosineTermInternal for one local light; light_color is
+// its attenuated color.
 float3 EvaluateModelLocalLight(uint light_offset, float3 position, float3 normal, bool half_lambert,
-    out float3 to_light, out float3 specular_color)
+    out float3 to_light, out float3 light_color)
 {
     float4 color_type = g_scene_ambient_cubes[light_offset];
     uint light_id = (uint)color_type.w >> 2;
@@ -104,19 +120,8 @@ float3 EvaluateModelLocalLight(uint light_offset, float3 position, float3 normal
         atten = ModelFalloff(light_id,position,s_local_plane_normal,to_light);
     }
 #endif
-    float cosine = dot(normal, to_light);
-    // common_vertexlitgeneric_dx9.h SpecularAndRimTerms masks with N.L, even under half-Lambert.
-    specular_color = color_type.rgb * atten * saturate(cosine);
-    if (half_lambert)
-    {
-        cosine = cosine * 0.5f + 0.5f;
-        cosine *= cosine;
-    }
-    else
-    {
-        cosine = max(cosine, 0.0f);
-    }
-    return color_type.rgb * atten * cosine;
+    light_color = color_type.rgb * atten;
+    return light_color * LightDiffuse(dot(normal, to_light), half_lambert);
 }
 
 float3 EvaluateModelLocalLights(uint cube_offset, float3 position, float3 normal, bool half_lambert,
@@ -127,11 +132,11 @@ float3 EvaluateModelLocalLights(uint cube_offset, float3 position, float3 normal
     [loop]
     for (uint i = 0; i < count; ++i)
     {
-        float3 to_light, specular_color;
+        float3 to_light, light_color;
         diffuse += EvaluateModelLocalLight(cube_offset + 6 + i * 4, position, normal, half_lambert, to_light,
-            specular_color);
+            light_color);
         if (phong)
-            specular += specular_color * pow(saturate(dot(eye_reflection, to_light)), phong_exponent);
+            specular += LightSpecular(normal, to_light, eye_reflection, phong_exponent, light_color);
     }
     return diffuse;
 }
@@ -163,11 +168,7 @@ float3 EvaluateDynamicLights(float3 position, float3 normal, float3 eye_reflecti
 
         float3 to_light = delta * rsqrt(max(distance_squared, 1e-8f));
         float cosine = dot(normal, to_light);
-        float wrapped = 0.5f * cosine + 0.5f;
         float edge = 1.0f - distance_squared / radius_squared;
-        float attenuation = lighting_kind == 0
-            ? WorldLightFalloff(distance_squared, radius_squared, light.min_light)
-            : edge * (half_lambert ? wrapped * wrapped : saturate(cosine));
         float spot = 1.0f;
         if (light.outer_cos > -1.0f)
         {
@@ -175,12 +176,13 @@ float3 EvaluateDynamicLights(float3 position, float3 normal, float3 eye_reflecti
             spot = saturate((cone - light.outer_cos) / max(light.inner_cos - light.outer_cos, 1e-4f));
         }
         // The studio ambient cube already comes from the engine's model light cache.
-        if (lighting_kind != 2)
-            diffuse += light.color * (attenuation * spot);
-        // SpecularAndRimTerms masks with N.L, even under half-Lambert.
-        float specular_attenuation = lighting_kind == 0 ? attenuation : edge * saturate(cosine);
-        if (phong)
-            specular += light.color * (specular_attenuation * spot * pow(saturate(dot(eye_reflection, to_light)), phong_exponent));
+        if (lighting_kind == 0)
+            diffuse += light.color * (WorldLightFalloff(distance_squared, radius_squared, light.min_light) * spot);
+        else if (lighting_kind != 2)
+            diffuse += light.color * (edge * spot) * LightDiffuse(cosine, half_lambert);
+        // Only models take a highlight from these lights.
+        if (phong && lighting_kind != 0)
+            specular += LightSpecular(normal, to_light, eye_reflection, phong_exponent, light.color * (edge * spot));
     }
 
     return diffuse;

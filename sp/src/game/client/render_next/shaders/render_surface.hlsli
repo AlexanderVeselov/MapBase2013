@@ -27,6 +27,18 @@ static float3 s_model_normal = 0;
 // nor the dynamic local ones, and the ray traced images leave them out.
 static bool s_view_model = false;
 
+// The material's terms for each light (LightDiffuse, LightSpecular), set by ShadeSurface.
+#define RN_MATERIAL_LIGHT_TERMS
+static uint s_light_warp = 0;     // $lightwarptexture, or 0
+static uint s_phong_warp = 0;     // $phongwarptexture, or 0
+static float s_phong_fresnel = 0; // the Fresnel ranges term, the phong warp's v coordinate
+static bool s_rim = false;        // $rimlight
+static float s_rim_exponent = 4;
+static float3 s_rim_light = 0;    // the lights' rim terms
+float3 LightDiffuse(float cosine, bool half_lambert);
+float3 PhongTerm(float l_dot_r, float exponent);
+float3 LightSpecular(float3 normal, float3 to_light, float3 eye_reflection, float exponent, float3 color);
+
 // Source lights models through half-Lambert, which reaches past the terminator onto faces
 // turned away from the light; a closed mesh always shadows those itself, along the edges of
 // its flat triangles. Where the smooth normal turns away from the light, fade a model's own
@@ -114,6 +126,38 @@ static float3 s_position_y = 0;
 #endif
 SamplerState g_sampler : register(s0, space2);
 SamplerState g_lightmap_sampler : register(s1, space2);
+
+// common_vertexlitgeneric_dx9.h DiffuseTerm: half-Lambert squares 0.5 * N.L + 0.5, unless the
+// $lightwarptexture ramp maps the unsquared term.
+float3 LightDiffuse(float cosine, bool half_lambert)
+{
+    float result = saturate(half_lambert ? cosine * 0.5f + 0.5f : cosine);
+    [branch] if (s_light_warp != 0)
+        return 2.0f * g_textures[NonUniformResourceIndex(s_light_warp & 0xffffu)].SampleLevel(g_lightmap_sampler, float2(result, 0.5f), 0).rgb;
+    return half_lambert ? result * result : result;
+}
+
+// SpecularLight: (L.R)^k, warped by $phongwarptexture at {(L.R)^k, Fresnel}. An exponent of
+// 0 (the skin fast path without $phongexponent) gives 1.
+float3 PhongTerm(float l_dot_r, float exponent)
+{
+    float3 specular = exponent > 0.0f ? pow(l_dot_r, exponent) : 1.0f;
+    [branch] if (s_phong_warp != 0)
+        specular *= g_textures[NonUniformResourceIndex(s_phong_warp & 0xffffu)].SampleLevel(g_lightmap_sampler,
+            float2(specular.x, s_phong_fresnel), 0).rgb;
+    return specular;
+}
+
+// SpecularAndRimTerms for a light of the given color: the highlight masked with N.L (even
+// under half-Lambert); the rim term goes to s_rim_light.
+float3 LightSpecular(float3 normal, float3 to_light, float3 eye_reflection, float exponent, float3 color)
+{
+    float l_dot_r = saturate(dot(eye_reflection, to_light));
+    float n_dot_l = saturate(dot(normal, to_light));
+    if (s_rim)
+        s_rim_light += color * (pow(l_dot_r, s_rim_exponent) * n_dot_l);
+    return PhongTerm(l_dot_r, exponent) * (color * n_dot_l);
+}
 SamplerComparisonState g_shadowmap_sampler : register(s2, space2);
 #ifdef RN_LOCAL_SHADOWS
 #include "local_shadows.hlsli"
@@ -210,15 +254,13 @@ float ModelSunVisibility(Light light, float3 p, float3 plane_normal, float far_v
     return lerp(far_visibility, SunVisibility(p,plane_normal,depth), pixel * (1 - fade));
 }
 
-// common_vertexlitgeneric_dx9.h DiffuseTerm: half-Lambert squares 0.5 * N.L + 0.5.
+// The sun's diffuse term (LightDiffuse) for a model.
 float3 EvaluateShadowedModelLighting(float3 position, float3 normal, float3 plane_normal, float far_visibility,
     bool half_lambert)
 {
     Light light = g_scene_lights[0];
-    float cosine = dot(normal,-light.direction);
-    float wrapped = saturate(cosine * 0.5f + 0.5f);
-    float diffuse = half_lambert ? wrapped * wrapped : saturate(cosine);
-    if (diffuse <= 0) return 0;
+    float3 diffuse = LightDiffuse(dot(normal,-light.direction), half_lambert);
+    if (all(diffuse <= 0)) return 0;
     return light.radiance * diffuse * ModelSunVisibility(light,position,plane_normal,far_visibility);
 }
 
@@ -451,11 +493,10 @@ float3 EvaluateDirectionalPhong(float3 position, float3 plane_normal, float3 nor
     {
         Light light = g_scene_lights[i];
         float3 to_light = normalize(-light.direction);
-        float diffuse = saturate(dot(normal, to_light));
-        if (diffuse > 0.0f)
+        if (dot(normal, to_light) > 0.0f)
         {
-            float spec = pow(saturate(dot(eye_reflection, to_light)), exponent);
-            specular += light.radiance * diffuse * spec * ModelSunVisibility(light, position, plane_normal, far_visibility);
+            specular += LightSpecular(normal, to_light, eye_reflection, exponent,
+                light.radiance * ModelSunVisibility(light, position, plane_normal, far_visibility));
         }
     }
     return specular;
@@ -498,6 +539,10 @@ float4 ShadeSurface(PSInput input, bool translucent_pass, bool front_face)
     s_view_model = input.view_model != 0;
     s_opaque_pixel = !translucent_pass && !s_view_model;
     s_pixel = uint2(input.position.xy);
+    s_light_warp = 0;
+    s_phong_warp = 0;
+    s_rim = false;
+    s_rim_light = 0;
     float2 uv = input.texcoord;
 #ifdef RN_SURFACE_COMPUTE
     float2 uv_x = s_uv_x;
@@ -566,11 +611,16 @@ float4 ShadeSurface(PSInput input, bool translucent_pass, bool front_face)
     float3 light_s = 0, light_t = 0;
     float normal_alpha = 1.0f;
     float3 phong_color = 0.0f;
+    // skin_ps20b's fSpecMask and fFresnelRanges, which its envmap reuses.
+    float3 skin_mask = 1.0f;
+    float skin_fresnel = 1.0f;
+    bool const skin = (material.flags & MATERIAL_PHONG) != 0;
     [branch]
     if ((material.flags & MATERIAL_UNLIT) == 0)
     {
         float3 bump_weights = 1.0f / 3.0f;
-        bool use_bump = material.bump_texture_id != 0;
+        // skin_ps20b keeps the vertex normal when the phong mask is in the base alpha.
+        bool use_bump = material.bump_texture_id != 0 && !(skin && (material.flags & MATERIAL_PHONG_BASE_ALPHA) != 0);
         [branch]
         if (use_bump)
         {
@@ -676,9 +726,11 @@ float4 ShadeSurface(PSInput input, bool translucent_pass, bool front_face)
                 }
             }
         }
-        bool phong = (material.flags & MATERIAL_PHONG) != 0;
-        // Bump-mapped and Phong models light per pixel; the rest got their lights per vertex.
-        bool const pixel_model_lighting = input.lighting_kind == 2 && (use_bump || phong || (LocalLightCount() && !s_reflection_hit));
+        bool phong = skin;
+        s_light_warp = material.light_warp_id;
+        // Bump-mapped, light-warped and Phong models light per pixel; the rest got their lights per vertex.
+        bool const pixel_model_lighting = input.lighting_kind == 2
+            && (use_bump || phong || s_light_warp != 0 || (LocalLightCount() && !s_reflection_hit));
         uint model_cube = input.ambient_cube_offset;
 #ifdef RN_LOCAL_SHADOWS
         if (pixel_model_lighting && LocalLightCount())
@@ -703,27 +755,67 @@ float4 ShadeSurface(PSInput input, bool translucent_pass, bool front_face)
         bool const flashlight = (g_flashlight_flags & 1) != 0 && !s_reflection_hit;
         [branch] if (flashlight && !phong)
         {
-            float3 unused = 0;
-            lighting += EvaluateFlashlight(input.world_position, plane_normal, normal, false, 0, 1, unused);
+            bool const brush_phong = (material.flags & MATERIAL_BRUSH_PHONG) != 0;
+            float3 to_eye = normalize(g_camera_origin - input.world_position);
+            float3 brush_specular = 0;
+            lighting += EvaluateFlashlight(input.world_position, plane_normal, normal, brush_phong,
+                reflect(-to_eye, normal), material.phong_exponent, brush_specular, true);
+            [branch] if (brush_phong)
+            {
+                // SDK_lightmappedgeneric_flashlight_ps2x: Fresnel() reads the ranges as given, without
+                // the skin shader's re-encoding, and the mask comes from the envmap mask's sources.
+                float f = saturate(1.0f - dot(normal, to_eye));
+                f = f * f - 0.5f;
+                float fresnel = material.phong_fresnel.y + (f >= 0.0f ? material.phong_fresnel.z : material.phong_fresnel.x) * f;
+                float3 mask = 1.0f;
+                if ((material.flags & MATERIAL_ENVMAP_BASE_ALPHA) != 0)
+                    mask = base.a;
+                else if ((material.flags & MATERIAL_ENVMAP_NORMAL_ALPHA) != 0)
+                    mask = normal_alpha;
+                else if (material.envmap_mask_id != 0)
+                    mask = SampleMaterial(material.envmap_mask_id, material.base_transform, uv, uv_x, uv_y).rgb;
+                lighting += brush_specular * mask * (fresnel * material.phong_boost);
+            }
         }
 #endif
         [branch]
         if (phong || pixel_model_lighting
-            || ((input.lighting_kind == 0 || (input.lighting_kind == 1 && use_bump)) && g_dynamic_light_count != 0))
+            || ((input.lighting_kind == 0 || (input.lighting_kind == 1 && (use_bump || s_light_warp != 0))) && g_dynamic_light_count != 0))
         {
             float3 to_eye = s_reflection_hit ? s_hit_view : normalize(g_camera_origin - input.world_position);
             float3 reflection = reflect(-to_eye, normal);
             float exponent = max(material.phong_exponent, 1.0f);
-            // C++ only binds the exponent texture when $phongexponent does not override it.
-            if (phong && material.phong_exponent_id != 0)
+            float4 exponent_texel = 1.0f; // a white texture without $phongexponenttexture
+            if (phong)
             {
-                exponent = 1.0f + 149.0f * SampleMaterial(material.phong_exponent_id, material.base_transform, uv, uv_x, uv_y).r;
+                if (material.phong_exponent_id != 0)
+                    exponent_texel = SampleMaterial(material.phong_exponent_id, material.base_transform, uv, uv_x, uv_y);
+                // A negative exponent selects the texture's 1 + 149 * r.
+                exponent = material.phong_exponent >= 0.0f ? material.phong_exponent : 1.0f + 149.0f * exponent_texel.r;
+                // common_vertexlitgeneric_dx9.h Fresnel(N, V, ranges) of the squared term.
+                float facing = saturate(1.0f - dot(normal, to_eye));
+                facing *= facing;
+                skin_fresnel = facing < 0.5f ? lerp(material.phong_fresnel.x, material.phong_fresnel.y, facing * 2.0f)
+                    : lerp(material.phong_fresnel.y, material.phong_fresnel.z, facing * 2.0f - 1.0f);
+                s_phong_fresnel = skin_fresnel;
+                s_phong_warp = material.phong_warp_id;
+                s_rim = (material.flags & MATERIAL_RIM_LIGHT) != 0;
+                s_rim_exponent = material.rim_exponent;
+                // skin_ps20b: $invertphongmask only affects the envmap mask, not the specular mask.
+                // Mapbase reads the mask from $envmapmask when the material has an envmap.
+                skin_mask = (material.flags & MATERIAL_PHONG_BASE_ALPHA) != 0 ? base.a : normal_alpha;
+                if ((material.flags & MATERIAL_SKIN_ENVMAP_MASK) != 0 && (material.envmap_id != 0 || input.local_cubemap != 0)
+                    && (material.flags & MATERIAL_PHONG_BASE_ALPHA) == 0)
+                    skin_mask = SampleMaterial(material.envmap_mask_id, material.base_transform, uv, uv_x, uv_y).rgb;
             }
 
             float3 specular = 0.0f;
+            // Source draws the flashlight in its own pass, without the rim term.
+            float3 flashlight_specular = 0.0f;
 #ifdef RN_LOCAL_SHADOWS
             [branch] if (flashlight && phong)
-                lighting += EvaluateFlashlight(input.world_position, plane_normal, normal, true, reflection, exponent, specular);
+                lighting += EvaluateFlashlight(input.world_position, plane_normal, normal, true, reflection, exponent,
+                    flashlight_specular);
 #endif
             if (!s_reflection_hit)
             {
@@ -751,14 +843,27 @@ float4 ShadeSurface(PSInput input, bool translucent_pass, bool front_face)
                 // Without shadow maps the sun is one of the model's local lights.
                 if (input.lighting_kind != 2 || g_shadow_light_count != 0)
                     specular += EvaluateDirectionalPhong(input.world_position, plane_normal, normal, reflection, exponent, far_visibility);
-                // skin_ps20b: $invertphongmask only affects the envmap mask, not the specular mask.
-                float mask = (material.flags & MATERIAL_PHONG_BASE_ALPHA) != 0 ? base.a : normal_alpha;
-                // common_vertexlitgeneric_dx9.h Fresnel(N, V, ranges) uses the squared term.
-                float facing = saturate(1.0f - dot(normal, to_eye));
-                facing *= facing;
-                float fresnel = facing < 0.5f ? lerp(material.phong_fresnel.x, material.phong_fresnel.y, facing * 2.0f)
-                    : lerp(material.phong_fresnel.y, material.phong_fresnel.z, facing * 2.0f - 1.0f);
-                phong_color = specular * (mask * fresnel * material.phong_boost) * material.phong_tint;
+                // The phong warp takes the Fresnel term in place of the mask.
+                float3 mask = skin_mask * (s_phong_warp == 0 ? skin_fresnel : 1.0f) * material.phong_boost;
+                specular *= mask;
+                [branch] if (s_rim)
+                {
+                    // Fresnel4, masked by $phongexponenttexture's alpha with $rimmask.
+                    float rim_fresnel = saturate(1.0f - dot(normal, to_eye));
+                    rim_fresnel *= rim_fresnel;
+                    float rim_multiply = lerp(1.0f, exponent_texel.a, material.rim_mask) * rim_fresnel * rim_fresnel;
+                    specular = max(specular, s_rim_light * rim_multiply);
+                    // The ambient light seen from the eye, on faces turned up.
+                    if (input.lighting_kind == 2)
+                        specular += SampleAmbientCube(model_cube, to_eye) * (material.rim_boost * saturate(rim_multiply * normal.z));
+                }
+                // The flashlight pass has no $envmapmask (skin_dx9_helper bHasEnvmapMask).
+                float3 flashlight_mask = (material.flags & MATERIAL_PHONG_BASE_ALPHA) != 0 ? base.a : normal_alpha;
+                specular += flashlight_specular * flashlight_mask * (s_phong_warp == 0 ? skin_fresnel : 1.0f) * material.phong_boost;
+                // $phongalbedotint: the exponent texture's g blends the tint towards the albedo.
+                float3 tint = (material.flags & MATERIAL_PHONG_ALBEDO_TINT) != 0
+                    ? lerp(1.0f, base.rgb, exponent_texel.g) : material.phong_tint;
+                phong_color = specular * tint;
             }
         }
 
@@ -812,21 +917,31 @@ float4 ShadeSurface(PSInput input, bool translucent_pass, bool front_face)
                 direction = CorrectReflectionParallax(direction, input.world_position, material);
             reflected = SampleReflection(input.local_cubemap != 0 ? input.local_cubemap : material.envmap_id, direction);
         }
-        float3 mask = 1.0f;
-        if (material.envmap_mask_id != 0)
-            mask = SampleMaterial(material.envmap_mask_id, material.envmap_mask_transform, uv, uv_x, uv_y).rgb;
-        if ((material.flags & MATERIAL_ENVMAP_BASE_ALPHA) != 0)
-            mask *= 1.0f - base.a;
-        if ((material.flags & MATERIAL_ENVMAP_NORMAL_ALPHA) != 0)
-            mask *= normal_alpha;
-        if ((material.flags & (MATERIAL_PHONG | MATERIAL_INVERT_PHONG_MASK)) == (MATERIAL_PHONG | MATERIAL_INVERT_PHONG_MASK))
-            mask = 1.0f - mask;
-        reflected *= mask * material.envmap_tint;
-        reflected = lerp(reflected, reflected * reflected, material.envmap_contrast);
-        float grey = dot(reflected, float3(0.299f, 0.587f, 0.114f));
-        reflected = lerp(grey, reflected, material.envmap_saturation);
-        float fresnel = lerp(material.fresnel_reflection, 1.0f, pow(1.0f - saturate(fresnel_cosine), 5.0f));
-        color += reflected * fresnel;
+        [branch] if (skin)
+        {
+            // skin_ps20b: the base alpha masks the envmap, or the specular mask with
+            // $normalmapalphaenvmapmask; $envmapfresnel blends in the phong Fresnel term.
+            float3 mask = (material.flags & MATERIAL_ENVMAP_NORMAL_ALPHA) != 0 ? skin_mask : base.a;
+            if ((material.flags & MATERIAL_INVERT_PHONG_MASK) != 0)
+                mask = 1.0f - mask;
+            color += reflected * mask * material.envmap_tint * lerp(1.0f, skin_fresnel, material.envmap_fresnel);
+        }
+        else
+        {
+            float3 mask = 1.0f;
+            if (material.envmap_mask_id != 0)
+                mask = SampleMaterial(material.envmap_mask_id, material.envmap_mask_transform, uv, uv_x, uv_y).rgb;
+            if ((material.flags & MATERIAL_ENVMAP_BASE_ALPHA) != 0)
+                mask *= 1.0f - base.a;
+            if ((material.flags & MATERIAL_ENVMAP_NORMAL_ALPHA) != 0)
+                mask *= normal_alpha;
+            reflected *= mask * material.envmap_tint;
+            reflected = lerp(reflected, reflected * reflected, material.envmap_contrast);
+            float grey = dot(reflected, float3(0.299f, 0.587f, 0.114f));
+            reflected = lerp(grey, reflected, material.envmap_saturation);
+            float fresnel = lerp(material.fresnel_reflection, 1.0f, pow(1.0f - saturate(fresnel_cosine), 5.0f));
+            color += reflected * fresnel;
+        }
     }
     if (!lighting_only && material.detail_texture_id != 0)
     {

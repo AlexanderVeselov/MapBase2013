@@ -212,7 +212,8 @@ void AccumulateLocal(float3 p, float3 plane, float3 N, float3 S, float3 T,
         if (light.faces == kLocalDisabled || (leafAmbient && light.in_ambient)) continue;
         float3 delta = light.origin-p;
         float d2 = dot(delta,delta);
-        if (d2 <= 1.e-8 || (!halfLambert && dot(delta,N) <= 0)) continue;
+        // A $lightwarptexture can light the far side too.
+        if (d2 <= 1.e-8 || (!halfLambert && s_light_warp == 0 && dot(delta,N) <= 0)) continue;
         float3 fade = GridFloat3(5*id+2);
         float peak = max(light.intensity.x,max(light.intensity.y,light.intensity.z));
         float radius = VradRuntimeRadius(light.type,peak,light.attenuation,fade);
@@ -229,16 +230,9 @@ void AccumulateLocal(float3 p, float3 plane, float3 N, float3 S, float3 T,
         float2 shadows = LocalVisibility(id,light,p,plane,dynamicShadows);
         float visibility = shadows.y;
         float3 energy = light.intensity * (attenuation * g_light_styles[0]);
-        float cosine = dot(N,L);
-        if (halfLambert)
-        {
-            cosine = cosine*.5 + .5;
-            cosine *= cosine;
-        }
-        float3 flat = energy * saturate(cosine);
-        // SpecularAndRimTerms masks with N.L, even under half-Lambert.
+        float3 flat = energy * LightDiffuse(dot(N,L), halfLambert);
         if (phong)
-            specular += energy * (saturate(dot(N,L)) * visibility * pow(saturate(dot(reflection,L)), exponent));
+            specular += LightSpecular(N, L, reflection, exponent, energy * visibility);
         // The debug view shows only what props and movers take away.
         total += flat * shadows.x;
         blocked += flat * (shadows.x-visibility);

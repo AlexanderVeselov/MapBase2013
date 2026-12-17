@@ -191,18 +191,36 @@ void ResolveMaterialProperties(IMaterial* material, Material& out_material)
         IMaterialVar* var = DefinedMaterialVar(material, name);
         return var && var->IsTexture();
     };
+    // Mapbase's game_shader_dx9 replaces the stock shaders with its SDK_ ones; some
+    // features exist only there.
+    bool const sdk_shader = shader && !Q_strnicmp(shader, "SDK_", 4);
     auto* phong_mask_in_base = DefinedMaterialVar(material, "$basemapalphaphongmask");
-    if (auto* value = DefinedMaterialVar(material, "$phong"); value && value->GetIntValue()
+    auto* phong_var = DefinedMaterialVar(material, "$phong");
+    bool const phong_enabled = phong_var && phong_var->GetIntValue();
+    bool const vertex_lit_generic = shader && Q_stristr(shader, "VertexLitGeneric");
+    if (vertex_lit_generic && phong_enabled
         && (is_texture("$lightwarptexture") || (phong_mask_in_base && phong_mask_in_base->GetIntValue() == 1)
             || is_texture("$bumpmap")))
     {
         // skin_ps20b always lights its diffuse with half-Lambert; Mapbase's
         // $phongdisablehalflambert turns that off.
         out_material.flags |= Material::kPhong;
+        // The skin shader ignores $halflambert.
         auto* disable_half_lambert = DefinedMaterialVar(material, "$phongdisablehalflambert");
-        if (!disable_half_lambert || !disable_half_lambert->GetIntValue())
+        if (!sdk_shader || !disable_half_lambert || !disable_half_lambert->GetIntValue())
             out_material.flags |= Material::kHalfLambert;
+        else
+            out_material.flags &= ~Material::kHalfLambert;
+        // Mapbase's SDK_skin_ps20b also takes the phong mask from a $envmapmask.
+        if (sdk_shader && is_texture("$envmapmask"))
+            out_material.flags |= Material::kSkinEnvmapMask;
     }
+    // The SDK's LightmappedGeneric and WorldVertexTransition draw $phong only in the flashlight
+    // pass (DrawLightmappedGenericFlashlight_DX9_Internal); the stock stdshader_dx9 has none.
+    // InitParams already cleared $phong for mat_enable_lightmapped_phong 0 and a $envmapmasktransform.
+    bool const brush = shader && (Q_stristr(shader, "LightmappedGeneric") || Q_stristr(shader, "WorldVertexTransition"));
+    if (sdk_shader && brush && phong_enabled)
+        out_material.flags |= Material::kBrushPhong;
     if (auto* value = DefinedMaterialVar(material, "$basemapalphaphongmask"); value && value->GetIntValue())
         out_material.flags |= Material::kPhongBaseAlpha;
     if (auto* value = DefinedMaterialVar(material, "$invertphongmask"); value && value->GetIntValue())
@@ -247,23 +265,77 @@ void ResolveMaterialProperties(IMaterial* material, Material& out_material)
         }
     }
     ReadMaterialTint(material, "$selfillumtint", out_material.selfillum_tint);
+    bool const skin = (out_material.flags & Material::kPhong) != 0;
     if (auto* tint = DefinedMaterialVar(material, "$envmaptint"); tint && tint->GetType() == MATERIAL_VAR_TYPE_VECTOR)
     {
-        // VertexLitGeneric uploads this constant with SetEnvMapTintPixelShaderDynamicStateGammaToLinear.
-        if (vertex_lit)
+        // VertexLitGeneric uploads this constant with SetEnvMapTintPixelShaderDynamicStateGammaToLinear;
+        // the skin shader uploads it as it is.
+        if (vertex_lit && !skin)
             tint->GetLinearVecValue(out_material.envmap_tint, 3);
         else
             tint->GetVecValue(out_material.envmap_tint, 3);
     }
-    ReadMaterialTint(material, "$phongtint", out_material.phong_tint);
     ReadMaterialTint(material, "$phongfresnelranges", out_material.phong_fresnel);
-    // skin_dx9_helper: a positive $phongexponent overrides the exponent texture; otherwise the
-    // shader reads 1 + 149 * r from $phongexponenttexture, or from a white texture when absent.
-    out_material.phong_exponent = 150.0f;
-    if (auto* value = DefinedMaterialVar(material, "$phongexponent"); value && value->GetFloatValue() > 0.0f)
-        out_material.phong_exponent = value->GetFloatValue();
     if (auto* value = DefinedMaterialVar(material, "$phongboost"))
         out_material.phong_boost = value->GetFloatValue();
+    if (skin)
+    {
+        // skin_dx9_helper DrawSkin_DX9_Internal.
+        bool const exponent_texture = is_texture("$phongexponenttexture");
+        auto int_var = [&](char const* name) { auto* var = DefinedMaterialVar(material, name); return var ? var->GetIntValue() : 0; };
+        bool const albedo_tint_map = exponent_texture && int_var("$phongalbedotint") != 0;
+        ConVarRef r_rimlight("r_rimlight");
+        bool const rim = (!r_rimlight.IsValid() || r_rimlight.GetBool()) && int_var("$rimlight") != 0;
+        // The fast path (no bump, exponent texture, warp, rim, detail, self-illumination or tint by
+        // base alpha, with an opaque base or the phong mask in it) clamps the exponent at 0.
+        ITexture* base = nullptr;
+        if (auto* var = DefinedMaterialVar(material, "$basetexture"); var && var->IsTexture())
+            base = var->GetTextureValue();
+        bool const fast_path = !is_texture("$bumpmap") && !exponent_texture && !albedo_tint_map
+            && !is_texture("$phongwarptexture") && !rim && !is_texture("$detail")
+            && (int_var("$basemapalphaphongmask") != 0 || (base && !base->IsTranslucent()))
+            && !material->GetMaterialVarFlag(MATERIAL_VAR_SELFILLUM) && int_var("$blendtintbybasealpha") == 0;
+
+        // A positive $phongexponent overrides the exponent texture's 1 + 149 * r (a white texture
+        // without one); -1 selects the texture.
+        float exponent = -1.0f;
+        if (auto* value = DefinedMaterialVar(material, "$phongexponent"); value && value->GetFloatValue() > 0.0f)
+            exponent = value->GetFloatValue();
+        out_material.phong_exponent = fast_path ? (std::max)(exponent, 0.0f) : exponent;
+
+        // The fast path never reads the tint.
+        float tint[3] = {1.0f, 1.0f, 1.0f};
+        if (auto* value = DefinedMaterialVar(material, "$phongtint"); value && !fast_path)
+            value->GetVecValue(tint, 3);
+        // All zeros: no constant tint, so the exponent texture's g tints by albedo, or white.
+        if (tint[0] == 0.0f && tint[1] == 0.0f && tint[2] == 0.0f)
+        {
+            if (albedo_tint_map)
+                out_material.flags |= Material::kPhongAlbedoTint;
+            tint[0] = tint[1] = tint[2] = 1.0f;
+        }
+        std::copy(tint, tint + 3, out_material.phong_tint);
+
+        if (rim)
+        {
+            out_material.flags |= Material::kRimLight;
+            if (auto* value = DefinedMaterialVar(material, "$rimlightexponent"))
+                out_material.rim_exponent = (std::max)(value->GetFloatValue(), 1.0f);
+            if (auto* value = DefinedMaterialVar(material, "$rimlightboost"))
+                out_material.rim_boost = value->GetFloatValue();
+            if (exponent_texture && int_var("$rimmask") != 0)
+                out_material.rim_mask = DefinedMaterialVar(material, "$rimmask")->GetFloatValue();
+        }
+        if (auto* value = DefinedMaterialVar(material, "$envmapfresnel"))
+            out_material.envmap_fresnel = value->GetFloatValue();
+    }
+    else
+    {
+        ReadMaterialTint(material, "$phongtint", out_material.phong_tint);
+        // LightmappedGeneric's InitParams defaults $phongexponent to 5.
+        if (auto* value = DefinedMaterialVar(material, "$phongexponent"))
+            out_material.phong_exponent = value->GetFloatValue();
+    }
     if (auto* value = DefinedMaterialVar(material, "$detailblendmode"))
         out_material.detail_mode = static_cast<uint32_t>(value->GetIntValue());
     if (auto* value = DefinedMaterialVar(material, "$detailblendfactor"))
@@ -494,10 +566,20 @@ uint32_t SourceMaterialManager::LoadMaterial(gpu::DevicePtr const& device, gpu::
     else
         material.envmap_id = load_texture("$envmap", Usage::kCubemap, "$envmapframe", &Material::envmap_id);
     material.envmap_mask_id = load_texture("$envmapmask", Usage::kRaw, "$envmapmaskframe", &Material::envmap_mask_id);
-    // A positive $phongexponent overrides the exponent texture (skin_dx9_helper).
-    auto* phong_exponent = DefinedMaterialVar(source_material, "$phongexponent");
-    if ((material.flags & Material::kPhong) && !(phong_exponent && phong_exponent->GetFloatValue() > 0.0f))
+    // skin_dx9_helper binds the exponent texture for its tint and rim masks even when a positive
+    // $phongexponent overrides its exponent.
+    if (material.flags & Material::kPhong)
+    {
         material.phong_exponent_id = load_texture("$phongexponenttexture");
+        material.phong_warp_id = load_texture("$phongwarptexture");
+    }
+    // VertexLitGeneric's bump path and the skin shader warp the lights' diffuse term; neither
+    // does it in the flashlight pass, which RenderNext lights apart.
+    // Not with $selfillumfresnel (vertexlitgeneric_dx9_helper LIGHTWARPTEXTURE combo).
+    auto* selfillum_fresnel = DefinedMaterialVar(source_material, "$selfillumfresnel");
+    if (shader && Q_stristr(shader, "VertexLitGeneric")
+        && !((material.flags & Material::kSelfIllum) && selfillum_fresnel && selfillum_fresnel->GetIntValue()))
+        material.light_warp_id = load_texture("$lightwarptexture");
 
     uint32_t material_id = scene.materials.Append(material).offset;
     material_ids_by_name_.emplace(material_name, material_id);

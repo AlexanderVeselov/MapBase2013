@@ -163,7 +163,7 @@ void main(uint3 thread_id : SV_DispatchThreadID)
     else if (instance.ambient_cube_offset != 0xFFFFFFFFu)
     {
         input.color = SampleAmbientCube(instance.ambient_cube_offset, input.normal);
-        if (material.bump_texture_id == 0 && (material.flags & (MATERIAL_PHONG | MATERIAL_UNLIT)) == 0)
+        if (material.bump_texture_id == 0 && material.light_warp_id == 0 && (material.flags & (MATERIAL_PHONG | MATERIAL_UNLIT)) == 0)
         {
             float3 unused = 0.0f;
             input.color += EvaluateModelLocalLights(instance.ambient_cube_offset, input.world_position,
