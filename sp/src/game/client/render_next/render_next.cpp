@@ -44,6 +44,9 @@ float GetSourceBloomAmount(); // viewpostprocess.cpp
 static ConVar r_rendernext_exposure_debug("r_rendernext_exposure_debug", "0", 0,
     "RenderNext auto exposure: 1 = show the metering on screen, 2 = also print it to the console once a second.",
     true, 0.0f, true, 2.0f);
+static ConVar r_rendernext_water_surface("r_rendernext_water_surface", "1", FCVAR_ARCHIVE,
+    "Draw the water surface with RenderNext, with the water reflection and refraction it drew, instead of "
+    "Source's Water shader.");
 static ConVar r_rendernext_water_refraction("r_rendernext_water_refraction", "1", FCVAR_ARCHIVE,
     "Render the water refraction view with RenderNext instead of Source's DX9 scene redraw.");
 static ConVar r_rendernext_water_reflection("r_rendernext_water_reflection", "1", FCVAR_ARCHIVE,
@@ -111,7 +114,9 @@ public:
     // Release the level's scene before the engine loads the next map: a 32-bit process cannot hold both.
     void UnloadLevel();
     bool RenderView(CViewSetup const& view_setup, float fog_max_density, bool preserve_background, bool view_models,
-        CClientRenderablesList const* renderables, unsigned short const* detail_leaves, int detail_leaf_count);
+        CClientRenderablesList const* renderables, unsigned short const* detail_leaves, int detail_leaf_count,
+        int water_flags);
+    bool DrawsWaterSurface() const { return water_surface_frame_ == gpGlobals->framecount; }
     bool RenderReflection(CViewSetup const& view_setup, float clip_z, float fog_max_density,
         CClientRenderablesList const* renderables);
     bool RenderRefraction(CViewSetup const& view_setup, float clip_z, float fog_max_density,
@@ -164,6 +169,11 @@ private:
     int flashlight_frame_ = -1000;
     uint32_t flashlight_texture_ = 0;
     int composited_frame_ = -1000;
+    // The frames of the last water reflection and refraction RenderNext drew, and of the last
+    // main view that drew the water surface.
+    int reflection_frame_ = -1000;
+    int refraction_frame_ = -1000;
+    int water_surface_frame_ = -1000;
     bool initialized_ = false;
     bool ready_ = false;
     // Between UnloadLevel and LoadLevel there is no scene to draw.
@@ -297,6 +307,7 @@ ViewDesc SourceRenderNext::MakeViewDesc(CViewSetup const& view_setup, float fog_
     // Source renders the water reflection at 1/4 of the exposure (SetLightmapScaleForWater in
     // viewrender.cpp). The render context still reports the unscaled value.
     view.exposure_scale = kind == ViewKind::kReflection && integer_hdr ? 0.25f : 1.0f;
+    view.water_overbright = integer_hdr ? 4.0f : 1.0f;
 
     static ConVarRef alpha_coverage("mat_alphacoverage", true);
     view.coverage_samples = alpha_coverage.IsValid() && alpha_coverage.GetBool()
@@ -313,6 +324,7 @@ FrameInputs SourceRenderNext::GatherFrameInputs(WorldPartition::Id world)
     FrameInputs inputs;
     inputs.frame_index = uint32_t(gpGlobals->framecount);
     inputs.frame_time = gpGlobals->frametime;
+    inputs.time = gpGlobals->curtime;
     adapter_.light_adapter_.GetLightStyleValues(scene, light_styles_.data(), uint32_t(light_styles_.size()));
     inputs.light_styles = light_styles_.data();
     inputs.dynamic_light_count = adapter_.light_adapter_.GetDynamicLights(scene, world, dynamic_lights_.data());
@@ -328,7 +340,7 @@ FrameInputs SourceRenderNext::GatherFrameInputs(WorldPartition::Id world)
 
 bool SourceRenderNext::RenderView(CViewSetup const& view_setup, float fog_max_density, bool preserve_background,
     bool view_models, CClientRenderablesList const* renderables, unsigned short const* detail_leaves,
-    int detail_leaf_count)
+    int detail_leaf_count, int water_flags)
 {
     if (!ready_ || !level_loaded_)
         return false;
@@ -378,8 +390,17 @@ bool SourceRenderNext::RenderView(CViewSetup const& view_setup, float fog_max_de
         inputs.detail_quads = detail_quads_.data();
         inputs.detail_quad_count = uint32_t(detail_quads_.size());
         inputs.detail_material = adapter_.detail_props_.Material();
+        // The water surface reads the reflection and refraction RenderNext drew; while Source draws
+        // either of them, Source draws the surface too.
+        int const frame = gpGlobals->framecount;
+        inputs.draw_water = r_rendernext_water_surface.GetBool() && (water_flags & ISceneRenderer::WATER_SURFACE)
+            && r_rendernext_water_reflection.GetBool() && r_rendernext_water_refraction.GetBool()
+            && (!(water_flags & ISceneRenderer::WATER_REFLECTION) || reflection_frame_ == frame)
+            && (!(water_flags & ISceneRenderer::WATER_REFRACTION) || refraction_frame_ == frame);
         renderer_.DrawMainView(output_, view, inputs, settings_);
-        composited_frame_ = gpGlobals->framecount;
+        composited_frame_ = frame;
+        if (inputs.draw_water)
+            water_surface_frame_ = frame;
         return true;
     }
     catch (std::exception const& error)
@@ -456,6 +477,10 @@ bool SourceRenderNext::RenderSecondaryView(ViewKind kind, CViewSetup const& view
         scene.track_motion = true;
         renderer_.DrawSecondaryView(output_, kind, MakeViewDesc(view_setup, fog_max_density, clip_z, false, kind),
             inputs, settings_, world);
+        if (kind == ViewKind::kReflection)
+            reflection_frame_ = gpGlobals->framecount;
+        else if (refraction)
+            refraction_frame_ = gpGlobals->framecount;
         return true;
     }
     catch (std::exception const& error)
@@ -601,11 +626,13 @@ public:
     void LevelShutdown() override { if (renderer) renderer->UnloadLevel(); }
 
     bool DrawMainView(CViewSetup const& view, float fog_max_density, bool preserve_background, bool view_models,
-        CClientRenderablesList const* renderables, unsigned short const* detail_leaves, int detail_leaf_count) override
+        CClientRenderablesList const* renderables, unsigned short const* detail_leaves, int detail_leaf_count,
+        int water_flags) override
     {
         return renderer && renderer->RenderView(view, fog_max_density, preserve_background, view_models, renderables,
-            detail_leaves, detail_leaf_count);
+            detail_leaves, detail_leaf_count, water_flags);
     }
+    bool DrawsWaterSurface() const override { return renderer && renderer->DrawsWaterSurface(); }
     bool DrawReflectionView(CViewSetup const& view, float clip_z, float fog_max_density,
         CClientRenderablesList const* renderables) override
     {

@@ -1,0 +1,95 @@
+// water.cpp DrawReflectionRefraction: water_ps2x.fxc with water_ps2x_helper.h's DrawWater, ABOVEWATER,
+// without $basetexture.
+#include "render_water.hlsli"
+
+struct PSOutput
+{
+    float4 color : SV_TARGET0;
+    float2 velocity : SV_TARGET1;
+};
+
+// BLURRY_REFRACT: a 5x5 box of the refraction, 0.005 apart (genwaterloop.pl).
+float4 BlurredRefraction(float2 uv)
+{
+    float4 sum = 0.0f;
+    [unroll] for (int x = -2; x <= 2; ++x)
+        [unroll] for (int y = -2; y <= 2; ++y)
+            sum += g_water_refraction.Sample(g_lightmap_sampler, uv + float2(x, y) * 0.005f);
+    return sum * (1.0f / 25.0f);
+}
+
+PSOutput main(PSInput input)
+{
+    MaterialData material = g_scene_materials[input.material_index];
+    bool const reflect = (material.water_flags & WATER_REFLECT) != 0;
+    bool const refract = (material.water_flags & WATER_REFRACT) != 0;
+    bool const blurry = (material.water_flags & WATER_BLUR_REFRACT) != 0;
+
+    float4 normal = WaterNormal(material, input.texcoord);
+
+    // Water_vs20: the projected position mapped to the reflection texture, and with y inverted to
+    // the refraction texture.
+    float4 clip = input.curr_clip_position;
+    float oo_w = 1.0f / clip.w;
+    float2 reflect_uv = (clip.xy + clip.w) * 0.5f * oo_w;
+    float2 refract_uv = (float2(clip.x, -clip.y) + clip.w) * 0.5f * oo_w;
+
+    float fog_depth = g_water_refraction.Sample(g_lightmap_sampler, refract_uv).a;
+    float2 reflect_scale = material.water_reflect_amount;
+    float2 refract_scale = material.water_refract_amount;
+    if (!blurry)
+    {
+        reflect_scale *= fog_depth;
+        refract_scale *= fog_depth;
+    }
+    reflect_uv += normal.xy * normal.a * reflect_scale;
+    refract_uv += normal.xy * normal.a * refract_scale;
+
+    // The reflection target holds Source's 1/4 overbright (g_water_reflect_scale undoes it), and
+    // BLURRY_REFRACT multiplies by the water overbright factor once more.
+    float4 reflect_color = g_water_reflection.Sample(g_lightmap_sampler, reflect_uv);
+    float4 reflect_tint = float4(WaterGammaToLinear(material.water_reflect_tint) * g_water_reflect_scale, 1.0f);
+    float4 refract_tint = float4(WaterGammaToLinear(material.water_refract_tint), 1.0f);
+    float4 refract_color;
+    if (blurry)
+    {
+        refract_color = BlurredRefraction(refract_uv);
+        reflect_color *= g_water_overbright;
+        reflect_color *= reflect_tint;
+        refract_color *= refract_tint;
+        fog_depth = refract_color.a;
+    }
+    else
+    {
+        reflect_color *= reflect_tint;
+        refract_color = g_water_refraction.Sample(g_lightmap_sampler, refract_uv);
+        fog_depth = refract_color.a;
+    }
+
+    float3 s, t, n;
+    WaterTangentFrame(input, s, t, n);
+    float3 to_eye = g_camera_origin - input.world_position;
+    float3 tangent_eye = normalize(float3(dot(to_eye, s), dot(to_eye, t), dot(to_eye, n)));
+    float n_dot_v = saturate(dot(tangent_eye, normal.xyz));
+    float fresnel = pow(1.0f - n_dot_v, 5.0f);
+    // Full reflection on the shore, where the refraction shows no water depth.
+    fresnel *= saturate((fog_depth - 0.05f) * 20.0f);
+
+    float4 water_fog = float4(WaterGammaToLinear(material.water_fog_color), 1.0f) * g_linear_tone_scale;
+    refract_color = lerp(refract_color, water_fog, saturate(fog_depth - 0.05f));
+
+    float4 result = 0.0f;
+    if (reflect && refract)
+        result = lerp(refract_color, reflect_color, fresnel);
+    else if (reflect)
+        result = reflect_color;
+    else if (refract)
+        result = refract_color;
+
+    PSOutput output;
+    output.color = float4(WaterApplyFog(result.rgb, material, input.world_position), 1.0f);
+    float2 curr_ndc = input.curr_clip_position.xy / max(abs(input.curr_clip_position.w), 1e-6f);
+    float2 prev_ndc = input.prev_clip_position.xy / max(abs(input.prev_clip_position.w), 1e-6f);
+    output.velocity = (float2(curr_ndc.x, -curr_ndc.y) - float2(prev_ndc.x, -prev_ndc.y)) * 0.5f;
+    return output;
+}

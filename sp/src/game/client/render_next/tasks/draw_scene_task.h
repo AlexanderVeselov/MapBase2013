@@ -38,6 +38,11 @@ private:
         gpu::GraphicsPipelinePtr decal_modulate;
         // Translucent pass: the detail sprites, blended without culling.
         gpu::GraphicsPipelinePtr detail;
+        // Translucent pass: the water surfaces, first the refraction and reflection pass, which
+        // writes depth, then the envmap pass over it, blended or (with $forcecheap) opaque.
+        gpu::GraphicsPipelinePtr water;
+        gpu::GraphicsPipelinePtr water_cheap;
+        gpu::GraphicsPipelinePtr water_cheap_opaque;
         // Opaque pass: depth prepass with the alpha test only.
         gpu::GraphicsPipelinePtr depth;
         gpu::GraphicsPipelinePtr depth_nocull;
@@ -59,6 +64,12 @@ private:
     gpu::SamplerPtr shadowmap_sampler_;
     gpu::Image* bound_sun_visibility_ = nullptr;
     gpu::Image* bound_reflection_ = nullptr;
+    // The water reflection and refraction bound to t7 and t8 of space 3.
+    // The water pipelines' scene bindings ([0] the refraction and reflection pass, [1] the envmap
+    // pass) with the water reflection and refraction bound to t7 and t8 of space 3.
+    gpu::DescriptorSetPtr water_descriptor_sets_[2];
+    gpu::Buffer const* bound_water_ids_[2] = {};
+    gpu::Image* bound_water_images_[2][2] = {};
     // This pass's instanced draws and the id buffer bound to t16.
     InstancedDrawList draws_;
     gpu::Buffer const* bound_ids_ = nullptr;

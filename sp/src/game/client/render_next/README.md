@@ -3,7 +3,7 @@
 RenderNext is a Direct3D 12 renderer for Source SDK 2013 single-player mods. It draws the
 world and its models in place of the engine: BSP geometry, displacements, static and dynamic
 props with facial flexes and eyes, the view model, detail sprites, decals, the 2D and 3D sky and
-the water reflection and refraction. On top of that it adds:
+the water surface seen from above, with its reflection and refraction. On top of that it adds:
 
 - cascaded and ray-traced sun shadows;
 - per-pixel local lights with shadow maps;
@@ -15,7 +15,7 @@ the water reflection and refraction. On top of that it adds:
 
 RenderNext lives in `client.dll` and does not change the engine. Source keeps the frame
 structure: it sets up the views, draws the HUD and what RenderNext leaves to it (particles,
-sprites, the water surface and other native effects), and presents the frame. RenderNext
+sprites, the water seen from below and other native effects), and presents the frame. RenderNext
 draws into Source's own color and depth targets through Direct3D 9Ex / Direct3D 12 shared
 resources, so Source's later passes depth-test against RenderNext's geometry.
 
@@ -127,7 +127,7 @@ to `ISceneRenderer`.
 | `iviewrender.h` | `SetSceneRenderer` / `GetSceneRenderer`. |
 | `viewrender.h` | `CViewRender::m_pSceneRenderer` and the accessors. `DrawOpaqueRenderables`, `DrawTranslucentRenderables` and `DrawTranslucentRenderablesNoWorld` take the scene renderer that drew the view, or `NULL`. |
 | `view.cpp` | `CViewRender::Init`, `LevelInit`, `LevelShutdown` and `Shutdown` call the scene renderer's. |
-| `viewrender.cpp`, `CBaseWorldView::DrawExecute` | For the main view and the water reflection and refraction seen from above the water, call `DrawMainView` / `DrawReflectionView` / `DrawRefractionView` before `DrawWorld`. On `true`, skip `DrawWorld`, draw only the water surface, and pass the scene renderer to the renderable passes. |
+| `viewrender.cpp`, `CBaseWorldView::DrawExecute` | For the main view and the water reflection and refraction seen from above the water, call `DrawMainView` / `DrawReflectionView` / `DrawRefractionView` before `DrawWorld`. The reflection of water without `$reflectentities` (no `DF_DRAW_ENTITITES`) passes no renderables: the world alone. On `true`, skip `DrawWorld`, draw only the water surface, and pass the scene renderer to the renderable passes. The main view passes the water surface it shows from above (`GetSceneRendererWaterFlags`); when `DrawsWaterSurface` says the scene renderer drew it, the surface is drawn again only for the occlusion query, without color writes. |
 | `viewrender.cpp`, `CSkyboxView::DrawInternal` | For the main view's skybox (`SetForMainView`, not those of monitors or intros), when it draws the 2D sky, call `DrawSkyboxView` before `DrawWorld`. On `true`, skip `DrawWorld`, draw only the water surface, and pass the scene renderer to the renderable passes. |
 | `viewrender.cpp`, renderable helpers | Skip the renderables for which `DrawsRenderable` returns `true`. |
 | `viewrender.cpp`, `ViewDrawScene` and `CViewRender::DrawViewModels` | `ViewDrawScene` stores `ShouldDrawViewModel`, which the main view passes to `DrawMainView`. When it drew the main view, `DrawViewModels` drops the view models it drew from the lists and calls `C_BaseViewModel::FinishExternalDraw` for them. |
@@ -146,7 +146,8 @@ to `ISceneRenderer`.
 | `Init` / `Shutdown` | From `CViewRender::Init` / `Shutdown`. RenderNext creates its D3D12 device in `Init` and destroys it in `Shutdown`, before the DLL unloads. |
 | `LevelInit( map )` | Loads the BSP, builds the scene, the lightmaps and the shadow resources, and uploads the textures. |
 | `LevelShutdown` | Releases the level before the engine loads the next one. A 32-bit process cannot hold both. |
-| `DrawMainView` | Once per frame, in place of the engine's world draw, with the view models when Source would draw them. It also draws the detail sprites. `false` leaves the view to Source, for example while `r_rendernext 0`. |
+| `DrawMainView` | Once per frame, in place of the engine's world draw, with the view models when Source would draw them. It also draws the detail sprites, and the water surface seen from above when it drew the reflection and refraction that surface uses this frame. `false` leaves the view to Source, for example while `r_rendernext 0`. |
+| `DrawsWaterSurface` | After `DrawMainView`: whether it drew the water surface. |
 | `DrawReflectionView` | For the water reflection view, before the main view. |
 | `DrawRefractionView` | For the water refraction view seen from above the water, before the main view. |
 | `DrawSkyboxView` | For the 3D skybox view, before the main view, which keeps it as its background. |
@@ -174,6 +175,7 @@ Main console variables:
 | `r_rendernext_rt_reflections` | 0 | Ray-traced mirror reflections (experimental). |
 | `r_rendernext_water_reflection` | 1 | Draw the water reflection with RenderNext. |
 | `r_rendernext_water_refraction` | 1 | Draw the water refraction seen from above the water with RenderNext. |
+| `r_rendernext_water_surface` | 1 | Draw the water surface seen from above with RenderNext, when it also draws the water reflection and refraction. |
 | `r_rendernext_3dsky` | 1 | Draw the 3D skybox with RenderNext. |
 | `r_water_occlusion` | 1 | Skip the water reflection while no water pixel is visible. |
 | `r_rendernext_hitch_ms` | 0 | Print the CPU sections of frames longer than this. |
@@ -188,8 +190,10 @@ Console commands:
 
 - `client.dll` is 32-bit, so the client's address space is limited to 4 GB. Large scene buffers
   live in GPU memory, but each level's CPU-side data must still fit.
-- Source draws particles, sprites, the translucent world, the water surface, the HUD and VGUI
-  with Direct3D 9, so the Direct3D 9 interop stays.
+- Source draws particles, sprites, the translucent world, the water seen from below, the HUD and
+  VGUI with Direct3D 9, so the Direct3D 9 interop stays.
+- Water on brush entities is left to Source. Water displacements and the water's `$basetexture`
+  are not drawn yet.
 - Model decals and the eye glint are not drawn yet.
 - The engine's own world rendering is skipped, not replaced inside `engine.dll`. Engine features
   outside the client's views keep Source's rendering.

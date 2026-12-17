@@ -67,7 +67,26 @@ struct MaterialData
     float rim_boost;
     float rim_mask;
     float envmap_fresnel;
+    // The Water shader (Material::WaterFlags).
+    float3 water_refract_tint;
+    float water_refract_amount;
+    float3 water_reflect_tint;
+    float water_reflect_amount;
+    float3 water_fog_color;
+    float water_fog_start;
+    float water_fog_end;
+    float water_reflect_blend;
+    float water_cheap_start;
+    float water_cheap_end;
+    float4 water_scroll;
+    uint water_flags;
 };
+static const uint WATER_REFRACT = 1u;
+static const uint WATER_REFLECT = 2u;
+static const uint WATER_CHEAP_BLEND = 16u;
+static const uint WATER_NO_FRESNEL = 32u;
+static const uint WATER_BLUR_REFRACT = 64u;
+static const uint WATER_MULTITEXTURE = 128u;
 
 float2 TransformMaterialUV(float2 uv, float4 rows[2])
 {

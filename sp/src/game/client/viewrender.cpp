@@ -560,6 +560,9 @@ protected:
 
 	void			DrawSetup( float waterHeight, int flags, float waterZAdjust, int iForceViewLeaf = -1 );
 	void			DrawExecute( float waterHeight, view_id_t viewID, float waterZAdjust );
+	// The main view's ISceneRenderer::WaterFlags_t: the water surface it draws seen from above,
+	// and the views it rendered for it.
+	virtual int		GetSceneRendererWaterFlags() const { return 0; }
 
 	virtual void	PushView( float waterHeight );
 	virtual void	PopView();
@@ -585,6 +588,11 @@ public:
 
 	void			Setup( const CViewSetup &view, int nClearFlags, bool bDrawSkybox, const VisibleFogVolumeInfo_t &fogInfo, const WaterRenderInfo_t& info, ViewCustomVisibility_t *pCustomVisibility = NULL );
 	void			Draw();
+	// Cheap water: the surface, without reflection or refraction views.
+	virtual int		GetSceneRendererWaterFlags() const
+	{
+		return ( m_DrawFlags & DF_RENDER_WATER ) && !m_fogInfo.m_bEyeInFogVolume ? ISceneRenderer::WATER_SURFACE : 0;
+	}
 
 private: 
 	VisibleFogVolumeInfo_t m_fogInfo;
@@ -650,6 +658,13 @@ public:
 
 	void Setup(  const CViewSetup &view, bool bDrawSkybox, const VisibleFogVolumeInfo_t &fogInfo, const WaterRenderInfo_t& waterInfo );
 	void			Draw();
+	virtual int		GetSceneRendererWaterFlags() const
+	{
+		if ( !( m_DrawFlags & DF_RENDER_WATER ) )
+			return 0;
+		return ISceneRenderer::WATER_SURFACE | ( m_waterInfo.m_bReflect ? ISceneRenderer::WATER_REFLECTION : 0 )
+			| ( m_waterInfo.m_bRefract ? ISceneRenderer::WATER_REFRACTION : 0 );
+	}
 
 	class CReflectionView : public CBaseWorldView
 	{
@@ -6223,15 +6238,16 @@ void CBaseWorldView::DrawExecute( float waterHeight, view_id_t viewID, float wat
 
 	ERenderDepthMode DepthMode = DEPTH_MODE_NORMAL;
 
-	if ( m_DrawFlags & DF_DRAW_ENTITITES )
+	// The scene renderer that drew this view's world and models, if any. Without DF_DRAW_ENTITITES
+	// it can draw only the water reflection, of the world alone.
+	ISceneRenderer *pSceneRenderer = NULL;
 	{
-		// The scene renderer that drew this view's world and models, if any.
-		ISceneRenderer *pSceneRenderer = NULL;
+		bool bEntities = ( m_DrawFlags & DF_DRAW_ENTITITES ) != 0;
 		ISceneRenderer *pInstalledRenderer = m_pMainView->GetSceneRenderer();
 		bool bReflection = viewID == VIEW_REFLECTION && ( m_DrawFlags & DF_RENDER_REFLECTION );
 		// CAboveWaterView::CRefractionView; the one below the water renders into the back buffer.
 		bool bRefraction = viewID == VIEW_REFRACTION && ( m_DrawFlags & DF_RENDER_REFRACTION );
-		if ( ( viewID == VIEW_MAIN || bReflection || bRefraction ) && pInstalledRenderer )
+		if ( ( bReflection || ( bEntities && ( viewID == VIEW_MAIN || bRefraction ) ) ) && pInstalledRenderer )
 		{
 			// Raw DX9 calls must see the active hardware view in Source's submission order.
 			CMatRenderContextPtr pHardwareContext( materials );
@@ -6247,7 +6263,8 @@ void CBaseWorldView::DrawExecute( float waterHeight, view_id_t viewID, float wat
 					float clipZ = -FLT_MAX;
 					if ( ( m_DrawFlags & DF_CLIP_Z ) && ( m_DrawFlags & DF_CLIP_BELOW ) && mat_clipz.GetBool() )
 						clipZ = waterHeight + ( ( m_DrawFlags & DF_FUDGE_UP ) ? 2.0f : -2.0f );
-					bDrawn = pInstalledRenderer->DrawReflectionView( *this, clipZ, fogMaxDensity, m_pRenderablesList );
+					bDrawn = pInstalledRenderer->DrawReflectionView( *this, clipZ, fogMaxDensity,
+						bEntities ? m_pRenderablesList : NULL );
 				}
 				else if ( bRefraction )
 				{
@@ -6278,7 +6295,8 @@ void CBaseWorldView::DrawExecute( float waterHeight, view_id_t viewID, float wat
 						}
 					}
 					bDrawn = pInstalledRenderer->DrawMainView( *this, fogMaxDensity, preserveBackground,
-						m_pMainView->DrawsViewModelsInScene(), m_pRenderablesList, pDetailLeaves, nDetailLeafCount );
+						m_pMainView->DrawsViewModelsInScene(), m_pRenderablesList, pDetailLeaves, nDetailLeafCount,
+						r_drawopaqueworld.GetBool() ? GetSceneRendererWaterFlags() : 0 );
 					if ( bDrawn )
 						m_pMainView->SetSceneRendererDrewMainView();
 				}
@@ -6286,14 +6304,34 @@ void CBaseWorldView::DrawExecute( float waterHeight, view_id_t viewID, float wat
 					pSceneRenderer = pInstalledRenderer;
 			}
 		}
+	}
+
+	if ( m_DrawFlags & DF_DRAW_ENTITITES )
+	{
 		if ( !pSceneRenderer )
 			DrawWorld( waterZAdjust );
 		else if ( (m_DrawFlags & DF_RENDER_WATER) && r_drawopaqueworld.GetBool() )
 		{
+			// A water surface the scene renderer drew is drawn again only for the query: its depth
+			// is already in place, and color writes are off.
 			CMatRenderContextPtr pQueryContext( materials );
-			g_SceneRendererWaterOcclusion.Begin( pQueryContext );
-			render->DrawWorldLists( m_pWorldRenderList, DRAWWORLDLISTS_DRAW_WATERSURFACE, waterZAdjust );
-			g_SceneRendererWaterOcclusion.End( pQueryContext );
+			bool bQueryOnly = viewID == VIEW_MAIN && pSceneRenderer->DrawsWaterSurface();
+			if ( !bQueryOnly || r_water_occlusion.GetBool() )
+			{
+				if ( bQueryOnly )
+				{
+					pQueryContext->OverrideColorWriteEnable( true, false );
+					pQueryContext->OverrideAlphaWriteEnable( true, false );
+				}
+				g_SceneRendererWaterOcclusion.Begin( pQueryContext );
+				render->DrawWorldLists( m_pWorldRenderList, DRAWWORLDLISTS_DRAW_WATERSURFACE, waterZAdjust );
+				g_SceneRendererWaterOcclusion.End( pQueryContext );
+				if ( bQueryOnly )
+				{
+					pQueryContext->OverrideColorWriteEnable( false, true );
+					pQueryContext->OverrideAlphaWriteEnable( false, true );
+				}
+			}
 		}
 		DrawOpaqueRenderables( DepthMode, pSceneRenderer );
 
@@ -6308,7 +6346,7 @@ void CBaseWorldView::DrawExecute( float waterHeight, view_id_t viewID, float wat
 		DrawTranslucentRenderables( false, false, pSceneRenderer );
 		DrawNoZBufferTranslucentRenderables();
 	}
-	else
+	else if ( !pSceneRenderer )
 	{
 		DrawWorld( waterZAdjust );
 

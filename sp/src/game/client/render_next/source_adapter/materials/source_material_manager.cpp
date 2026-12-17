@@ -10,6 +10,7 @@
 #include "texture_group_names.h"
 
 #include <algorithm>
+#include <cstring>
 
 extern IMaterialSystem* materials;
 
@@ -122,6 +123,76 @@ void ReadMaterialTint(IMaterial* material, char const* name, float (&tint)[3])
         value->GetVecValue(tint, 3);
 }
 
+// Water, Water_DX90 and the HDR one, Water_DX9_HDR, with or without Mapbase's SDK_ prefix.
+bool IsWaterShader(char const* shader)
+{
+    if (!shader)
+        return false;
+    if (!Q_strnicmp(shader, "SDK_", 4))
+        shader += 4;
+    return !Q_stricmp(shader, "Water") || !Q_stricmp(shader, "Water_DX90") || !Q_stricmp(shader, "Water_DX9_HDR");
+}
+
+// water.cpp SHADER_DRAW: which of its passes the material draws, and their parameters.
+void ResolveWaterProperties(IMaterial* material, Material& out_material)
+{
+    auto is_texture = [&](char const* name)
+    {
+        IMaterialVar* var = DefinedMaterialVar(material, name);
+        return var && var->IsTexture();
+    };
+    auto float_value = [&](char const* name, float fallback)
+    {
+        IMaterialVar* var = DefinedMaterialVar(material, name);
+        return var ? var->GetFloatValue() : fallback;
+    };
+    auto int_value = [&](char const* name)
+    {
+        IMaterialVar* var = DefinedMaterialVar(material, name);
+        return var ? var->GetIntValue() : 0;
+    };
+    static ConVarRef r_waterforceexpensive("r_waterforceexpensive", true);
+    bool const force_cheap = int_value("$forcecheap") != 0;
+    bool const force_expensive = !force_cheap
+        && ((r_waterforceexpensive.IsValid() && r_waterforceexpensive.GetBool()) || int_value("$forceexpensive") != 0);
+    bool const refract = is_texture("$refracttexture");
+    bool const reflect = force_expensive && is_texture("$reflecttexture");
+    uint32_t flags = 0;
+    if (refract)
+        flags |= Material::kWaterRefract;
+    if (reflect)
+        flags |= Material::kWaterReflect;
+    if (!force_cheap && (reflect || refract))
+        flags |= Material::kWaterExpensive;
+    if (!reflect && is_texture("$envmap") && !material->GetMaterialVarFlag(MATERIAL_VAR_DECAL))
+        flags |= Material::kWaterCheap | (force_cheap ? 0u : uint32_t(Material::kWaterCheapBlend));
+    if (int_value("$nofresnel"))
+        flags |= Material::kWaterNoFresnel;
+    if (int_value("$blurrefract"))
+        flags |= Material::kWaterBlurRefract;
+    float scroll[4] = {};
+    if (IMaterialVar* var = DefinedMaterialVar(material, "$scroll1"))
+        var->GetVecValue(scroll, 2);
+    if (IMaterialVar* var = DefinedMaterialVar(material, "$scroll2"))
+        var->GetVecValue(scroll + 2, 2);
+    if (fabsf(scroll[0]) > 0.0f)
+        flags |= Material::kWaterMultitexture;
+    for (int i = 0; i < 4; ++i)
+        out_material.water_scroll[i] = scroll[i];
+    out_material.water_flags = flags;
+    ReadMaterialTint(material, "$refracttint", out_material.water_refract_tint);
+    ReadMaterialTint(material, "$reflecttint", out_material.water_reflect_tint);
+    ReadMaterialTint(material, "$fogcolor", out_material.water_fog_color);
+    out_material.water_refract_amount = float_value("$refractamount", 0.0f);
+    out_material.water_reflect_amount = float_value("$reflectamount", 0.8f);
+    out_material.water_fog_start = float_value("$fogstart", 0.0f);
+    out_material.water_fog_end = float_value("$fogend", 0.0f);
+    out_material.water_reflect_blend = float_value("$reflectblendfactor", 1.0f);
+    out_material.water_cheap_start = float_value("$cheapwaterstartdistance", 500.0f);
+    out_material.water_cheap_end = float_value("$cheapwaterenddistance", 1000.0f);
+    ReadTextureTransform(material, "$bumptransform", out_material.bump_transform);
+}
+
 void ResolveMaterialAlphaTestState(IMaterial* material, Material& out_material)
 {
     if (!material)
@@ -150,8 +221,7 @@ void ResolveMaterialProperties(IMaterial* material, Material& out_material)
     char const* shader = material->GetShaderName();
     // VertexLitGeneric/UnlitGeneric (and the Phong skin path) share one dx9 helper.
     bool const vertex_lit = shader && (Q_stristr(shader, "VertexLitGeneric") || Q_stristr(shader, "UnlitGeneric"));
-    if (shader && (!Q_stricmp(shader, "Water") || !Q_stricmp(shader, "SDK_Water")
-        || !Q_stricmp(shader, "Water_DX90") || !Q_stricmp(shader, "SDK_Water_DX90")))
+    if (IsWaterShader(shader))
         out_material.flags |= Material::kWater;
     if (shader && (!Q_stricmp(shader, "UnlitGeneric") || !Q_stricmp(shader, "SDK_UnlitGeneric")))
         out_material.flags |= Material::kUnlit;
@@ -420,6 +490,7 @@ void SourceMaterialManager::Reset()
 {
     material_ids_by_name_.clear();
     animated_layers_.clear();
+    water_materials_.clear();
 }
 
 // Source's AnimatedTexture proxy advances material frame variables on bind.
@@ -452,6 +523,24 @@ void SourceMaterialManager::UpdateAnimatedTextures(gpu::DevicePtr const& device,
         {
             scene.materials.Data()[layer.material_id].*layer.field = texture;
             scene.materials.MarkDirtyRange(layer.material_id, 1);
+        }
+    }
+    // The Water shader's $bumptransform, which its TextureScroll proxy moves.
+    for (WaterMaterial const& water : water_materials_)
+    {
+        IMaterial* material = FindNamedMaterial(water.material_name.c_str());
+        if (!material)
+            continue;
+        if (material->HasProxy())
+            material->CallBindProxy(nullptr);
+        Material& target = scene.materials.Data()[water.material_id];
+        float rows[2][4];
+        std::memcpy(rows, target.bump_transform, sizeof(rows));
+        ReadTextureTransform(material, "$bumptransform", rows);
+        if (std::memcmp(rows, target.bump_transform, sizeof(rows)) != 0)
+        {
+            std::memcpy(target.bump_transform, rows, sizeof(rows));
+            scene.materials.MarkDirtyRange(water.material_id, 1);
         }
     }
 }
@@ -551,7 +640,16 @@ uint32_t SourceMaterialManager::LoadMaterial(gpu::DevicePtr const& device, gpu::
         material.flags |= Material::kEyes;
         material.detail_texture_id = load_texture("$iris", Usage::kSrgb, "$irisframe", &Material::detail_texture_id);
     }
-    material.bump_texture_id = load_texture("$bumpmap", Usage::kRaw, "$bumpframe", &Material::bump_texture_id);
+    // The Water shader binds $normalmap at $bumpframe; its $bumpmap is the DX8 du/dv map.
+    bool const water = (material.flags & Material::kWater) != 0;
+    if (water)
+    {
+        ResolveWaterProperties(source_material, material);
+        material.bump_texture_id = load_texture("$normalmap", Usage::kRaw, "$bumpframe", &Material::bump_texture_id);
+        water_materials_.push_back({scene.materials.Size(), material_name});
+    }
+    else
+        material.bump_texture_id = load_texture("$bumpmap", Usage::kRaw, "$bumpframe", &Material::bump_texture_id);
     material.bump2_texture_id = load_texture("$bumpmap2", Usage::kRaw, "$bumpframe2", &Material::bump2_texture_id);
     material.blend_mask_id = load_texture("$blendmodulatetexture");
     // Only VertexLitGeneric has $selfillummask, and only together with $selfillum.

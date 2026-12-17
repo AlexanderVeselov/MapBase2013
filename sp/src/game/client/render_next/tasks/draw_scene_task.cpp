@@ -58,6 +58,16 @@ void DrawSceneTask::Initialize(gpu::DevicePtr const& device, gpu::BufferPtr cons
         detail_descriptor_set_ = pipelines_[0].detail->CreateDescriptorSet();
         detail_descriptor_set_->SetSkipMissingBindings(true);
     }
+    for (int i = 0; i < 2; ++i)
+    {
+        water_descriptor_sets_[i].reset();
+        gpu::GraphicsPipelinePtr const& water = i == 0 ? pipelines_[0].water : pipelines_[0].water_cheap;
+        if (water)
+        {
+            water_descriptor_sets_[i] = water->CreateDescriptorSet();
+            water_descriptor_sets_[i]->SetSkipMissingBindings(true);
+        }
+    }
     depth_descriptor_set_.reset();
     if (pipelines_[0].depth)
     {
@@ -150,6 +160,30 @@ void DrawSceneTask::CreatePipelines(bool hdr)
         detail_blend.dst_color_blend_factor = gpu::BlendFactor::kOneMinusSrcAlpha;
         detail_blend.color_write_mask = gpu::kColorWriteR | gpu::kColorWriteG | gpu::kColorWriteB | gpu::kColorWriteA;
         pipelines.detail = device_->CreateGraphicsPipeline(detail_desc);
+
+        // water.cpp: the refraction and reflection pass is opaque and writes depth and the
+        // velocity; the envmap pass (DrawCheapWater) blends over it at the same depth.
+        gpu::GraphicsPipelineDesc water_desc;
+        water_desc.vs_filename = "render_scene.vs";
+        water_desc.ps_filename = "render_water.ps";
+        water_desc.cull_mode = gpu::CullMode::kBack;
+        water_desc.color_attachment_formats = pipeline_desc.color_attachment_formats;
+        water_desc.depth_enabled = true;
+        water_desc.depth_write_enabled = true;
+        water_desc.depth_func = gpu::DepthFunc::kLessEqual;
+        water_desc.depth_attachment_format = pipeline_desc.depth_attachment_format;
+        pipelines.water = device_->CreateGraphicsPipeline(water_desc);
+        water_desc.ps_filename = "render_water_cheap.ps";
+        water_desc.color_blend_attachments.resize(2);
+        water_desc.color_blend_attachments[1].color_write_mask = gpu::kColorWriteNone;
+        pipelines.water_cheap_opaque = device_->CreateGraphicsPipeline(water_desc);
+        water_desc.depth_write_enabled = false;
+        auto& water_blend = water_desc.color_blend_attachments[0];
+        water_blend.blend_enabled = true;
+        water_blend.src_color_blend_factor = gpu::BlendFactor::kSrcAlpha;
+        water_blend.dst_color_blend_factor = gpu::BlendFactor::kOneMinusSrcAlpha;
+        water_blend.color_write_mask = gpu::kColorWriteR | gpu::kColorWriteG | gpu::kColorWriteB;
+        pipelines.water_cheap = device_->CreateGraphicsPipeline(water_desc);
     }
 }
 
@@ -210,6 +244,7 @@ void DrawSceneTask::UpdateSceneBindings(gpu::BufferPtr const& camera_buffer, Ren
         // Only the opaque pass reads the ray traced sun visibility; until it exists, bind any texture.
         bound_sun_visibility_ = nullptr;
         bound_reflection_ = nullptr;
+
         if (pass_type_ == PassType::kOpaque)
         {
             gpu::ImagePtr const& placeholder = scene.fallback_lightmap_texture;
@@ -229,6 +264,19 @@ void DrawSceneTask::UpdateSceneBindings(gpu::BufferPtr const& camera_buffer, Ren
     {
         bind(*detail_descriptor_set_);
         bound_detail_buffer_ = nullptr;
+    }
+    for (int i = 0; i < 2; ++i)
+    {
+        bound_water_ids_[i] = nullptr;
+        bound_water_images_[i][0] = bound_water_images_[i][1] = nullptr;
+        if (!water_descriptor_sets_[i])
+            continue;
+        bind(*water_descriptor_sets_[i]);
+        if (scene.fallback_lightmap_texture)
+        {
+            water_descriptor_sets_[i]->BindImage(*scene.fallback_lightmap_texture, 7, 3);
+            water_descriptor_sets_[i]->BindImage(*scene.fallback_lightmap_texture, 8, 3);
+        }
     }
 }
 
@@ -280,6 +328,29 @@ void DrawSceneTask::Execute(RenderTaskContext& context)
         descriptor_set_->BindImage(*context.rt_reflection, 3, 3);
         bound_reflection_ = context.rt_reflection.get();
     }
+    bool const draw_water = pass_type_ == PassType::kTranslucent && context.draw_water && !context.secondary_view
+        && pipelines.water;
+    if (draw_water)
+    {
+        // The 8-bit targets hold sRGB, which Source's water samplers decode; the HDR ones are linear.
+        gpu::ImagePtr const* images[2] = {&context.water_reflection, &context.water_refraction};
+        for (int i = 0; i < 2; ++i)
+        {
+            gpu::ImagePtr const& image = *images[i];
+            if (!image)
+                continue;
+            TransitionRenderImage(context.backend, image, gpu::ImageLayout::kShaderRead);
+            gpu::ImageView view;
+            view.srgb = image->GetFormat() == gpu::ImageFormat::kBGRA8_UNorm;
+            for (int set = 0; set < 2; ++set)
+            {
+                if (!water_descriptor_sets_[set] || bound_water_images_[set][i] == image.get())
+                    continue;
+                water_descriptor_sets_[set]->BindImage(*image, view, 7 + i, 3);
+                bound_water_images_[set][i] = image.get();
+            }
+        }
+    }
     if (pass_type_ == PassType::kOpaque)
     {
         TransitionRenderImage(context.backend, context.backend_resources.scene_color_texture, gpu::ImageLayout::kRenderTarget);
@@ -311,14 +382,16 @@ void DrawSceneTask::Execute(RenderTaskContext& context)
     }
 
     auto& commands = *context.backend.cmd_buffer;
-    enum Variant : uint32_t { kPlain, kNoCull, kAdditive, kAdditiveNoCull, kDecal, kDecalAdditive, kDecalModulate };
+    enum Variant : uint32_t { kPlain, kNoCull, kAdditive, kAdditiveNoCull, kDecal, kDecalAdditive, kDecalModulate,
+        kWater, kWaterCheap, kWaterCheapOpaque };
     gpu::GraphicsPipelinePtr const* const variant_pipelines[] = {&pipelines.pipeline, &pipelines.nocull,
         &pipelines.additive, &pipelines.additive_nocull, &pipelines.decal, &pipelines.decal_additive,
-        &pipelines.decal_modulate};
+        &pipelines.decal_modulate, &pipelines.water, &pipelines.water_cheap, &pipelines.water_cheap_opaque};
 
     struct TransparentDraw { uint32_t index; float depth; bool view_model; };
     std::vector<TransparentDraw> transparent_draws;
     std::vector<uint32_t> decal_draws;
+    std::vector<uint32_t> water_draws;
     draws_.Clear();
     auto visit = [&](uint32_t instance_index)
     {
@@ -333,6 +406,12 @@ void DrawSceneTask::Execute(RenderTaskContext& context)
         {
             if (pass_type_ == PassType::kTranslucent)
                 decal_draws.push_back(instance_index);
+            return;
+        }
+        if (instance.is_visible == RenderInstance::kWater)
+        {
+            if (draw_water)
+                water_draws.push_back(instance_index);
             return;
         }
 
@@ -385,6 +464,21 @@ void DrawSceneTask::Execute(RenderTaskContext& context)
         draws_.Add(index, instance, (material.flags & Material::kDecalModulate) ? kDecalModulate
             : material.blend == Material::kAdditive ? kDecalAdditive : kDecal);
     }
+    // Source draws the water surface after the opaque world, before the entities' translucents;
+    // each surface's envmap pass follows its refraction and reflection pass.
+    for (uint32_t index : water_draws)
+    {
+        RenderInstance const& instance = context.scene.instances[index];
+        if (context.scene.materials[instance.material_index].water_flags & Material::kWaterExpensive)
+            draws_.Add(index, instance, kWater);
+    }
+    for (uint32_t index : water_draws)
+    {
+        RenderInstance const& instance = context.scene.instances[index];
+        uint32_t const flags = context.scene.materials[instance.material_index].water_flags;
+        if (flags & Material::kWaterCheap)
+            draws_.Add(index, instance, (flags & Material::kWaterCheapBlend) ? kWaterCheap : kWaterCheapOpaque);
+    }
     uint32_t const decal_draw_end = draws_.DrawCount();
 
     // CViewRender::DrawViewModels draws the view models after all of the scene's translucents.
@@ -408,6 +502,9 @@ void DrawSceneTask::Execute(RenderTaskContext& context)
 
     draws_.Sync(context.backend.device, commands, context.settings.indirect_draws);
     draws_.Bind(*descriptor_set_, bound_ids_);
+    for (int i = 0; i < 2; ++i)
+        if (water_descriptor_sets_[i])
+            draws_.Bind(*water_descriptor_sets_[i], bound_water_ids_[i]);
     commands.SetVertexBuffer(vertex_buffer, sizeof(Vertex));
     commands.SetIndexBuffer(index_buffer);
     if (pass_type_ == PassType::kOpaque && pipelines.depth && depth_descriptor_set_)
@@ -451,9 +548,11 @@ void DrawSceneTask::Execute(RenderTaskContext& context)
             srgb_color = wants_srgb;
         }
         auto const& pipeline = *variant_pipelines[variant];
+        gpu::DescriptorSetPtr const& set = variant == kWater ? water_descriptor_sets_[0]
+            : variant == kWaterCheap || variant == kWaterCheapOpaque ? water_descriptor_sets_[1] : descriptor_set_;
         commands.BindPipeline(pipeline);
-        commands.BindDescriptorSet(descriptor_set_);
-        draws_.RecordRange(context.backend, pipeline, descriptor_set_, first, end);
+        commands.BindDescriptorSet(set);
+        draws_.RecordRange(context.backend, pipeline, set, first, end);
         first = end;
     }
     draw_details();

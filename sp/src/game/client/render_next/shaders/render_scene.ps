@@ -10,8 +10,10 @@ PSOutput main(PSInput input)
 {
     PSOutput output;
     output.color = ShadeSurface(input, false, true);
-    // Opaque fragments that survived the alpha test cover the entire background.
-    output.color.a = 1.0f;
+    // Opaque fragments that survived the alpha test cover the entire background. Under the water
+    // refraction's height fog the alpha holds the depth of the water instead (ShadeSurface).
+    if (g_fog_mode != 2)
+        output.color.a = 1.0f;
     float2 curr_ndc = input.curr_clip_position.xy / max(abs(input.curr_clip_position.w), 1e-6f);
     float2 prev_ndc = input.prev_clip_position.xy / max(abs(input.prev_clip_position.w), 1e-6f);
     float2 curr_uv = float2(curr_ndc.x, -curr_ndc.y) * 0.5f + 0.5f;

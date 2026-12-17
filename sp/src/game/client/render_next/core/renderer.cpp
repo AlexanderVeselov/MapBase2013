@@ -447,7 +447,9 @@ void Renderer::PrepareFrame(ViewDesc const& view, FrameInputs const& inputs, Ren
         VMatrix view_model_view_projection;
         VMatrix previous_view_model_view_projection;
         float clip_sign;
-        float padding[3];
+        float water_reflect_scale;
+        float water_overbright;
+        float time;
     };
     static_assert(sizeof(CameraFrameData) == 512 && sizeof(CameraFrameData) <= 512, "CameraCB layout and render_backend.cpp camera_size");
 
@@ -508,6 +510,11 @@ void Renderer::PrepareFrame(ViewDesc const& view, FrameInputs const& inputs, Ren
     if (debug_view_ == 10 && !secondary) camera_frame_data.local_flags |= 65536u;
     camera_frame_data.clip_z = view.clip_z;
     camera_frame_data.clip_sign = view.clip_sign;
+    // water.cpp: with integer HDR the reflection target is rendered at 1/4 and the tint undoes it.
+    // The HDR path keeps the reflection at full exposure (view_output_scale_ scales only its output).
+    camera_frame_data.water_reflect_scale = hdr_ ? 1.0f : view.water_overbright;
+    camera_frame_data.water_overbright = view.water_overbright;
+    camera_frame_data.time = inputs.time;
     view_clear_to_fog_ = view.clear_to_fog;
     for (int i = 0; i < 3; ++i)
         view_fog_color_[i] = view.fog_color[i];
@@ -604,6 +611,9 @@ void Renderer::DrawScene(bool preserve_background, FrameInputs const& inputs, Re
     task_context.frame_time = inputs.frame_time;
     if (!secondary)
     {
+        task_context.draw_water = inputs.draw_water;
+        task_context.water_reflection = reflection_resources_.scene_color_texture;
+        task_context.water_refraction = refraction_resources_.scene_color_texture;
         task_context.detail_quads = inputs.detail_quads;
         task_context.detail_quad_count = inputs.detail_quad_count;
         task_context.detail_material = inputs.detail_material;

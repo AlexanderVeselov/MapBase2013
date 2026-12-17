@@ -89,6 +89,9 @@ struct RenderInstance
     // View models: drawn in the main view only, with the view model projection in front of the
     // scene. They cast no shadows and are not traced.
     static constexpr uint32_t kViewModel = 5;
+    // Water surfaces (the Water shader): drawn in the main view after the opaque scene with the
+    // water reflection and refraction views. They cast no shadows and are not traced.
+    static constexpr uint32_t kWater = 6;
     static constexpr uint32_t kInvalidAmbientCubeOffset = UINT32_MAX;
     static constexpr uint32_t kInvalidBoneOffset = UINT32_MAX;
     static constexpr uint32_t kNoEyeball = UINT32_MAX;

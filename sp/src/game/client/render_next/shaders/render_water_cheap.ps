@@ -1,0 +1,58 @@
+// water.cpp DrawCheapWater: WaterCheap_ps2x.fxc. With bBlend (no $forcecheap) it fades the envmap
+// in by Fresnel and distance over the refraction pass, and out on the shore where the refraction
+// shows no water depth; with $forcecheap it is opaque over the water's fog color.
+#include "render_water.hlsli"
+
+float4 main(PSInput input) : SV_TARGET0
+{
+    MaterialData material = g_scene_materials[input.material_index];
+    bool const blend = (material.water_flags & WATER_CHEAP_BLEND) != 0;
+
+    float3 normal = WaterNormal(material, input.texcoord).xyz;
+    float3 s, t, n;
+    WaterTangentFrame(input, s, t, n);
+    float3 world_normal = normal.x * s + normal.y * t + normal.z * n;
+
+    float3 to_eye = g_camera_origin - input.world_position;
+    float distance = length(to_eye);
+    float3 eye = to_eye / max(distance, 1e-6f);
+
+    // CalcReflectionVectorUnnormalized.
+    float3 direction = 2.0f * world_normal * dot(world_normal, eye) - eye * dot(world_normal, world_normal);
+    uint const cubemap = input.local_cubemap != 0 ? input.local_cubemap : material.envmap_id;
+    float3 specular = SampleReflection(cubemap, direction) * material.water_reflect_tint;
+
+    float fresnel;
+    if ((material.water_flags & WATER_NO_FRESNEL) == 0)
+    {
+        float d = 1.0f - max(0.0f, dot(eye, world_normal));
+        fresnel = d * d * d * d * d;
+    }
+    else
+    {
+        fresnel = material.water_reflect_blend;
+    }
+
+    float alpha;
+    if (blend)
+    {
+        float span = max(material.water_cheap_end - material.water_cheap_start, 1e-6f);
+        float reflect_amount = saturate((distance - material.water_cheap_start) / span);
+        alpha = saturate(fresnel + reflect_amount);
+        [branch] if ((material.water_flags & WATER_REFRACT) != 0)
+        {
+            float4 clip = input.curr_clip_position;
+            float2 refract_uv = (float2(clip.x, -clip.y) + clip.w) * 0.5f / clip.w;
+            float fog_depth = g_water_refraction.Sample(g_lightmap_sampler, refract_uv).a;
+            alpha *= saturate((fog_depth - 0.05f) * 20.0f);
+        }
+    }
+    else
+    {
+        alpha = 1.0f;
+        specular = lerp(WaterGammaToLinear(material.water_fog_color), specular, fresnel);
+    }
+
+    float3 color = WaterApplyFog(specular * g_linear_tone_scale, material, input.world_position);
+    return float4(color, alpha);
+}

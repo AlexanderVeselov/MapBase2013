@@ -282,7 +282,7 @@ bool CastsLocalShadow(RenderScene const& scene, uint32_t index)
     RenderInstance const& instance = scene.instances[index];
     if (!scene.InActiveWorld(index) || instance.index_count == 0 || instance.is_visible == RenderInstance::kHidden
         || instance.is_visible == RenderInstance::kColorOnly || instance.is_visible == RenderInstance::kDecal
-        || instance.is_visible == RenderInstance::kViewModel)
+        || instance.is_visible == RenderInstance::kViewModel || instance.is_visible == RenderInstance::kWater)
         return false;
     return instance.material_index >= scene.materials.Size()
         || scene.materials[instance.material_index].blend == Material::kOpaque;
@@ -901,7 +901,7 @@ void RenderShadowmapsTask::Execute(RenderTaskContext& context)
             RenderInstance const& instance = scene.instances[instance_index];
             if (!scene.InActiveWorld(instance_index) || instance.index_count == 0 || instance.is_visible == RenderInstance::kHidden
                 || instance.is_visible == RenderInstance::kColorOnly || instance.is_visible == RenderInstance::kDecal
-                || instance.is_visible == RenderInstance::kViewModel)
+                || instance.is_visible == RenderInstance::kViewModel || instance.is_visible == RenderInstance::kWater)
             {
                 return false;
             }

@@ -45,6 +45,9 @@ struct ViewDesc
     float clip_sign = 1.0f;
     // Pixels the view draws nothing in keep the fog color, which Source clears the refraction to.
     bool clear_to_fog = false;
+    // water.cpp's water overbright factor: 4 with integer HDR, where Source renders the
+    // reflection at 1/4, otherwise 1.
+    float water_overbright = 1.0f;
     // The host's fog: mode (0 none, 1 linear, 2 linear below fog_z), range, height and color, and the
     // highest density it reaches.
     uint32_t fog_mode = 0;
@@ -85,6 +88,11 @@ struct FrameInputs
 {
     uint32_t frame_index = 0;
     float frame_time = 0.0f;
+    // The host's current time in seconds, for the shaders' scrolling.
+    float time = 0.0f;
+    // The main view draws the water surfaces (RenderInstance::kWater) with the water reflection and
+    // refraction views this frame drew, or the latest ones.
+    bool draw_water = false;
     // LightmapAtlas::kStyleCount light style values; null for all 0.
     float const* light_styles = nullptr;
     // At most Renderer::kMaxDynamicLights.

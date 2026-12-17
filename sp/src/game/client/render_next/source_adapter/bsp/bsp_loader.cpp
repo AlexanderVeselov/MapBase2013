@@ -1382,8 +1382,10 @@ struct BspGeometryBuilder
         std::string material_name = material_name_ptr;
         uint32_t texture_index = GetTextureIndex(material_name, face_texdata);
         Material const& material = scene.materials[texture_index];
-        if ((tex.flags & SURF_WARP) || (material.flags & Material::kWater)
-            || (is_world && ((tex.flags & SURF_TRANS) || material.blend != Material::kOpaque)))
+        // The world's water surfaces are drawn as RenderInstance::kWater; brush entities keep theirs out.
+        bool const water = (material.flags & Material::kWater) != 0;
+        if (water ? !is_world || face.dispinfo != -1
+            : (tex.flags & SURF_WARP) || (is_world && ((tex.flags & SURF_TRANS) || material.blend != Material::kOpaque)))
         {
             return;
         }
@@ -1474,6 +1476,11 @@ struct BspGeometryBuilder
                 world = FaceWorld(face);
             }
             scene.SetInstanceWorld(id, world);
+            if (scene.materials[material_index].flags & Material::kWater)
+            {
+                scene.instances.Data()[id].is_visible = RenderInstance::kWater;
+                return;
+            }
             // VBSP gives $translucent brushes window contents, which VRAD lets light through
             // (MASK_OPAQUE): they stay out of the depth batch like alpha-tested faces.
             if (scene.materials[material_index].alpha_test || scene.materials[material_index].blend != Material::kOpaque)

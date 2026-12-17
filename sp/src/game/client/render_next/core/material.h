@@ -65,5 +65,31 @@ struct Material
     float rim_boost = 1.0f;
     float rim_mask = 0.0f; // weight of $phongexponenttexture's alpha as the rim mask
     float envmap_fresnel = 0.0f; // skin $envmapfresnel
+
+    // The Water shader (water.cpp). bump_texture_id and bump_transform hold $normalmap and
+    // $bumptransform, envmap_id $envmap. Tints and the fog color stay in gamma space as authored.
+    enum WaterFlags : uint32_t
+    {
+        kWaterRefract = 1,       // $refracttexture: the refraction pass samples it
+        kWaterReflect = 2,       // $reflecttexture with $forceexpensive
+        kWaterExpensive = 4,     // DrawReflectionRefraction
+        kWaterCheap = 8,         // DrawCheapWater: the envmap pass
+        kWaterCheapBlend = 16,   // DrawCheapWater blends (no $forcecheap)
+        kWaterNoFresnel = 32,    // $nofresnel
+        kWaterBlurRefract = 64,  // $blurrefract
+        kWaterMultitexture = 128 // $scroll1: three normal map layers
+    };
+    float water_refract_tint[3] = {1.0f, 1.0f, 1.0f};
+    float water_refract_amount = 0.0f;
+    float water_reflect_tint[3] = {1.0f, 1.0f, 1.0f};
+    float water_reflect_amount = 0.8f;
+    float water_fog_color[3] = {};
+    float water_fog_start = 0.0f;
+    float water_fog_end = 0.0f;
+    float water_reflect_blend = 1.0f; // $reflectblendfactor
+    float water_cheap_start = 500.0f; // $cheapwaterstartdistance
+    float water_cheap_end = 1000.0f;  // $cheapwaterenddistance
+    float water_scroll[4] = {};       // $scroll1.xy, $scroll2.xy
+    uint32_t water_flags = 0;
 };
-static_assert(sizeof(Material) == 468, "Material must match HLSL MaterialData");
+static_assert(sizeof(Material) == 552, "Material must match HLSL MaterialData");

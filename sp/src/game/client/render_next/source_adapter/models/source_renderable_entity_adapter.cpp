@@ -386,7 +386,8 @@ void SourceRenderableEntityAdapter::UpdateRenderableEntities(RenderScene& scene,
         build_cache.grate_shadows = grate_shadows;
     }
 
-    if (!cl_entitylist || !modelinfo)
+    // Without a list the view draws the world alone (the water reflection without entities).
+    if (!renderables || !cl_entitylist || !modelinfo)
     {
         return;
     }

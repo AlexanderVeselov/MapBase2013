@@ -42,7 +42,8 @@ bool IsTraced(RenderScene const& scene, RenderInstance const& instance)
 {
     if (instance.index_count < 3 || instance.material_index >= scene.materials.Size())
         return false;
-    if (instance.is_visible == RenderInstance::kDecal || instance.is_visible == RenderInstance::kViewModel)
+    if (instance.is_visible == RenderInstance::kDecal || instance.is_visible == RenderInstance::kViewModel
+        || instance.is_visible == RenderInstance::kWater)
         return false;
     return scene.materials[instance.material_index].blend == Material::kOpaque;
 }
@@ -584,7 +585,7 @@ void RayTracingTask::DrawPrepass(RenderTaskContext& context)
         RenderInstance const& instance = scene.instances[index];
         if (!scene.InActiveWorld(index) || instance.index_count == 0 || instance.is_visible == RenderInstance::kHidden
             || instance.is_visible == RenderInstance::kShadowOnly || instance.is_visible == RenderInstance::kDecal
-            || instance.is_visible == RenderInstance::kViewModel)
+            || instance.is_visible == RenderInstance::kViewModel || instance.is_visible == RenderInstance::kWater)
             return;
         Material const& material = scene.materials[instance.material_index];
         if (material.blend != Material::kOpaque || instance.color[3] < 1.0f)

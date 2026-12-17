@@ -40,12 +40,26 @@ public:
 	// field of view and z range, as CViewRender::DrawViewModels. Source then draws
 	// only those it leaves to Source. It also draws the detail sprites of
 	// pDetailLeaves, the leaves Source would draw them in, which Source then skips
-	// in the main view. False leaves the view to Source.
+	// in the main view. nWaterFlags (WaterFlags_t): Source would draw the water
+	// surface, seen from above, with the reflection and refraction it drew this
+	// frame; DrawsWaterSurface then says whether the scene renderer drew it. False
+	// leaves the view to Source.
+	enum WaterFlags_t
+	{
+		WATER_SURFACE = 1,
+		WATER_REFLECTION = 2,
+		WATER_REFRACTION = 4,
+	};
 	virtual bool	DrawMainView( const CViewSetup &view, float flFogMaxDensity, bool bPreserveBackground,
 						bool bDrawViewModels, const CClientRenderablesList *pRenderables,
-						const unsigned short *pDetailLeaves, int nDetailLeafCount ) = 0;
+						const unsigned short *pDetailLeaves, int nDetailLeafCount, int nWaterFlags ) = 0;
+	// True when the last main view drew the water surface. Source then draws it only
+	// for its occlusion query, without writing color.
+	virtual bool	DrawsWaterSurface() const = 0;
 	// Draws the water reflection view. flClipZ: geometry below this height is
-	// clipped (-FLT_MAX: none). False leaves the view to Source.
+	// clipped (-FLT_MAX: none). pRenderables NULL: the world alone, without
+	// entities or props (water without $reflectentities). False leaves the view to
+	// Source.
 	virtual bool	DrawReflectionView( const CViewSetup &view, float flClipZ, float flFogMaxDensity,
 						const CClientRenderablesList *pRenderables ) = 0;
 	// Draws the water refraction view seen from above the water, with the water's

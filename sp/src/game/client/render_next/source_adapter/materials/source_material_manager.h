@@ -42,5 +42,11 @@ private:
         int frame;
     };
     std::vector<AnimatedLayer> animated_layers_;
+    struct WaterMaterial
+    {
+        uint32_t material_id;
+        std::string material_name;
+    };
+    std::vector<WaterMaterial> water_materials_;
     std::unordered_map<std::string, uint32_t> material_ids_by_name_;
 };

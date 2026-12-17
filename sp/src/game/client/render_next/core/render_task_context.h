@@ -59,6 +59,11 @@ struct RenderTaskContext
     // The host's frame number and the time since its previous frame in seconds.
     uint32_t frame_index = 0;
     float frame_time = 0.0f;
+    // The main view's water surfaces (FrameInputs::draw_water) and the scene colors of the water
+    // reflection and refraction views they read; null for one never drawn.
+    bool draw_water = false;
+    gpu::ImagePtr water_reflection;
+    gpu::ImagePtr water_refraction;
     // The view's detail sprites, back to front (FrameInputs).
     DetailQuad const* detail_quads = nullptr;
     uint32_t detail_quad_count = 0;

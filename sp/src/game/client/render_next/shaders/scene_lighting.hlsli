@@ -41,7 +41,12 @@ cbuffer CameraCB : register(b0)
     float4x4 g_view_model_view_projection;
     float4x4 g_prev_view_model_view_projection;
     float g_clip_sign;                 // 1: geometry below g_clip_z is clipped (water reflection), -1: above (refraction)
-    float3 g_camera_padding;
+    // The Water shader: its reflection tint scale (4 where the reflection holds Source's 1/4
+    // overbright) and the water overbright factor of BLURRY_REFRACT.
+    float g_water_reflect_scale;
+    float g_water_overbright;
+    float g_time;                      // the host's current time in seconds
+
 };
 
 uint LocalLightCount() { return g_local_flags & 65535u; }
