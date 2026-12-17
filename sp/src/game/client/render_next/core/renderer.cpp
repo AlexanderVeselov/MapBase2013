@@ -66,7 +66,7 @@ void Renderer::Initialize(TextureTable const& textures)
     render_graph_.AddTask(auto_exposure_task_);
     render_graph_.AddTask(copy_depth_task_);
 
-    for (RenderBackendResources* resources : {&reflection_resources_, &skybox_resources_})
+    for (RenderBackendResources* resources : {&reflection_resources_, &refraction_resources_, &skybox_resources_})
     {
         resources->camera_buffer = backend_resources_.camera_buffer;
         resources->camera_staging_buffer = backend_resources_.camera_staging_buffer;
@@ -89,6 +89,7 @@ void Renderer::Shutdown()
         backend_.device->WaitIdle();
     ClearSharedTargets(backend_resources_);
     ClearSharedTargets(reflection_resources_);
+    ClearSharedTargets(refraction_resources_);
     ClearSharedTargets(skybox_resources_);
 }
 
@@ -97,7 +98,7 @@ void Renderer::ReleaseLevelTargets()
     backend_resources_.scene_color_texture.reset();
     backend_resources_.velocity_texture.reset();
     backend_resources_.depth_texture.reset();
-    for (RenderBackendResources* resources : {&reflection_resources_, &skybox_resources_})
+    for (RenderBackendResources* resources : {&reflection_resources_, &refraction_resources_, &skybox_resources_})
     {
         resources->scene_color_texture.reset();
         resources->hdr_color_texture.reset();
@@ -275,6 +276,7 @@ RenderBackendResources& Renderer::Resources(ViewKind kind)
     switch (kind)
     {
     case ViewKind::kReflection: return reflection_resources_;
+    case ViewKind::kRefraction: return refraction_resources_;
     case ViewKind::kSkybox: return skybox_resources_;
     default: return backend_resources_;
     }
@@ -294,6 +296,7 @@ void Renderer::DrawSecondaryView(OutputTarget& output, ViewKind kind, ViewDesc c
     RenderSettings const& settings, WorldPartition::Id world)
 {
     bool const skybox = kind == ViewKind::kSkybox;
+    bool const refraction = kind == ViewKind::kRefraction;
     RenderBackendResources& resources = Resources(kind);
     UploadLightStyles(inputs.light_styles);
     UploadDynamicLights(inputs.dynamic_lights, inputs.dynamic_light_count);
@@ -301,13 +304,13 @@ void Renderer::DrawSecondaryView(OutputTarget& output, ViewKind kind, ViewDesc c
     bool const hdr = hdr_;
     if (skybox)
         hdr_ = false;
-    { frame_timing::Scope t(skybox ? "SkyPrepare" : "ReflPrepare"); PrepareFrame(view, inputs, settings, resources, true); }
+    { frame_timing::Scope t(skybox ? "SkyPrepare" : refraction ? "RefrPrepare" : "ReflPrepare"); PrepareFrame(view, inputs, settings, resources, true); }
     auto const previous_world = scene_.active_world;
     scene_.active_world = world;
     DrawScene(false, inputs, settings, resources, true);
     scene_.active_world = previous_world;
     hdr_ = hdr;
-    { frame_timing::Scope t(skybox ? "SkySubmit+wait" : "ReflSubmit+wait"); FinalizeFrame(output, false, inputs, resources, true); }
+    { frame_timing::Scope t(skybox ? "SkySubmit+wait" : refraction ? "RefrSubmit+wait" : "ReflSubmit+wait"); FinalizeFrame(output, false, inputs, resources, true); }
     ClearSharedTargets(resources);
 }
 
@@ -443,8 +446,10 @@ void Renderer::PrepareFrame(ViewDesc const& view, FrameInputs const& inputs, Ren
         float clip_z;
         VMatrix view_model_view_projection;
         VMatrix previous_view_model_view_projection;
+        float clip_sign;
+        float padding[3];
     };
-    static_assert(sizeof(CameraFrameData) == 496 && sizeof(CameraFrameData) <= 512, "CameraCB layout and render_backend.cpp camera_size");
+    static_assert(sizeof(CameraFrameData) == 512 && sizeof(CameraFrameData) <= 512, "CameraCB layout and render_backend.cpp camera_size");
 
     viewport_width_ = resources.color_texture->GetWidth();
     viewport_height_ = resources.color_texture->GetHeight();
@@ -502,6 +507,10 @@ void Renderer::PrepareFrame(ViewDesc const& view, FrameInputs const& inputs, Ren
     camera_frame_data.local_flags = scene_.local_atlas && !secondary ? scene_.lightmap_atlas.world_light_count : 0;
     if (debug_view_ == 10 && !secondary) camera_frame_data.local_flags |= 65536u;
     camera_frame_data.clip_z = view.clip_z;
+    camera_frame_data.clip_sign = view.clip_sign;
+    view_clear_to_fog_ = view.clear_to_fog;
+    for (int i = 0; i < 3; ++i)
+        view_fog_color_[i] = view.fog_color[i];
     VMatrix view_model;
     MatrixTranspose(view.view_model_projection, view_model);
     camera_frame_data.view_model_view_projection = view_model;
@@ -588,6 +597,9 @@ void Renderer::DrawScene(bool preserve_background, FrameInputs const& inputs, Re
     task_context.bloom_enabled = bloom_enabled_ && !secondary;
     task_context.bloom_amount = inputs.bloom_amount;
     task_context.output_scale = view_output_scale_;
+    task_context.clear_to_fog = secondary && view_clear_to_fog_;
+    for (int i = 0; i < 3; ++i)
+        task_context.fog_color[i] = view_fog_color_[i];
     task_context.frame_index = inputs.frame_index;
     task_context.frame_time = inputs.frame_time;
     if (!secondary)

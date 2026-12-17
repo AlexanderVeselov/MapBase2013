@@ -502,11 +502,12 @@ float3 EvaluateDirectionalPhong(float3 position, float3 plane_normal, float3 nor
     return specular;
 }
 
-float UnderwaterFraction(float eye_z, float surface_z, float water_z)
+// Source's height fog (common_ps_fxc.h CalcWaterFogAlpha): the depth below the water, not the
+// distance through it. water_z is the fog height, which CBaseWorldView::PushView raises by
+// DF_FUDGE_UP's 2 units.
+float WaterFogFactor(float surface_z, float water_z, float inv_range)
 {
-    float dz = abs(eye_z - surface_z);
-    return dz > 1e-5f ? saturate((water_z - min(eye_z, surface_z)) / dz)
-        : (surface_z < water_z ? 1.0f : 0.0f);
+    return saturate((water_z - surface_z - 2.0f) * inv_range);
 }
 
 // The 8-bit scene target stores sRGB; the HDR target stores linear, pre-exposed color.
@@ -519,11 +520,7 @@ float ComputeFogFactor(float3 world_position)
 {
     float inv_range = rcp(max(g_fog_end - g_fog_start, 1e-5f));
     if (g_fog_mode == 2)
-    {
-        float underwater = UnderwaterFraction(g_camera_origin.z, world_position.z, g_fog_z);
-        float z = dot(world_position - g_camera_origin, g_camera_forward) * g_fog_depth_scale + g_fog_depth_bias;
-        return saturate(underwater * z * inv_range);
-    }
+        return WaterFogFactor(world_position.z, g_fog_z, inv_range);
     // Source's BlendPixelFog squares only the density-limited range fog.
     // Source's shaders feed range fog the clip-space z (projPos.z), not the radial distance.
     float clip_z = dot(world_position - g_camera_origin, g_camera_forward) * g_fog_depth_scale + g_fog_depth_bias;
@@ -969,9 +966,15 @@ float4 ShadeSurface(PSInput input, bool translucent_pass, bool front_face)
     color *= g_linear_tone_scale;
     // Source draws the view models after DisableFog. With integer HDR, the shader API passes the fog
     // color in linear light scaled by the tone mapping scale, like the lighting.
-    if (g_fog_mode != 0 && (material.flags & MATERIAL_NO_FOG) == 0 && input.view_model == 0)
-        color = lerp(color, material.blend == 2 ? 0.0f : SrgbToLinear(g_fog_color) * g_linear_tone_scale, ComputeFogFactor(input.world_position));
+    bool const fogged = g_fog_mode != 0 && (material.flags & MATERIAL_NO_FOG) == 0 && input.view_model == 0;
+    float const fog = fogged ? ComputeFogFactor(input.world_position) : 0.0f;
+    if (fogged)
+        color = lerp(color, material.blend == 2 ? 0.0f : SrgbToLinear(g_fog_color) * g_linear_tone_scale, fog);
     float out_alpha = (material.flags & MATERIAL_OPAQUE_ALPHA) != 0 ? 1.0f : alpha * input.modulation.a;
+    // WRITEWATERFOGTODESTALPHA: under the height fog of the water refraction, fully opaque surfaces
+    // write their fog factor to alpha, which the water surface reads as the depth of the water.
+    if (g_fog_mode == 2 && !translucent_pass && material.blend == 0 && material.alpha_test == 0)
+        out_alpha = fog;
     // Blended passes render through the sRGB view so blending happens in linear space, as Source's
     // sRGB writes do on DX10-class hardware (CHardwareConfig::UsesSRGBCorrectBlending).
     // The HDR target stores linear color for every pass.

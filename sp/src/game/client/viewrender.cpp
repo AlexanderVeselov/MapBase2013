@@ -6229,7 +6229,9 @@ void CBaseWorldView::DrawExecute( float waterHeight, view_id_t viewID, float wat
 		ISceneRenderer *pSceneRenderer = NULL;
 		ISceneRenderer *pInstalledRenderer = m_pMainView->GetSceneRenderer();
 		bool bReflection = viewID == VIEW_REFLECTION && ( m_DrawFlags & DF_RENDER_REFLECTION );
-		if ( ( viewID == VIEW_MAIN || bReflection ) && pInstalledRenderer )
+		// CAboveWaterView::CRefractionView; the one below the water renders into the back buffer.
+		bool bRefraction = viewID == VIEW_REFRACTION && ( m_DrawFlags & DF_RENDER_REFRACTION );
+		if ( ( viewID == VIEW_MAIN || bReflection || bRefraction ) && pInstalledRenderer )
 		{
 			// Raw DX9 calls must see the active hardware view in Source's submission order.
 			CMatRenderContextPtr pHardwareContext( materials );
@@ -6246,6 +6248,14 @@ void CBaseWorldView::DrawExecute( float waterHeight, view_id_t viewID, float wat
 					if ( ( m_DrawFlags & DF_CLIP_Z ) && ( m_DrawFlags & DF_CLIP_BELOW ) && mat_clipz.GetBool() )
 						clipZ = waterHeight + ( ( m_DrawFlags & DF_FUDGE_UP ) ? 2.0f : -2.0f );
 					bDrawn = pInstalledRenderer->DrawReflectionView( *this, clipZ, fogMaxDensity, m_pRenderablesList );
+				}
+				else if ( bRefraction )
+				{
+					// The height clip of PushView: the refraction keeps what is below the water.
+					float clipZ = -FLT_MAX;
+					if ( ( m_DrawFlags & DF_CLIP_Z ) && !( m_DrawFlags & DF_CLIP_BELOW ) && mat_clipz.GetBool() )
+						clipZ = waterHeight + ( ( m_DrawFlags & DF_FUDGE_UP ) ? 2.0f : -2.0f );
+					bDrawn = pInstalledRenderer->DrawRefractionView( *this, clipZ, fogMaxDensity, m_pRenderablesList );
 				}
 				else
 				{

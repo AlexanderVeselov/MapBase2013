@@ -61,6 +61,21 @@ void SkyRenderTask::Execute(RenderTaskContext& context)
         context.backend.cmd_buffer->StorageBarrier(context.backend_resources.scene_color_texture);
         return;
     }
+    if (context.clear_to_fog)
+    {
+        // The 8-bit scene target stores sRGB, as Source's clear writes it. The HDR one stores linear,
+        // exposed color, as the surfaces' fog (SrgbToLinear(fog color) * the view's tone scale).
+        float color[3];
+        for (int i = 0; i < 3; ++i)
+        {
+            float const c = context.fog_color[i];
+            color[i] = !context.hdr ? c
+                : (c <= 0.04045f ? c / 12.92f : powf((c + 0.055f) / 1.055f, 2.4f)) * context.scene.sky_exposure;
+        }
+        TransitionRenderImage(context.backend, context.backend_resources.scene_color_texture, gpu::ImageLayout::kRenderTarget);
+        context.backend.cmd_buffer->ClearImage(context.backend_resources.scene_color_texture, color[0], color[1], color[2], 1.0f);
+        return;
+    }
     if (context.preserve_background || context.debug_view)
     {
         TransitionRenderImage(context.backend, context.backend_resources.scene_color_texture, gpu::ImageLayout::kRenderTarget);

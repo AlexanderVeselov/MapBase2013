@@ -34,6 +34,10 @@ struct RenderTaskContext
     bool secondary_view = false;
     // HDR: linear scale of the tone mapped color (Source renders the water reflection at 1/4).
     float output_scale = 1.0f;
+    // A secondary view that fills its background with the fog color (gamma space), as Source clears
+    // the water refraction, instead of drawing the sky.
+    bool clear_to_fog = false;
+    float fog_color[3] = {};
     // r_rendernext_hdr: scene color is linear RGBA16F and PostProcessTask writes the shared 8-bit target.
     bool hdr = false;
     // r_rendernext_autoexposure mode (0: Source measures the framebuffer) and the exposure the frame

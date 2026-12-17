@@ -48,6 +48,12 @@ public:
 	// clipped (-FLT_MAX: none). False leaves the view to Source.
 	virtual bool	DrawReflectionView( const CViewSetup &view, float flClipZ, float flFogMaxDensity,
 						const CClientRenderablesList *pRenderables ) = 0;
+	// Draws the water refraction view seen from above the water, with the water's
+	// fog volume set. flClipZ: geometry above this height is clipped (-FLT_MAX:
+	// none). Pixels it draws nothing in keep the fog color. False leaves the view
+	// to Source.
+	virtual bool	DrawRefractionView( const CViewSetup &view, float flClipZ, float flFogMaxDensity,
+						const CClientRenderablesList *pRenderables ) = 0;
 	// Draws the 3D skybox view, with the 2D sky behind it, in the world of the
 	// sky camera at vecSkyOrigin. view is CSkyboxView's, already scaled and moved
 	// to the sky camera, with the skybox fog set. False leaves the view to Source.

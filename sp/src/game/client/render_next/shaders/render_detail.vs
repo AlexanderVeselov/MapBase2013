@@ -80,7 +80,7 @@ VSOutput main(uint vertex_id : SV_VertexID)
     output.position = output.curr_clip_position;
     output.position.xy += g_jitter_ndc * output.position.w;
     output.world_position = position;
-    output.clip_distance = position.z - g_clip_z;
+    output.clip_distance = (position.z - g_clip_z) * g_clip_sign;
     float3 normal = cross(quad.height, quad.width);
     output.normal = normal * rsqrt(max(dot(normal, normal), 1e-12f));
     output.texcoord = uv;

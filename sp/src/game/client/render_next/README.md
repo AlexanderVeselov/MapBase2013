@@ -3,7 +3,7 @@
 RenderNext is a Direct3D 12 renderer for Source SDK 2013 single-player mods. It draws the
 world and its models in place of the engine: BSP geometry, displacements, static and dynamic
 props with facial flexes and eyes, the view model, detail sprites, decals, the 2D and 3D sky and
-the water reflection. On top of that it adds:
+the water reflection and refraction. On top of that it adds:
 
 - cascaded and ray-traced sun shadows;
 - per-pixel local lights with shadow maps;
@@ -127,7 +127,7 @@ to `ISceneRenderer`.
 | `iviewrender.h` | `SetSceneRenderer` / `GetSceneRenderer`. |
 | `viewrender.h` | `CViewRender::m_pSceneRenderer` and the accessors. `DrawOpaqueRenderables`, `DrawTranslucentRenderables` and `DrawTranslucentRenderablesNoWorld` take the scene renderer that drew the view, or `NULL`. |
 | `view.cpp` | `CViewRender::Init`, `LevelInit`, `LevelShutdown` and `Shutdown` call the scene renderer's. |
-| `viewrender.cpp`, `CBaseWorldView::DrawExecute` | For the main view and the water reflection, call `DrawMainView` / `DrawReflectionView` before `DrawWorld`. On `true`, skip `DrawWorld`, draw only the water surface, and pass the scene renderer to the renderable passes. |
+| `viewrender.cpp`, `CBaseWorldView::DrawExecute` | For the main view and the water reflection and refraction seen from above the water, call `DrawMainView` / `DrawReflectionView` / `DrawRefractionView` before `DrawWorld`. On `true`, skip `DrawWorld`, draw only the water surface, and pass the scene renderer to the renderable passes. |
 | `viewrender.cpp`, `CSkyboxView::DrawInternal` | For the main view's skybox (`SetForMainView`, not those of monitors or intros), when it draws the 2D sky, call `DrawSkyboxView` before `DrawWorld`. On `true`, skip `DrawWorld`, draw only the water surface, and pass the scene renderer to the renderable passes. |
 | `viewrender.cpp`, renderable helpers | Skip the renderables for which `DrawsRenderable` returns `true`. |
 | `viewrender.cpp`, `ViewDrawScene` and `CViewRender::DrawViewModels` | `ViewDrawScene` stores `ShouldDrawViewModel`, which the main view passes to `DrawMainView`. When it drew the main view, `DrawViewModels` drops the view models it drew from the lists and calls `C_BaseViewModel::FinishExternalDraw` for them. |
@@ -148,6 +148,7 @@ to `ISceneRenderer`.
 | `LevelShutdown` | Releases the level before the engine loads the next one. A 32-bit process cannot hold both. |
 | `DrawMainView` | Once per frame, in place of the engine's world draw, with the view models when Source would draw them. It also draws the detail sprites. `false` leaves the view to Source, for example while `r_rendernext 0`. |
 | `DrawReflectionView` | For the water reflection view, before the main view. |
+| `DrawRefractionView` | For the water refraction view seen from above the water, before the main view. |
 | `DrawSkyboxView` | For the 3D skybox view, before the main view, which keeps it as its background. |
 | `DrawsRenderable` | For each renderable of a view the scene renderer drew. |
 | `UpdateAutoExposure`, `DrawsBloom` | From Source's tone mapping and bloom. |
@@ -172,6 +173,7 @@ Main console variables:
 | `r_dynamic_shadows_local` | 1 | Per-pixel local lights with shadow maps (needs `r_dynamic_shadows`). |
 | `r_rendernext_rt_reflections` | 0 | Ray-traced mirror reflections (experimental). |
 | `r_rendernext_water_reflection` | 1 | Draw the water reflection with RenderNext. |
+| `r_rendernext_water_refraction` | 1 | Draw the water refraction seen from above the water with RenderNext. |
 | `r_rendernext_3dsky` | 1 | Draw the 3D skybox with RenderNext. |
 | `r_water_occlusion` | 1 | Skip the water reflection while no water pixel is visible. |
 | `r_rendernext_hitch_ms` | 0 | Print the CPU sections of frames longer than this. |

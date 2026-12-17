@@ -39,8 +39,12 @@ struct ViewDesc
     Vector up;
     float z_near = 1.0f;
     float z_far = 2.0f;
-    // Geometry below this height is clipped (the water reflection). -FLT_MAX: none.
+    // Source's height clip: with clip_sign 1, geometry below clip_z is clipped (the water reflection);
+    // with -1, geometry above it (the refraction). -FLT_MAX: none.
     float clip_z = -FLT_MAX;
+    float clip_sign = 1.0f;
+    // Pixels the view draws nothing in keep the fog color, which Source clears the refraction to.
+    bool clear_to_fog = false;
     // The host's fog: mode (0 none, 1 linear, 2 linear below fog_z), range, height and color, and the
     // highest density it reaches.
     uint32_t fog_mode = 0;
@@ -69,6 +73,8 @@ enum class ViewKind
     kMain,
     // The water reflection, before the main view.
     kReflection,
+    // The view below the water seen through it from above, before the main view.
+    kRefraction,
     // The 3D skybox, drawn before the main view into the target the main view then keeps as its
     // background.
     kSkybox,
@@ -195,6 +201,7 @@ private:
     RenderGraph render_graph_;
     // The secondary views' targets, sharing the camera buffers, and their graph.
     RenderBackendResources reflection_resources_;
+    RenderBackendResources refraction_resources_;
     RenderBackendResources skybox_resources_;
     RenderGraph secondary_graph_;
     SkyRenderTask sky_render_task_;
@@ -229,6 +236,9 @@ private:
     bool bloom_enabled_ = false;
     float frame_exposure_ = 1.0f;
     float view_output_scale_ = 1.0f;
+    // The secondary view's fill with the fog color (ViewDesc::clear_to_fog).
+    bool view_clear_to_fog_ = false;
+    float view_fog_color_[3] = {};
     int64_t debug_frame_ = -1;
     int64_t bloom_frame_ = -1;
     int64_t exposure_frame_ = -1;

@@ -165,7 +165,7 @@ VSOutput main(VSInput input, uint vertex_id : SV_VertexID, uint draw_instance : 
     // SkinPositionNormalAndTangentSpace leaves the tangent unnormalized.
     output.tangent = float4(world_tangent, input.tangent.w);
     output.world_position = world_position_xyz;
-    output.clip_distance = world_position_xyz.z - g_clip_z;
+    output.clip_distance = (world_position_xyz.z - g_clip_z) * g_clip_sign;
     output.texcoord = input.texcoord;
     output.material_index = instance_data.material_index;
     output.lightmap_index = instance_data.lightmap_index;

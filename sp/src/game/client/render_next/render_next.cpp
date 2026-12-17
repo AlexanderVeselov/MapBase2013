@@ -44,6 +44,8 @@ float GetSourceBloomAmount(); // viewpostprocess.cpp
 static ConVar r_rendernext_exposure_debug("r_rendernext_exposure_debug", "0", 0,
     "RenderNext auto exposure: 1 = show the metering on screen, 2 = also print it to the console once a second.",
     true, 0.0f, true, 2.0f);
+static ConVar r_rendernext_water_refraction("r_rendernext_water_refraction", "1", FCVAR_ARCHIVE,
+    "Render the water refraction view with RenderNext instead of Source's DX9 scene redraw.");
 static ConVar r_rendernext_water_reflection("r_rendernext_water_reflection", "1", FCVAR_ARCHIVE,
     "Render the water reflection view with RenderNext instead of Source's DX9 scene redraw.");
 static ConVar r_rendernext_3dsky("r_rendernext_3dsky", "1", FCVAR_ARCHIVE,
@@ -112,6 +114,8 @@ public:
         CClientRenderablesList const* renderables, unsigned short const* detail_leaves, int detail_leaf_count);
     bool RenderReflection(CViewSetup const& view_setup, float clip_z, float fog_max_density,
         CClientRenderablesList const* renderables);
+    bool RenderRefraction(CViewSetup const& view_setup, float clip_z, float fog_max_density,
+        CClientRenderablesList const* renderables);
     bool RenderSkybox(CViewSetup const& view_setup, Vector const& sky_origin, float fog_max_density,
         CClientRenderablesList const* renderables);
     ISceneRenderer::AutoExposure_t UpdateAutoExposure(float min_exposure, float max_exposure, float current_exposure,
@@ -134,7 +138,7 @@ public:
 private:
     // The view of view_setup in Source's current render context.
     ViewDesc MakeViewDesc(CViewSetup const& view_setup, float fog_max_density, float clip_z, bool preserve_background,
-        bool reflection) const;
+        ViewKind kind) const;
     // This frame's light styles, the dynamic lights of world and the flashlight.
     FrameInputs GatherFrameInputs(WorldPartition::Id world);
     void UpdateRenderableEntities(CClientRenderablesList const* renderables, bool view_models);
@@ -251,7 +255,7 @@ void SourceRenderNext::LoadLevel(char const* level_name)
 }
 
 ViewDesc SourceRenderNext::MakeViewDesc(CViewSetup const& view_setup, float fog_max_density, float clip_z,
-    bool preserve_background, bool reflection) const
+    bool preserve_background, ViewKind kind) const
 {
     ViewDesc view;
     // Source continues drawing into the shared depth buffer using this camera.
@@ -273,6 +277,10 @@ ViewDesc SourceRenderNext::MakeViewDesc(CViewSetup const& view_setup, float fog_
     render->GetMatricesForView(view_model_setup, &view_model_view, &view_model_projection, &view.view_model_projection,
         &view_model_pixels);
     view.clip_z = clip_z;
+    // CBaseWorldView::PushView: the reflection renders above its height, the refraction below it,
+    // on the background CAboveWaterView::CRefractionView clears to the water's fog color.
+    view.clip_sign = kind == ViewKind::kRefraction && clip_z != -FLT_MAX ? -1.0f : 1.0f;
+    view.clear_to_fog = kind == ViewKind::kRefraction;
 
     CMatRenderContextPtr render_context(materials);
     view.fog_mode = render_context->GetFogMode();
@@ -288,7 +296,7 @@ ViewDesc SourceRenderNext::MakeViewDesc(CViewSetup const& view_setup, float fog_
     view.exposure = integer_hdr ? render_context->GetToneMappingScaleLinear().x : 1.0f;
     // Source renders the water reflection at 1/4 of the exposure (SetLightmapScaleForWater in
     // viewrender.cpp). The render context still reports the unscaled value.
-    view.exposure_scale = reflection && integer_hdr ? 0.25f : 1.0f;
+    view.exposure_scale = kind == ViewKind::kReflection && integer_hdr ? 0.25f : 1.0f;
 
     static ConVarRef alpha_coverage("mat_alphacoverage", true);
     view.coverage_samples = alpha_coverage.IsValid() && alpha_coverage.GetBool()
@@ -360,7 +368,7 @@ bool SourceRenderNext::RenderView(CViewSetup const& view_setup, float fog_max_de
         }
         adapter_.detail_props_.UpdateMaterial(scene);
         { frame_timing::Scope t("Entities"); UpdateRenderableEntities(renderables, view_models); }
-        ViewDesc const view = MakeViewDesc(view_setup, fog_max_density, -FLT_MAX, preserve_background, false);
+        ViewDesc const view = MakeViewDesc(view_setup, fog_max_density, -FLT_MAX, preserve_background, ViewKind::kMain);
         FrameInputs inputs = GatherFrameInputs(scene.active_world);
         {
             frame_timing::Scope t("DetailProps");
@@ -396,6 +404,17 @@ bool SourceRenderNext::RenderReflection(CViewSetup const& view_setup, float clip
         renderables);
 }
 
+// Source's view below the water seen from above it (CAboveWaterView::CRefractionView), drawn before
+// the main view into the refraction render target it has bound, with the water's fog volume set.
+bool SourceRenderNext::RenderRefraction(CViewSetup const& view_setup, float clip_z, float fog_max_density,
+    CClientRenderablesList const* renderables)
+{
+    if (!r_rendernext_water_refraction.GetBool())
+        return false;
+    return RenderSecondaryView(ViewKind::kRefraction, view_setup, MainViewOrigin(), clip_z, fog_max_density,
+        renderables);
+}
+
 bool SourceRenderNext::RenderSkybox(CViewSetup const& view_setup, Vector const& sky_origin, float fog_max_density,
     CClientRenderablesList const* renderables)
 {
@@ -421,7 +440,8 @@ bool SourceRenderNext::RenderSecondaryView(ViewKind kind, CViewSetup const& view
     // Without its own world the skybox view would draw the whole level from the sky camera.
     if (skybox && !world)
         return false;
-    frame_timing::Scope frame_scope(skybox ? "Skybox" : "Reflection");
+    bool const refraction = kind == ViewKind::kRefraction;
+    frame_timing::Scope frame_scope(skybox ? "Skybox" : refraction ? "Refraction" : "Reflection");
     RenderScene& scene = renderer_.Scene();
     try
     {
@@ -432,16 +452,16 @@ bool SourceRenderNext::RenderSecondaryView(ViewKind kind, CViewSetup const& view
         if (skybox)
             inputs.flashlight = nullptr;
         scene.track_motion = false;
-        { frame_timing::Scope t(skybox ? "SkyEntities" : "ReflEntities"); UpdateRenderableEntities(renderables, false); }
+        { frame_timing::Scope t(skybox ? "SkyEntities" : refraction ? "RefrEntities" : "ReflEntities"); UpdateRenderableEntities(renderables, false); }
         scene.track_motion = true;
-        renderer_.DrawSecondaryView(output_, kind, MakeViewDesc(view_setup, fog_max_density, clip_z, false, !skybox),
+        renderer_.DrawSecondaryView(output_, kind, MakeViewDesc(view_setup, fog_max_density, clip_z, false, kind),
             inputs, settings_, world);
         return true;
     }
     catch (std::exception const& error)
     {
         scene.track_motion = true;
-        Warning("RenderNext %s failed, restoring Source rendering: %s\n", skybox ? "3D skybox" : "reflection",
+        Warning("RenderNext %s failed, restoring Source rendering: %s\n", skybox ? "3D skybox" : refraction ? "refraction" : "reflection",
             error.what());
         ready_ = false;
         renderer_.AbortView(kind);
@@ -590,6 +610,11 @@ public:
         CClientRenderablesList const* renderables) override
     {
         return renderer && renderer->RenderReflection(view, clip_z, fog_max_density, renderables);
+    }
+    bool DrawRefractionView(CViewSetup const& view, float clip_z, float fog_max_density,
+        CClientRenderablesList const* renderables) override
+    {
+        return renderer && renderer->RenderRefraction(view, clip_z, fog_max_density, renderables);
     }
     bool DrawSkyboxView(CViewSetup const& view, Vector const& sky_origin, float fog_max_density,
         CClientRenderablesList const* renderables) override
