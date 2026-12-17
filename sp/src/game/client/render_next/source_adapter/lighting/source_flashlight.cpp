@@ -2,6 +2,7 @@
 #include "source_flashlight.h"
 
 #include "materialsystem/imaterialsystem.h"
+#include "materialsystem/imaterialsystemhardwareconfig.h"
 #include "materialsystem/itexture.h"
 #include "mathlib/vmatrix.h"
 
@@ -48,9 +49,18 @@ Flashlight MakeSourceFlashlight(FlashlightState_t const& state)
     light.attenuation[0] = state.m_fConstantAtten;
     light.attenuation[1] = state.m_fLinearAtten;
     light.attenuation[2] = state.m_fQuadraticAtten;
+    // BaseVSShader.h SetFlashLightColorFromState: r_flashlightbrightness with HDR, 2 without,
+    // times 2.5 where blending is sRGB-correct.
+    static ConVarRef r_flashlightbrightness("r_flashlightbrightness");
+    float scale = r_flashlightbrightness.IsValid() ? r_flashlightbrightness.GetFloat() : 0.25f;
+    if (!g_pMaterialSystemHardwareConfig->GetHDREnabled())
+        scale = 2.0f;
+    if (g_pMaterialSystemHardwareConfig->UsesSRGBCorrectBlending())
+        scale *= 2.5f;
     for (int i = 0; i < 3; ++i)
-        light.color[i] = state.m_Color[i];
-    light.shadow_atten = state.m_flShadowAtten;
+        light.color[i] = state.m_Color[i] * scale;
+    // ShadowAttenFromState: a tenth where blending is sRGB-correct, which otherwise lightens the shadows.
+    light.shadow_atten = state.m_flShadowAtten * (g_pMaterialSystemHardwareConfig->UsesSRGBCorrectBlending() ? 0.1f : 1.0f);
     // DoShadowPoisson16Sample: a disk of 2 * m_flShadowFilterSize texels of a
     // m_flShadowMapResolution map, here in texture space.
     light.shadow_filter = 2.0f * state.m_flShadowFilterSize / MAX(state.m_flShadowMapResolution, 1.0f);
