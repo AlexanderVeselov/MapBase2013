@@ -502,12 +502,14 @@ float3 EvaluateDirectionalPhong(float3 position, float3 plane_normal, float3 nor
     return specular;
 }
 
-// Source's height fog (common_ps_fxc.h CalcWaterFogAlpha): the depth below the water, not the
-// distance through it. water_z is the fog height, which CBaseWorldView::PushView raises by
-// DF_FUDGE_UP's 2 units.
-float WaterFogFactor(float surface_z, float water_z, float inv_range)
+// Source's height fog (common_ps_fxc.h CalcWaterFogAlpha) as the game's stdshader_dx9 computes
+// it: the line integral through the water, the share of the eye ray below the water times the
+// clip-space z. The SDK copy compiles the depth-only variant instead; the shipped refraction
+// alpha grows with distance over a flat bottom, which only the line integral does.
+float WaterFogFactor(float surface_z, float water_z, float eye_z, float proj_z, float inv_range)
 {
-    return saturate((water_z - surface_z - 2.0f) * inv_range);
+    float below_water = saturate((water_z - surface_z) / (eye_z - surface_z));
+    return saturate(below_water * proj_z * inv_range);
 }
 
 // The 8-bit scene target stores sRGB; the HDR target stores linear, pre-exposed color.
@@ -519,11 +521,11 @@ float3 EncodeSceneColor(float3 color)
 float ComputeFogFactor(float3 world_position)
 {
     float inv_range = rcp(max(g_fog_end - g_fog_start, 1e-5f));
-    if (g_fog_mode == 2)
-        return WaterFogFactor(world_position.z, g_fog_z, inv_range);
-    // Source's BlendPixelFog squares only the density-limited range fog.
-    // Source's shaders feed range fog the clip-space z (projPos.z), not the radial distance.
+    // Source's shaders feed fog the clip-space z (projPos.z), not the radial distance.
     float clip_z = dot(world_position - g_camera_origin, g_camera_forward) * g_fog_depth_scale + g_fog_depth_bias;
+    if (g_fog_mode == 2)
+        return WaterFogFactor(world_position.z, g_fog_z, g_camera_origin.z, clip_z, inv_range);
+    // Source's BlendPixelFog squares only the density-limited range fog.
     float range = (clip_z - g_fog_start) * inv_range;
     float fog = saturate(min(g_fog_max_density, range));
     return fog * fog;

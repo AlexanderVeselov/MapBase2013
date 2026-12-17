@@ -15,9 +15,9 @@ void main(uint id : SV_GroupIndex)
             WorldLightFalloff(d.y, 100, 1.0f / 256));
     }
     else if (id == 3)
-        results[id] = float2(WaterFogFactor(-10, 0, 0.1f), WaterFogFactor(-50, 0, 0.01f));
+        results[id] = float2(WaterFogFactor(-10, 0, 10, 100, 0.01f), WaterFogFactor(-30, 0, 10, 100, 0.01f));
     else if (id == 4)
-        results[id] = float2(WaterFogFactor(-1, 0, 0.1f), WaterFogFactor(-100, 0, 0.1f));
+        results[id] = float2(WaterFogFactor(5, 0, 10, 100, 0.1f), WaterFogFactor(-100, 0, 10, 1000, 0.1f));
     else if (id == 5)
         results[id] = SunProjections(float3(0, 0, 1)).xy;
     else if (id == 6)

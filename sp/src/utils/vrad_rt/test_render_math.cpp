@@ -59,7 +59,7 @@ try
     struct Pair { float x, y; };
     Pair const expected[] = {
         {99.f / 256, 3.f / 256}, {19.f / (81 * 256), 0}, {1, 2},
-        {.8f, .48f}, {0, 1}, {1, std::sqrt(1.f / 3)}, {packed, packed}, {std::sqrt(2.f / 3), 0},
+        {.5f, .75f}, {0, 1}, {1, std::sqrt(1.f / 3)}, {packed, packed}, {std::sqrt(2.f / 3), 0},
         {1.f/321,1.f/6}, {.75f/16,.75f/8}, {1.6f,0}, {.1f,0}
     };
     Pair values[std::size(expected)]{};

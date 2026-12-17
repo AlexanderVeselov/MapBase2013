@@ -86,8 +86,10 @@ PSOutput main(PSInput input)
     else if (refract)
         result = refract_color;
 
+    // water_ps2x leaves DrawWater's vWorldPos and vEyePos unset, so its range fog sees a distance
+    // of 0 and never fogs the surface: the expensive pass is drawn without the view's fog.
     PSOutput output;
-    output.color = float4(WaterApplyFog(result.rgb, material, input.world_position), 1.0f);
+    output.color = float4(result.rgb, 1.0f);
     float2 curr_ndc = input.curr_clip_position.xy / max(abs(input.curr_clip_position.w), 1e-6f);
     float2 prev_ndc = input.prev_clip_position.xy / max(abs(input.prev_clip_position.w), 1e-6f);
     output.velocity = (float2(curr_ndc.x, -curr_ndc.y) - float2(prev_ndc.x, -prev_ndc.y)) * 0.5f;
