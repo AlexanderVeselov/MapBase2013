@@ -39,6 +39,23 @@ public:
     // After the frame's commands completed. False if the frame was not measured.
     bool Resolve(Measurement* measurement);
 
+    struct Adaptation
+    {
+        float exposure = 1.0f;
+        // Diagnostics: the metered EV after the dark compensation, the target exposure and its range.
+        float scene_ev = 0.0f;
+        float target = 1.0f;
+        float min_exposure = 0.0f;
+        float max_exposure = 0.0f;
+    };
+    // Mode 2: moves the exposure dt seconds towards middle grey for the measured scene, within the
+    // host's [min_exposure, max_exposure] (env_tonemap_controller) unless the settings replace it.
+    // current_exposure is the one the host applies now; it restarts the adaptation when it jumps
+    // (level load, spawn) away from the last result.
+    Adaptation Adapt(Measurement const& measurement, RenderSettings::Exposure const& settings,
+        float min_exposure, float max_exposure, float current_exposure, float dt);
+    float GetAdaptedExposure() const { return adapted_exposure_; }
+
 private:
     gpu::ComputePipelinePtr pipeline_;
     gpu::DescriptorSetPtr descriptor_set_;
@@ -48,4 +65,5 @@ private:
     uint32_t recorded_mode_ = 0;
     // The metering settings of the recorded frame, which Resolve reads after it completed.
     RenderSettings::Exposure recorded_settings_;
+    float adapted_exposure_ = 1.0f;
 };

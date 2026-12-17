@@ -3,6 +3,9 @@
 
 #include "../../core/render_scene.h"
 #include "source_static_prop_lighting.h"
+#include "cdll_client_int.h"
+#include "dlight.h"
+#include "iefx.h"
 #include "bspfile.h"
 #include "filesystem.h"
 #include "materialsystem/imaterialsystemhardwareconfig.h"
@@ -180,4 +183,51 @@ void SourceLightAdapter::LoadWorldLights(char const* level_name, RenderScene& io
         if (io_scene.lights.Size() == RenderScene::kMaxShadowmaps)
             break;
     }
+}
+
+static_assert(SourceLightAdapter::kMaxDynamicLights == MAX_DLIGHTS, "dynamic light limit");
+
+void SourceLightAdapter::GetLightStyleValues(RenderScene const& scene, float* out_values, uint32_t count) const
+{
+    for (uint32_t i = 0; i < count; ++i)
+        out_values[i] = i < scene.lightmap_atlas.styles.size() && scene.lightmap_atlas.styles.test(i)
+            ? engine->LightStyleValue(i) : 0.0f;
+}
+
+uint32_t SourceLightAdapter::GetDynamicLights(RenderScene const& scene, WorldPartition::Id world,
+    RuntimeLight* out_lights) const
+{
+    if (!effects)
+        return 0;
+
+    uint32_t light_count = 0;
+    dlight_t* active[MAX_DLIGHTS];
+    int count = effects->CL_GetActiveDLights(active);
+    for (int i = 0; i < count; ++i)
+    {
+        dlight_t const& source = *active[i];
+        if (source.radius <= 0.0f || (source.flags & DLIGHT_DISPLACEMENT_MASK))
+            continue;
+
+        if (world && !WorldPartition::Matches(world, scene.partition.AtPoint(source.origin.Base())))
+            continue;
+
+        float intensity = source.style >= 0 && source.style < LightmapAtlas::kStyleCount
+            ? engine->LightStyleValue(source.style) : 1.0f;
+        if (intensity <= 0.0f)
+            continue;
+
+        RuntimeLight& light = out_lights[light_count++];
+        source.origin.CopyToArray(light.position);
+        light.radius = source.radius;
+        light.min_light = (std::max)(scene.min_world_light, source.minlight);
+        light.color[0] = intensity * TexLightToLinear(source.color.r, source.color.exponent);
+        light.color[1] = intensity * TexLightToLinear(source.color.g, source.color.exponent);
+        light.color[2] = intensity * TexLightToLinear(source.color.b, source.color.exponent);
+        light.flags = source.flags;
+        source.m_Direction.CopyToArray(light.direction);
+        light.outer_cos = source.m_OuterAngle > 0.0f ? cosf(DEG2RAD(source.m_OuterAngle)) : -1.0f;
+        light.inner_cos = source.m_InnerAngle > 0.0f ? cosf(DEG2RAD(source.m_InnerAngle)) : 1.0f;
+    }
+    return light_count;
 }

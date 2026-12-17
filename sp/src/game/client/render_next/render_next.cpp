@@ -26,8 +26,6 @@
 #include "mathlib/vmatrix.h"
 #include "convar.h"
 #include "cdll_client_int.h"
-#include "dlight.h"
-#include "iefx.h"
 #include "materialsystem/imaterialsystem.h"
 #include "materialsystem/materialsystem_config.h"
 #include "materialsystem/imaterialsystemhardwareconfig.h"
@@ -71,26 +69,6 @@ static ConVar r_rendernext_autoexposure("r_rendernext_autoexposure", "2", FCVAR_
     "0 = Source's histogram of the 8-bit framebuffer, 1 = Source's algorithm on the HDR color, "
     "2 = modern: center-weighted log histogram, percentile window average, adaptation in EV.",
     true, 0.0f, true, 2.0f);
-static ConVar r_rendernext_exposure_compensation("r_rendernext_exposure_compensation", "0", FCVAR_ARCHIVE,
-    "RenderNext auto exposure 2: exposure compensation in EV (stops) over middle grey.");
-static ConVar r_rendernext_exposure_speed_bright("r_rendernext_exposure_speed_bright", "3", FCVAR_ARCHIVE,
-    "RenderNext auto exposure 2: adaptation rate (1/s) towards a brighter view (exposure going down).",
-    true, 0.01f, false, 0.0f);
-static ConVar r_rendernext_exposure_speed_dark("r_rendernext_exposure_speed_dark", "1", FCVAR_ARCHIVE,
-    "RenderNext auto exposure 2: adaptation rate (1/s) towards a darker view (exposure going up).",
-    true, 0.01f, false, 0.0f);
-static ConVar r_rendernext_exposure_min("r_rendernext_exposure_min", "0", FCVAR_ARCHIVE,
-    "RenderNext auto exposure 2: lowest exposure, in place of the map's env_tonemap_controller minimum. "
-    "0 keeps the map's value. Physically scaled sunlight needs a wider range than Source's maps set.",
-    true, 0.0f, false, 0.0f);
-static ConVar r_rendernext_exposure_max("r_rendernext_exposure_max", "0", FCVAR_ARCHIVE,
-    "RenderNext auto exposure 2: highest exposure, in place of the map's env_tonemap_controller maximum. "
-    "0 keeps the map's value.", true, 0.0f, false, 0.0f);
-static ConVar r_rendernext_exposure_dark_ev("r_rendernext_exposure_dark_ev", "-4", FCVAR_ARCHIVE,
-    "RenderNext auto exposure 2: average scene log2 luminance below which views adapt only partly.");
-static ConVar r_rendernext_exposure_dark_adaptation("r_rendernext_exposure_dark_adaptation", "0.5", FCVAR_ARCHIVE,
-    "RenderNext auto exposure 2: fraction of the luminance drop below r_rendernext_exposure_dark_ev that is "
-    "compensated, so dark places stay dark. 1 = full adaptation.", true, 0.0f, true, 1.0f);
 static ConVar r_rendernext_exposure_debug("r_rendernext_exposure_debug", "0", 0,
     "RenderNext auto exposure: 1 = show the metering on screen, 2 = also print it to the console once a second.",
     true, 0.0f, true, 2.0f);
@@ -254,7 +232,6 @@ private:
     int exposure_adapted_frame_ = -1;
     bool bloom_enabled_ = false;
     int bloom_frame_ = -1;
-    float adapted_exposure_ = 1.0f;
     Vector2D tan_half_fov_;
     Vector camera_origin_;
     Vector camera_forward_;
@@ -264,28 +241,8 @@ private:
     VMatrix current_view_projection_matrix_ = {};
     VMatrix clip_reprojection_matrix_ = {};
     Vector2D jitter_ndc_ = Vector2D(0.0f, 0.0f);
-    uint32_t jitter_frame_index_ = 0;
     bool has_previous_view_projection_ = false;
 };
-
-namespace
-{
-float ComputeHalton(uint32_t index, uint32_t base)
-{
-    float result = 0.0f;
-    float fraction = 1.0f;
-    while (index > 0)
-    {
-        fraction /= static_cast<float>(base);
-        result += fraction * static_cast<float>(index % base);
-        index /= base;
-    }
-    return result;
-}
-
-
-
-}
 
 void RenderImpl::Init()
 {
@@ -627,55 +584,32 @@ RenderNext::AutoExposure RenderImpl::UpdateAutoExposure(float min_exposure, floa
     // Source can post-process more than once a frame: adapt once and repeat the result.
     if (exposure_adapted_frame_ == exposure_frame_)
     {
-        *value = adapted_exposure_;
+        *value = auto_exposure_task_.GetAdaptedExposure();
         return AutoExposure::kExposure;
     }
     exposure_adapted_frame_ = exposure_frame_;
 
-    // Exposure compensation curve: below the dark threshold the view adapts only partly.
-    float scene_ev = exposure_measurement_.average_ev;
-    float const dark_ev = r_rendernext_exposure_dark_ev.GetFloat();
-    if (scene_ev < dark_ev)
-        scene_ev = dark_ev + (scene_ev - dark_ev) * r_rendernext_exposure_dark_adaptation.GetFloat();
-
-    // Map the metered average to middle grey, within the map's (env_tonemap_controller) range.
-    if (r_rendernext_exposure_min.GetFloat() > 0.0f)
-        min_exposure = r_rendernext_exposure_min.GetFloat();
-    if (r_rendernext_exposure_max.GetFloat() > 0.0f)
-        max_exposure = r_rendernext_exposure_max.GetFloat();
-    float const middle_grey_ev = std::log2(0.18f);
-    float target_ev = middle_grey_ev + r_rendernext_exposure_compensation.GetFloat() - scene_ev;
-    target_ev = (std::max)(std::log2((std::max)(min_exposure, 1e-3f)),
-        (std::min)(std::log2((std::max)(max_exposure, 1e-3f)), target_ev));
-
-    // Frame-rate independent exponential adaptation in EV, faster towards bright views. The material
-    // system drifts slightly from the scale set on it, so adapt from the last result and follow
-    // Source's scale only when it was reset (level load, spawn) or forced.
-    if (!(adapted_exposure_ > 0.0f) || std::fabs(std::log2((std::max)(current_exposure, 1e-3f) / adapted_exposure_)) > 0.25f)
-        adapted_exposure_ = (std::max)(current_exposure, 1e-3f);
-    float const current_ev = std::log2(adapted_exposure_);
-    float const rate = target_ev < current_ev ? r_rendernext_exposure_speed_bright.GetFloat()
-        : r_rendernext_exposure_speed_dark.GetFloat();
     // Real time between updates; the first update after a pause adapts by at most a quarter second.
     double const now = Plat_FloatTime();
     float const dt = exposure_update_time_ > 0.0 ? static_cast<float>((std::min)(now - exposure_update_time_, 0.25)) : 0.0f;
     exposure_update_time_ = now;
-    float const exposure_ev = current_ev + (target_ev - current_ev) * (1.0f - std::exp(-dt * rate));
-    *value = std::exp2(exposure_ev);
-    adapted_exposure_ = *value;
+    ReadSourceRenderSettings(settings_);
+    AutoExposureTask::Adaptation const adapted = auto_exposure_task_.Adapt(exposure_measurement_, settings_.exposure,
+        min_exposure, max_exposure, current_exposure, dt);
+    *value = adapted.exposure;
 
     int const debug = r_rendernext_exposure_debug.GetInt();
     if (debug != 0)
     {
         engine->Con_NPrintf(20, "RenderNext exposure: scene %.2f EV (compensated %.2f), target %.3f, exposure %.3f, "
-            "range %.2f - %.2f", exposure_measurement_.average_ev, scene_ev, std::exp2(target_ev), *value,
-            min_exposure, max_exposure);
+            "range %.2f - %.2f", exposure_measurement_.average_ev, adapted.scene_ev, adapted.target, *value,
+            adapted.min_exposure, adapted.max_exposure);
         if (debug == 2 && now >= exposure_print_time_)
         {
             exposure_print_time_ = now + 1.0;
             Msg("RenderNext exposure: scene %.2f EV, target %.3f, exposure %.3f -> %.3f (dt %.4f), range %.2f - %.2f\n",
-                exposure_measurement_.average_ev, std::exp2(target_ev), current_exposure, *value, dt,
-                min_exposure, max_exposure);
+                exposure_measurement_.average_ev, adapted.target, current_exposure, *value, dt,
+                adapted.min_exposure, adapted.max_exposure);
         }
     }
     return AutoExposure::kExposure;
@@ -742,9 +676,10 @@ void RenderImpl::SyncSceneToGpu()
     UpdateLightStyles();
     UpdateDynamicLights(scene_.active_world);
     shadow_warning_ = false;
-    shadowmaps_enabled_ = r_dynamic_shadows.GetBool() && scene_.no_sun_texture && scene_.lights.Size() == 1;
-    ConfigureShadowmaps(backend_.device, *backend_.cmd_buffer, backend_.image_layouts, scene_, shadowmaps_enabled_,
-        r_dynamic_shadows.GetBool() && r_dynamic_shadows_local.GetBool() && scene_.has_light_grid);
+    RenderShadowmapsTask::Modes const modes =
+        RenderShadowmapsTask::SelectModes(scene_, r_dynamic_shadows.GetBool(), r_dynamic_shadows_local.GetBool());
+    shadowmaps_enabled_ = modes.sun;
+    ConfigureShadowmaps(backend_.device, *backend_.cmd_buffer, backend_.image_layouts, scene_, modes.sun, modes.local);
     if (shadowmaps_enabled_)
         Msg("RenderNext CSM: .nosun near, .rt far, %u cascades at %u x %u.\n",
             RenderScene::kMaxShadowmaps, RenderScene::kShadowmapResolution, RenderScene::kShadowmapResolution);
@@ -762,9 +697,11 @@ void RenderImpl::UploadSkyboxTextures()
 
 void RenderImpl::RefreshShadowmaps()
 {
-    bool requested = r_dynamic_shadows.GetBool();
-    bool enabled = requested && scene_.no_sun_texture && scene_.lights.Size() == 1;
-    bool local = requested && r_dynamic_shadows_local.GetBool() && scene_.has_light_grid;
+    bool const requested = r_dynamic_shadows.GetBool();
+    RenderShadowmapsTask::Modes const modes =
+        RenderShadowmapsTask::SelectModes(scene_, requested, r_dynamic_shadows_local.GetBool());
+    bool const enabled = modes.sun;
+    bool const local = modes.local;
     if (requested && !enabled && !local && !shadow_warning_)
         Warning("RenderNext: no usable dynamic lighting layers. Keeping baked light.\n");
     shadow_warning_ = requested && !enabled && !local;
@@ -791,11 +728,7 @@ void RenderImpl::UpdateDrawBindings()
 void RenderImpl::UpdateLightStyles()
 {
     std::array<float, LightmapAtlas::kStyleCount> values = {};
-    for (uint32_t i = 0; i < values.size(); ++i)
-    {
-        if (scene_.lightmap_atlas.styles.test(i))
-            values[i] = engine->LightStyleValue(i);
-    }
+    engine_adapter_.light_adapter_.GetLightStyleValues(scene_, values.data(), uint32_t(values.size()));
 
     if (scene_.light_styles && values == light_style_values_)
         return;
@@ -812,42 +745,11 @@ void RenderImpl::UpdateLightStyles()
 
 void RenderImpl::UpdateDynamicLights(WorldPartition::Id world)
 {
-    std::array<RuntimeLight, MAX_DLIGHTS> lights;
+    std::array<RuntimeLight, SourceLightAdapter::kMaxDynamicLights> lights;
     if (!scene_.runtime_lights)
         scene_.runtime_lights = backend_.device->CreateBuffer(sizeof(lights), sizeof(RuntimeLight), gpu::BufferFlags::kShaderResource);
 
-    dynamic_light_count_ = 0;
-    if (!effects)
-        return;
-
-    dlight_t* active[MAX_DLIGHTS];
-    int count = effects->CL_GetActiveDLights(active);
-    for (int i = 0; i < count; ++i)
-    {
-        dlight_t const& source = *active[i];
-        if (source.radius <= 0.0f || (source.flags & DLIGHT_DISPLACEMENT_MASK))
-            continue;
-
-        if (world && !WorldPartition::Matches(world, scene_.partition.AtPoint(source.origin.Base())))
-            continue;
-
-        float intensity = source.style >= 0 && source.style < LightmapAtlas::kStyleCount
-            ? engine->LightStyleValue(source.style) : 1.0f;
-        if (intensity <= 0.0f)
-            continue;
-
-        RuntimeLight& light = lights[dynamic_light_count_++];
-        source.origin.CopyToArray(light.position);
-        light.radius = source.radius;
-        light.min_light = (std::max)(scene_.min_world_light, source.minlight);
-        light.color[0] = intensity * TexLightToLinear(source.color.r, source.color.exponent);
-        light.color[1] = intensity * TexLightToLinear(source.color.g, source.color.exponent);
-        light.color[2] = intensity * TexLightToLinear(source.color.b, source.color.exponent);
-        light.flags = source.flags;
-        source.m_Direction.CopyToArray(light.direction);
-        light.outer_cos = source.m_OuterAngle > 0.0f ? cosf(DEG2RAD(source.m_OuterAngle)) : -1.0f;
-        light.inner_cos = source.m_InnerAngle > 0.0f ? cosf(DEG2RAD(source.m_InnerAngle)) : 1.0f;
-    }
+    dynamic_light_count_ = engine_adapter_.light_adapter_.GetDynamicLights(scene_, world, lights.data());
 
     if (dynamic_light_count_ > 0)
     {
@@ -927,11 +829,7 @@ void RenderImpl::PrepareFrame(CViewSetup const& view_setup, float fog_max_densit
     // matrix shared with Source stay unjittered; the depth copy removes the offset again.
     jitter_ndc_.Init(0.0f, 0.0f);
     if (taa_enabled_ && !secondary)
-    {
-        uint32_t sample_index = jitter_frame_index_++ % 8u + 1u;
-        jitter_ndc_.x = (ComputeHalton(sample_index, 2) - 0.5f) * 2.0f / static_cast<float>(Max(viewport_width_, 1u));
-        jitter_ndc_.y = (ComputeHalton(sample_index, 3) - 0.5f) * -2.0f / static_cast<float>(Max(viewport_height_, 1u));
-    }
+        jitter_ndc_ = taa_task_.NextJitter(viewport_width_, viewport_height_);
 
     // Maps current clip-space positions to the previous frame (row-vector convention like the shaders).
     VMatrix previous_view_projection;

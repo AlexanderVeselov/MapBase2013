@@ -27,6 +27,16 @@ struct RenderSettings
         float low_percent = 50.0f;
         float high_percent = 95.0f;
         float center_weight = 0.5f;
+        // Mode 2 adaptation: compensation in EV over middle grey and the rates (1/s) towards brighter
+        // and darker views. min/max_exposure replace the host's exposure range when above 0. Below
+        // dark_ev only dark_adaptation of the luminance drop is compensated, so dark places stay dark.
+        float compensation = 0.0f;
+        float speed_bright = 3.0f;
+        float speed_dark = 1.0f;
+        float min_exposure = 0.0f;
+        float max_exposure = 0.0f;
+        float dark_ev = -4.0f;
+        float dark_adaptation = 0.5f;
         // Mode 1: Source's tone mapping algorithm (mat_tonemap_*, mat_exposure_center_region_*).
         float source_percent_target = 60.0f;
         float source_percent_bright_pixels = 2.0f;

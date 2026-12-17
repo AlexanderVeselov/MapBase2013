@@ -184,3 +184,40 @@ bool AutoExposureTask::Resolve(Measurement* measurement)
     }
     return PercentileWindowAverage(histogram, total, recorded_settings_, &measurement->average_ev);
 }
+
+AutoExposureTask::Adaptation AutoExposureTask::Adapt(Measurement const& measurement,
+    RenderSettings::Exposure const& settings, float min_exposure, float max_exposure, float current_exposure, float dt)
+{
+    Adaptation result;
+    // Exposure compensation curve: below the dark threshold the view adapts only partly.
+    float scene_ev = measurement.average_ev;
+    if (scene_ev < settings.dark_ev)
+        scene_ev = settings.dark_ev + (scene_ev - settings.dark_ev) * settings.dark_adaptation;
+
+    // Map the metered average to middle grey, within the map's (env_tonemap_controller) range.
+    if (settings.min_exposure > 0.0f)
+        min_exposure = settings.min_exposure;
+    if (settings.max_exposure > 0.0f)
+        max_exposure = settings.max_exposure;
+    float const middle_grey_ev = std::log2(0.18f);
+    float target_ev = middle_grey_ev + settings.compensation - scene_ev;
+    target_ev = (std::max)(std::log2((std::max)(min_exposure, 1e-3f)),
+        (std::min)(std::log2((std::max)(max_exposure, 1e-3f)), target_ev));
+
+    // Frame-rate independent exponential adaptation in EV, faster towards bright views. The material
+    // system drifts slightly from the scale set on it, so adapt from the last result and follow
+    // the host's scale only when it was reset (level load, spawn) or forced.
+    if (!(adapted_exposure_ > 0.0f) || std::fabs(std::log2((std::max)(current_exposure, 1e-3f) / adapted_exposure_)) > 0.25f)
+        adapted_exposure_ = (std::max)(current_exposure, 1e-3f);
+    float const current_ev = std::log2(adapted_exposure_);
+    float const rate = target_ev < current_ev ? settings.speed_bright : settings.speed_dark;
+    float const exposure_ev = current_ev + (target_ev - current_ev) * (1.0f - std::exp(-dt * rate));
+    adapted_exposure_ = std::exp2(exposure_ev);
+
+    result.exposure = adapted_exposure_;
+    result.scene_ev = scene_ev;
+    result.target = std::exp2(target_ev);
+    result.min_exposure = min_exposure;
+    result.max_exposure = max_exposure;
+    return result;
+}

@@ -32,6 +32,26 @@ ConVar r_rendernext_dither("r_rendernext_dither", "1", FCVAR_ARCHIVE,
     "RenderNext with r_rendernext_hdr 1: dither the 8-bit output against banding.", true, 0.0f, true, 1.0f);
 
 // Auto exposure.
+ConVar r_rendernext_exposure_compensation("r_rendernext_exposure_compensation", "0", FCVAR_ARCHIVE,
+    "RenderNext auto exposure 2: exposure compensation in EV (stops) over middle grey.");
+ConVar r_rendernext_exposure_speed_bright("r_rendernext_exposure_speed_bright", "3", FCVAR_ARCHIVE,
+    "RenderNext auto exposure 2: adaptation rate (1/s) towards a brighter view (exposure going down).",
+    true, 0.01f, false, 0.0f);
+ConVar r_rendernext_exposure_speed_dark("r_rendernext_exposure_speed_dark", "1", FCVAR_ARCHIVE,
+    "RenderNext auto exposure 2: adaptation rate (1/s) towards a darker view (exposure going up).",
+    true, 0.01f, false, 0.0f);
+ConVar r_rendernext_exposure_min("r_rendernext_exposure_min", "0", FCVAR_ARCHIVE,
+    "RenderNext auto exposure 2: lowest exposure, in place of the map's env_tonemap_controller minimum. "
+    "0 keeps the map's value. Physically scaled sunlight needs a wider range than Source's maps set.",
+    true, 0.0f, false, 0.0f);
+ConVar r_rendernext_exposure_max("r_rendernext_exposure_max", "0", FCVAR_ARCHIVE,
+    "RenderNext auto exposure 2: highest exposure, in place of the map's env_tonemap_controller maximum. "
+    "0 keeps the map's value.", true, 0.0f, false, 0.0f);
+ConVar r_rendernext_exposure_dark_ev("r_rendernext_exposure_dark_ev", "-4", FCVAR_ARCHIVE,
+    "RenderNext auto exposure 2: average scene log2 luminance below which views adapt only partly.");
+ConVar r_rendernext_exposure_dark_adaptation("r_rendernext_exposure_dark_adaptation", "0.5", FCVAR_ARCHIVE,
+    "RenderNext auto exposure 2: fraction of the luminance drop below r_rendernext_exposure_dark_ev that is "
+    "compensated, so dark places stay dark. 1 = full adaptation.", true, 0.0f, true, 1.0f);
 ConVar r_rendernext_exposure_low_percent("r_rendernext_exposure_low_percent", "50", FCVAR_ARCHIVE,
     "RenderNext auto exposure 2: the darkest percentage of the metered pixels, left out of the average.",
     true, 0.0f, true, 99.0f);
@@ -123,6 +143,13 @@ void ReadSourceRenderSettings(RenderSettings& out)
     exposure.low_percent = r_rendernext_exposure_low_percent.GetFloat();
     exposure.high_percent = r_rendernext_exposure_high_percent.GetFloat();
     exposure.center_weight = r_rendernext_exposure_center_weight.GetFloat();
+    exposure.compensation = r_rendernext_exposure_compensation.GetFloat();
+    exposure.speed_bright = r_rendernext_exposure_speed_bright.GetFloat();
+    exposure.speed_dark = r_rendernext_exposure_speed_dark.GetFloat();
+    exposure.min_exposure = r_rendernext_exposure_min.GetFloat();
+    exposure.max_exposure = r_rendernext_exposure_max.GetFloat();
+    exposure.dark_ev = r_rendernext_exposure_dark_ev.GetFloat();
+    exposure.dark_adaptation = r_rendernext_exposure_dark_adaptation.GetFloat();
     // Source's tone mapping (viewpostprocess.cpp), for auto exposure 1.
     static ConVarRef percent_target("mat_tonemap_percent_target", true);
     static ConVarRef percent_bright_pixels("mat_tonemap_percent_bright_pixels", true);

@@ -802,6 +802,15 @@ void UpdateCascades(RenderTaskContext& context)
 }
 }
 
+RenderShadowmapsTask::Modes RenderShadowmapsTask::SelectModes(RenderScene const& scene, bool requested,
+    bool local_requested)
+{
+    Modes modes;
+    modes.sun = requested && scene.no_sun_texture && scene.lights.Size() == 1;
+    modes.local = requested && local_requested && scene.has_light_grid;
+    return modes;
+}
+
 void RenderShadowmapsTask::Initialize(gpu::DevicePtr const& device, RenderScene const& scene,
     TextureTable const& texture_table)
 {

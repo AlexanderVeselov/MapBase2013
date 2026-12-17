@@ -4,6 +4,22 @@
 #include "../../backend/render_backend.h"
 #include "../../core/render_settings.h"
 
+namespace
+{
+float ComputeHalton(uint32_t index, uint32_t base)
+{
+    float result = 0.0f;
+    float fraction = 1.0f;
+    while (index > 0)
+    {
+        fraction /= static_cast<float>(base);
+        result += fraction * static_cast<float>(index % base);
+        index /= base;
+    }
+    return result;
+}
+}
+
 void TaaTask::Initialize(gpu::DevicePtr const& device)
 {
     device_ = device.get();
@@ -112,4 +128,11 @@ void TaaTask::Execute(RenderTaskContext& context)
     context.backend.cmd_buffer->CopyImage(history_texture_, output);
     TransitionRenderImage(context.backend, history_texture_, gpu::ImageLayout::kShaderRead);
     has_valid_history_ = context.taa_enabled;
+}
+
+Vector2D TaaTask::NextJitter(uint32_t width, uint32_t height)
+{
+    uint32_t const sample_index = jitter_index_++ % 8u + 1u;
+    return Vector2D((ComputeHalton(sample_index, 2) - 0.5f) * 2.0f / static_cast<float>(width > 0 ? width : 1u),
+        (ComputeHalton(sample_index, 3) - 0.5f) * -2.0f / static_cast<float>(height > 0 ? height : 1u));
 }
