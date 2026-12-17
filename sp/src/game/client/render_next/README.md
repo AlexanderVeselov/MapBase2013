@@ -1,0 +1,179 @@
+# RenderNext
+
+RenderNext is a Direct3D 12 renderer for Source SDK 2013 single-player mods. It draws the
+world and its models in place of the engine: BSP geometry, displacements, static and dynamic
+props, decals, the 2D sky and the water reflection. On top of that it adds:
+
+- cascaded and ray-traced sun shadows;
+- per-pixel local lights with shadow maps;
+- the player's flashlight;
+- lightmaps it bakes itself on the GPU;
+- temporal anti-aliasing;
+- an HDR post-processing chain (tone mapping, bloom, auto exposure);
+- experimental ray-traced reflections.
+
+RenderNext lives in `client.dll` and does not change the engine. Source keeps the frame
+structure: it sets up the views, draws the 3D skybox, the HUD and what RenderNext leaves to it
+(the view model, particles, sprites and other native effects), and presents the frame. RenderNext
+draws into Source's own color and depth targets through Direct3D 9Ex / Direct3D 12 shared
+resources, so Source's later passes depth-test against RenderNext's geometry.
+
+## Requirements
+
+- Windows 10 or later with a Direct3D 12 GPU.
+- Source running on Direct3D 9Ex, the default on Windows. Do not launch with `-nod3d9ex`.
+- `mat_queue_mode 0`. With the queued material system, Source draws the views itself.
+- Integer HDR (`mat_hdr_level 2`) or LDR. Float HDR is not supported.
+- Optional: a GPU with DXR 1.1 ray queries, for `bakemap` and the lightmap baker `vrad_rt`.
+
+## Source layout
+
+```
+render_next/
+  render_next.cpp/.h   RenderNext as Source's scene renderer (see "Integration")
+  core/                Renderer types without Source dependencies: settings, scene, render graph,
+                       task contract, texture table and output target interfaces, logging
+  backend/             GPU resources on GpuApi (D3D12): render targets, scene buffers, instanced draws
+  tasks/               Render graph tasks: scene draws, sky, shadows, ray tracing, TAA,
+                       post-processing, auto exposure
+  source_adapter/      Everything that reads Source: BSP and lightmaps, materials and VTF textures,
+                       models, decals, lights, the flashlight, console variables, and the DX9 interop
+  shaders/             HLSL, compiled at run time with DXC
+```
+
+Only `source_adapter/` and `render_next.cpp` include Source headers for engine data. The core,
+backend and tasks reach Source only through the interfaces in `core/`: `RenderSettings`,
+`TextureTable`, `OutputTarget` and the `rn::Log` callback.
+
+## Building
+
+Build with the CMake project in `sp/src`. The VPC project lists the files but does not link
+RenderNext's dependencies.
+
+1. Fetch the submodules: `git submodule update --init --recursive`. RenderNext uses
+   `thirdparty/GpuApi` and `thirdparty/RadeonRays_SDK`.
+2. Configure a 32-bit build:
+
+   ```
+   cmake -S sp/src -B sp/src/build -G "Visual Studio 18 2026" -A Win32 ^
+       -DSOURCE_SDK_BUILD_GAME=ON -DSOURCE_SDK_RENDER_NEXT=ON ^
+       -DSOURCE_SDK_COPY_GAME_DLLS=ON -DSOURCE_SDK_GAME_DLL_OUTPUT_DIR=<mod>/bin
+   ```
+
+   `SOURCE_SDK_RENDER_NEXT` is on by default. Turned off, the client builds without RenderNext
+   and Source renders as usual.
+3. Build the `client` target. Next to `client.dll`, the build places:
+   - the DXC runtime: `dxcompiler.dll`, `dxil.dll`;
+   - the x64 lightmap baker: `vrad_rt/` with `vrad_rt.exe`, its HLSL and its own DXC runtime.
+
+   With `SOURCE_SDK_COPY_GAME_DLLS` it copies all of these to `<mod>/bin`.
+
+Shaders are compiled at run time from `render_next/shaders` in the source tree the DLL was
+built from: the path comes from `__FILE__`. A build moved to another machine needs that
+directory at the same path.
+
+## Integration
+
+### The scene renderer interface
+
+Source's view code knows RenderNext only as an `ISceneRenderer` (`game/client/iscenerenderer.h`).
+`IViewRender` holds an optional one:
+
+```cpp
+virtual void            SetSceneRenderer( ISceneRenderer *pSceneRenderer ) = 0;
+virtual ISceneRenderer *GetSceneRenderer() const = 0;
+```
+
+Without a scene renderer, every hook below is skipped and the client renders exactly as Source
+does.
+
+RenderNext is installed with one line in `CHLClient::Init` (`cdll_client_int.cpp`), after `view`
+is set and before `view->Init()`:
+
+```cpp
+#ifdef SOURCE_SDK_RENDER_NEXT
+#include "render_next/render_next.h"
+#endif
+...
+	if ( !view )
+	{
+		view = ( IViewRender * )&g_DefaultViewRender;
+	}
+
+#ifdef SOURCE_SDK_RENDER_NEXT
+	view->SetSceneRenderer( GetRenderNextSceneRenderer() );
+#endif
+	view->Init();
+```
+
+A mod that already has its own `CViewRender` subclass keeps it. The scene renderer is a pointer
+the view holds, not a base class.
+
+### Hooks in Source's client code
+
+To bring RenderNext to another Source SDK 2013 code base, port these changes. They refer only
+to `ISceneRenderer`.
+
+| File | Change |
+|---|---|
+| `iscenerenderer.h` | The interface (new file). |
+| `iviewrender.h` | `SetSceneRenderer` / `GetSceneRenderer`. |
+| `viewrender.h` | `CViewRender::m_pSceneRenderer` and the accessors. `DrawOpaqueRenderables`, `DrawTranslucentRenderables` and `DrawTranslucentRenderablesNoWorld` take the scene renderer that drew the view, or `NULL`. |
+| `view.cpp` | `CViewRender::Init`, `LevelInit`, `LevelShutdown` and `Shutdown` call the scene renderer's. |
+| `viewrender.cpp`, `CBaseWorldView::DrawExecute` | For the main view and the water reflection, call `DrawMainView` / `DrawReflectionView` before `DrawWorld`. On `true`, skip `DrawWorld`, draw only the water surface, and pass the scene renderer to the renderable passes. |
+| `viewrender.cpp`, renderable helpers | Skip the renderables for which `DrawsRenderable` returns `true`. |
+| `viewrender.cpp`, `CViewRender::RenderView` | Call `PresentDebugView` after `PerformScreenSpaceEffects`. |
+| `viewrender.cpp`, water | `CSceneRendererWaterOcclusion`: an occlusion query on the main view's water surface skips the reflection while no water pixel is visible (`r_water_occlusion`). |
+| `viewpostprocess.cpp` | `UpdateAutoExposure` in place of Source's histogram, `DrawsBloom` to skip Source's bloom, and `GetSourceBloomAmount()`, which RenderNext reads to match Source's bloom scale. |
+| `flashlighteffect.cpp` | While `OwnsFlashlight` is `true`, pass the `FlashlightState_t` to `SetFlashlight` and turn off Source's flashlight shadows. |
+| `cdll_client_int.cpp` | The install line above. |
+
+### What `ISceneRenderer` is asked, and when
+
+| Call | When |
+|---|---|
+| `Init` / `Shutdown` | From `CViewRender::Init` / `Shutdown`. RenderNext creates its D3D12 device in `Init` and destroys it in `Shutdown`, before the DLL unloads. |
+| `LevelInit( map )` | Loads the BSP, builds the scene, the lightmaps and the shadow resources, and uploads the textures. |
+| `LevelShutdown` | Releases the level before the engine loads the next one. A 32-bit process cannot hold both. |
+| `DrawMainView` | Once per frame, in place of the engine's world draw. `false` leaves the view to Source, for example while `r_rendernext 0`. |
+| `DrawReflectionView` | For the water reflection view, before the main view. |
+| `DrawsRenderable` | For each renderable of a view the scene renderer drew. |
+| `UpdateAutoExposure`, `DrawsBloom` | From Source's tone mapping and bloom. |
+| `OwnsFlashlight`, `SetFlashlight` | From `CFlashlightEffect` each frame while the flashlight is on. |
+| `PresentDebugView` | After Source's screen space effects, for diagnostic views. |
+
+## Running
+
+The mod's `bin` needs `client.dll`, `dxcompiler.dll` and `dxil.dll`. `vrad_rt/` is needed only
+for `bakemap`. RenderNext keeps its baked lightmaps in `<mod>/rendernext/lightmaps`.
+
+Main console variables:
+
+| Variable | Default | Effect |
+|---|---|---|
+| `r_rendernext` | 1 | 0 renders the view with Source, for comparison. |
+| `r_rendernext_hdr` | 0 | 1: linear 16-bit scene color with RenderNext's post-processing. |
+| `r_rendernext_tonemapper` | 2 | Tone mapping curve with `r_rendernext_hdr 1`. |
+| `r_rendernext_autoexposure` | 2 | 0: Source's histogram, 1: Source's algorithm on the HDR color, 2: center-weighted metering with adaptation in EV. |
+| `r_rendernext_taa` | 1 | Temporal anti-aliasing. |
+| `r_dynamic_shadows` | 0 | 1: sun cascades and local shadows, 2: ray-traced sun shadows. |
+| `r_dynamic_shadows_local` | 1 | Per-pixel local lights with shadow maps (needs `r_dynamic_shadows`). |
+| `r_rendernext_rt_reflections` | 0 | Ray-traced mirror reflections (experimental). |
+| `r_rendernext_water_reflection` | 1 | Draw the water reflection with RenderNext. |
+| `r_water_occlusion` | 1 | Skip the water reflection while no water pixel is visible. |
+| `r_rendernext_hitch_ms` | 0 | Print the CPU sections of frames longer than this. |
+
+Console commands:
+
+- `bakemap <paths>` bakes this map's lightmaps again with `vrad_rt`, using the given number of
+  indirect paths per sample, and reloads them.
+- `reloadpipelines` recompiles the shaders.
+
+## Limitations
+
+- `client.dll` is 32-bit, so the client's address space is limited to 4 GB. Large scene buffers
+  live in GPU memory, but each level's CPU-side data must still fit.
+- Source draws particles, sprites, the view model, the HUD and VGUI with Direct3D 9, so the
+  Direct3D 9 interop stays.
+- The engine's own world rendering is skipped, not replaced inside `engine.dll`. Engine features
+  outside the client's views keep Source's rendering.
