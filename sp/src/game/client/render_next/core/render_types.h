@@ -91,6 +91,7 @@ struct RenderInstance
     static constexpr uint32_t kViewModel = 5;
     static constexpr uint32_t kInvalidAmbientCubeOffset = UINT32_MAX;
     static constexpr uint32_t kInvalidBoneOffset = UINT32_MAX;
+    static constexpr uint32_t kNoEyeball = UINT32_MAX;
     static constexpr uint32_t kVisible = 1;
     static constexpr uint32_t kHidden = 0;
 
@@ -108,9 +109,12 @@ struct RenderInstance
     uint32_t static_color_offset = UINT32_MAX;
     uint32_t lightmap_index = 0;
     uint32_t use_coverage = 0;
+    // Eye meshes: the bone palette slot that holds the eyeball's Eyes shader constants
+    // ($eyeorigin, $eyeup, $irisu, $irisv as rows), set per frame like studiorender does.
+    uint32_t eyeball = kNoEyeball;
 };
 
-static_assert(sizeof(RenderInstance) == 68, "RenderInstance must match HLSL InstanceData layout");
+static_assert(sizeof(RenderInstance) == 72, "RenderInstance must match HLSL InstanceData layout");
 
 struct AmbientCubeColorData
 {

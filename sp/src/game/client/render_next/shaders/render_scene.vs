@@ -23,6 +23,7 @@ struct InstanceData
     uint static_color_offset;
     uint lightmap_index;
     uint use_coverage;
+    uint eyeball;
 };
 
 StructuredBuffer<InstanceData> g_scene_instances : register(t2);
@@ -150,12 +151,22 @@ VSOutput main(VSInput input, uint vertex_id : SV_VertexID, uint draw_instance : 
     if (view_model)
         output.position.z *= 0.1f;
     output.normal = normalize(world_normal);
+    output.lightmap_texcoord = input.lightmap_texcoord;
+    [branch] if (instance_data.eyeball != 0xFFFFFFFFu)
+    {
+        // eyes_vs20: the normal runs from the eyeball origin, half flattened along $eyeup, and
+        // the iris is a planar projection. Models use no lightmap, so it takes the iris coordinates.
+        float4x4 eye = g_scene_bones[instance_data.eyeball];
+        float3 eye_normal = world_position_xyz - eye[0].xyz;
+        float normal_dot_up = -dot(eye_normal, eye[1].xyz) * 0.5f;
+        output.normal = normalize(normal_dot_up * eye[1].xyz + eye_normal);
+        output.lightmap_texcoord = float2(dot(eye[2], world_position), dot(eye[3], world_position));
+    }
     // SkinPositionNormalAndTangentSpace leaves the tangent unnormalized.
     output.tangent = float4(world_tangent, input.tangent.w);
     output.world_position = world_position_xyz;
     output.clip_distance = world_position_xyz.z - g_clip_z;
     output.texcoord = input.texcoord;
-    output.lightmap_texcoord = input.lightmap_texcoord;
     output.material_index = instance_data.material_index;
     output.lightmap_index = instance_data.lightmap_index;
     output.blend_weight = input.blend_weight;

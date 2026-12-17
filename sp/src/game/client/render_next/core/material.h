@@ -14,7 +14,8 @@ struct Material
         kNoCull = 131072, // $nocull: drawn without back-face culling.
         kOpaqueAlpha = 262144, // The shader writes alpha 1 (UnlitTwoTexture).
         kNoDebugOverride = 1048576,
-        kGrate = 524288 // Alpha-tested chain link or metal grating.
+        kGrate = 524288, // Alpha-tested chain link or metal grating.
+        kEyes = 2097152 // Eyes shader: detail_texture_id is $iris, projected per eyeball.
     };
 
     uint32_t albedo_texture_id = 0;

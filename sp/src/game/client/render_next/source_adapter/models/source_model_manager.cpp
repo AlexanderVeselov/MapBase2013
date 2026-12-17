@@ -514,7 +514,8 @@ void AppendStripAsTriangleList(std::vector<uint32_t>& io_indices, std::vector<ui
 
 bool SourceModelManager::AppendInstanceRanges(std::vector<ModelMeshRange> const& cached_instances, int body,
     matrix3x4_t const& model_to_world,
-    Vector const* lighting_origin, uint32_t bone_offset, uint32_t bone_count, RenderScene& io_scene, float const* modulation, StaticPropInstance const* prop)
+    Vector const* lighting_origin, uint32_t bone_offset, uint32_t bone_count, RenderScene& io_scene, float const* modulation, StaticPropInstance const* prop,
+    StudioModelPose const* pose)
 {
     if (cached_instances.empty() || (prop && !lighting_origin))
     {
@@ -594,6 +595,10 @@ bool SourceModelManager::AppendInstanceRanges(std::vector<ModelMeshRange> const&
         instance.transform_index = transform_index;
         instance.bone_offset = bone_offset;
         instance.bone_count = bone_count;
+        if (pose && pose->eyeball_offset != RenderInstance::kNoEyeball && range.eyeball != RenderInstance::kNoEyeball)
+            instance.eyeball = pose->eyeball_offset + range.eyeball;
+        if (pose && pose->flex_weights && range.flex)
+            instance.vertex_offset = FlexVertices(range, *pose, io_scene);
         if (prop && !groups.empty())
         {
             instance.use_coverage = 1;
@@ -625,6 +630,144 @@ void SourceModelManager::Reset()
 {
     material_indices_.clear();
     model_instances_by_key_.clear();
+    vertex_frame_ = -1;
+    flexed_first_ = flexed_end_ = 0;
+    flexed_offsets_.clear();
+}
+
+std::shared_ptr<SourceModelManager::MeshFlex const> SourceModelManager::LoadMeshFlex(studiohdr_t const& studio_hdr,
+    mstudiomesh_t const& mesh, std::vector<int> const& mesh_indices_of_vertices)
+{
+    auto flex = std::make_shared<MeshFlex>();
+    flex->vertex_count = static_cast<uint32_t>(mesh_indices_of_vertices.size());
+    flex->first_hardware.assign(static_cast<size_t>((std::max)(mesh.numvertices, 0)) + 1, 0);
+    for (int index : mesh_indices_of_vertices)
+        ++flex->first_hardware[index + 1];
+    for (size_t i = 1; i < flex->first_hardware.size(); ++i)
+        flex->first_hardware[i] += flex->first_hardware[i - 1];
+    flex->hardware.resize(mesh_indices_of_vertices.size());
+    std::vector<uint32_t> cursor(flex->first_hardware.begin(), flex->first_hardware.end() - 1);
+    for (uint32_t i = 0; i < mesh_indices_of_vertices.size(); ++i)
+        flex->hardware[cursor[mesh_indices_of_vertices[i]]++] = i;
+
+    // studiorender converts the float16 deltas to fixed point in place once it loads the model.
+    bool const fixed = (studio_hdr.flags & STUDIOHDR_FLAGS_FLEXES_CONVERTED) != 0;
+    float const scale = studio_hdr.VertAnimFixedPointScale();
+    for (int flex_index = 0; flex_index < mesh.numflexes; ++flex_index)
+    {
+        mstudioflex_t* source = mesh.pFlex(flex_index);
+        MeshFlex::Flex entry = {source->flexdesc, source->flexpair,
+            {source->target0, source->target1, source->target2, source->target3},
+            static_cast<uint32_t>(flex->deltas.size()), 0};
+        int const stride = source->VertAnimSizeBytes();
+        for (int i = 0; i < source->numverts; ++i)
+        {
+            auto* vertanim = reinterpret_cast<mstudiovertanim_t*>(source->pBaseVertanim() + i * stride);
+            if (vertanim->index >= mesh.numvertices)
+                continue;
+            Vector const position = fixed ? vertanim->GetDeltaFixed(scale) : vertanim->GetDeltaFloat();
+            Vector const normal = fixed ? vertanim->GetNDeltaFixed(scale) : vertanim->GetNDeltaFloat();
+            flex->deltas.push_back({vertanim->index, vertanim->speed, vertanim->side,
+                {position.x, position.y, position.z}, {normal.x, normal.y, normal.z}});
+        }
+        entry.count = static_cast<uint32_t>(flex->deltas.size()) - entry.first;
+        if (entry.count)
+            flex->flexes.push_back(entry);
+    }
+    return flex;
+}
+
+void SourceModelManager::BeginFrameVertices(RenderScene& io_scene)
+{
+    if (vertex_frame_ == gpGlobals->framecount)
+        return;
+    vertex_frame_ = gpGlobals->framecount;
+    flexed_offsets_.clear();
+    // A model loaded after the flexed vertices keeps them resident until the next level.
+    if (flexed_end_ && io_scene.vertices.Size() == flexed_end_)
+        io_scene.vertices.Truncate(flexed_first_);
+    flexed_first_ = flexed_end_ = 0;
+}
+
+namespace
+{
+// The weight of a flex at a flexdesc value: a trapezoid that rises from target0 to target1,
+// holds 1 to target2 and falls to 0 at target3.
+float RampFlexWeight(float const (&target)[4], float value)
+{
+    if (value <= target[0] || value >= target[3])
+        return 0.0f;
+    if (value < target[1])
+        return (value - target[0]) / (target[1] - target[0]);
+    if (value > target[2])
+        return (target[3] - value) / (target[3] - target[2]);
+    return 1.0f;
+}
+}
+
+uint32_t SourceModelManager::FlexVertices(ModelMeshRange const& range, StudioModelPose const& pose, RenderScene& io_scene)
+{
+    MeshFlex const& flex = *range.flex;
+    uint32_t const resident = range.instance.vertex_offset;
+    auto const key = std::make_pair(pose.key, &flex);
+    if (pose.key)
+    {
+        auto it = flexed_offsets_.find(key);
+        if (it != flexed_offsets_.end())
+            return it->second;
+    }
+
+    bool active = false;
+    for (MeshFlex::Flex const& entry : flex.flexes)
+    {
+        auto weight = [&](float const* weights, int desc)
+        {
+            return weights && desc >= 0 && desc < pose.flex_count ? RampFlexWeight(entry.target, weights[desc]) : 0.0f;
+        };
+        float const* delayed = pose.flex_delayed_weights ? pose.flex_delayed_weights : pose.flex_weights;
+        float const right = weight(pose.flex_weights, entry.flexdesc);
+        float const right_delayed = weight(delayed, entry.flexdesc);
+        float const left = entry.flexpair ? weight(pose.flex_weights, entry.flexpair) : right;
+        float const left_delayed = entry.flexpair ? weight(delayed, entry.flexpair) : right_delayed;
+        if (right == 0.0f && right_delayed == 0.0f && left == 0.0f && left_delayed == 0.0f)
+            continue;
+        if (!active)
+        {
+            Vertex const* base = io_scene.vertices.At(resident);
+            flex_scratch_.assign(base, base + flex.vertex_count);
+            active = true;
+        }
+        for (uint32_t i = entry.first; i < entry.first + entry.count; ++i)
+        {
+            MeshFlex::Delta const& delta = flex.deltas[i];
+            float const side = delta.side * (1.0f / 255.0f);
+            float const speed = delta.speed * (1.0f / 255.0f);
+            float const w = (right + (left - right) * side) * speed
+                + (right_delayed + (left_delayed - right_delayed) * side) * (1.0f - speed);
+            if (w == 0.0f)
+                continue;
+            for (uint32_t j = flex.first_hardware[delta.index]; j < flex.first_hardware[delta.index + 1]; ++j)
+            {
+                Vertex& vertex = flex_scratch_[flex.hardware[j]];
+                for (int k = 0; k < 3; ++k)
+                {
+                    vertex.pos[k] += delta.position[k] * w;
+                    vertex.normal[k] += delta.normal[k] * w;
+                }
+            }
+        }
+    }
+    uint32_t offset = resident;
+    if (active)
+    {
+        if (io_scene.vertices.Size() != flexed_end_)
+            flexed_first_ = io_scene.vertices.Size();
+        offset = io_scene.vertices.Append(flex_scratch_).offset;
+        flexed_end_ = io_scene.vertices.Size();
+    }
+    if (pose.key)
+        flexed_offsets_.emplace(key, offset);
+    return offset;
 }
 
 bool SourceModelManager::AppendLoadedModelGeometry(char const* model_name, int skin, RenderScene& io_scene,
@@ -667,6 +810,7 @@ bool SourceModelManager::AppendLoadedModelGeometry(char const* model_name, int s
     int lod_index = (std::max)(0, (std::min)(hardware_data->m_RootLOD, hardware_data->m_NumLODs - 1));
     studioloddata_t& lod_data = hardware_data->m_pLODs[lod_index];
     int global_mesh_index = 0;
+    uint32_t first_eyeball = 0;
     out_cached_instances.clear();
     for (int body_part_index = 0; body_part_index < studio_hdr->numbodyparts; ++body_part_index)
     {
@@ -674,6 +818,8 @@ bool SourceModelManager::AppendLoadedModelGeometry(char const* model_name, int s
         for (int model_index = 0; model_index < body_part->nummodels; ++model_index)
         {
             mstudiomodel_t* model = body_part->pModel(model_index);
+            uint32_t const model_first_eyeball = first_eyeball;
+            first_eyeball += static_cast<uint32_t>((std::max)(model->numeyeballs, 0));
             for (int mesh_index = 0; mesh_index < model->nummeshes; ++mesh_index, ++global_mesh_index)
             {
                 if (global_mesh_index >= hardware_data->m_NumStudioMeshes)
@@ -703,6 +849,7 @@ bool SourceModelManager::AppendLoadedModelGeometry(char const* model_name, int s
                 std::vector<uint32_t> mesh_indices;
 
                 std::vector<uint32_t> group_sizes;
+                std::vector<int> mesh_indices_of_vertices; // the mesh vertex of each hardware vertex
                 for (int group_index = 0; group_index < mesh_data.m_NumGroup; ++group_index)
                 {
                     studiomeshgroup_t const& mesh_group = mesh_data.m_pMeshGroup[group_index];
@@ -731,6 +878,7 @@ bool SourceModelManager::AppendLoadedModelGeometry(char const* model_name, int s
                         }
                         FillStudioBoneData(*mesh_vertex_data->BoneWeights(index), vertex);
                         mesh_vertices.push_back(vertex);
+                        mesh_indices_of_vertices.push_back(index);
                     }
                     for (int strip_index = 0; strip_index < mesh_group.m_NumStrips; ++strip_index)
                     {
@@ -757,6 +905,8 @@ bool SourceModelManager::AppendLoadedModelGeometry(char const* model_name, int s
                     continue;
                 }
 
+                std::shared_ptr<MeshFlex const> flex = mesh->numflexes > 0
+                    ? LoadMeshFlex(*studio_hdr, *mesh, mesh_indices_of_vertices) : nullptr;
                 uint32_t material_index = ResolveMaterialIndex(*studio_hdr, lod_data, *mesh, skin, io_scene, device,
                     cmd_buffer, image_layouts, texture_manager, material_manager, material_indices_);
                 MirroredBuffer<Vertex>::Slice vertex_slice = io_scene.vertices.Append(mesh_vertices);
@@ -773,7 +923,10 @@ bool SourceModelManager::AppendLoadedModelGeometry(char const* model_name, int s
                 out_cached_instances.push_back({instance, body_part->base, body_part->nummodels, model_index,
                     static_cast<uint32_t>(studio_hdr->checksum), static_cast<uint32_t>(lod_index), std::move(group_sizes),
                     (studio_hdr->flags & STUDIOHDR_FLAGS_AMBIENT_BOOST) != 0,
-                    (studio_hdr->flags & STUDIOHDR_FLAGS_USES_BUMPMAPPING) != 0});
+                    (studio_hdr->flags & STUDIOHDR_FLAGS_USES_BUMPMAPPING) != 0,
+                    mesh->materialtype == 1 && mesh->materialparam >= 0 && mesh->materialparam < model->numeyeballs
+                        ? model_first_eyeball + static_cast<uint32_t>(mesh->materialparam) : RenderInstance::kNoEyeball,
+                    std::move(flex)});
             }
         }
     }
@@ -811,14 +964,15 @@ bool SourceModelManager::LoadModel(char const* model_name, int skin, int body, m
     Vector const* lighting_origin, RenderScene& io_scene, uint32_t bone_offset, uint32_t bone_count,
     gpu::DevicePtr const& device, gpu::CommandBuffer& cmd_buffer,
     std::unordered_map<gpu::Image*, gpu::ImageLayout>& image_layouts, SourceTextureManager& texture_manager,
-    SourceMaterialManager& material_manager, float const* modulation, StaticPropInstance const* prop)
+    SourceMaterialManager& material_manager, float const* modulation, StaticPropInstance const* prop,
+    StudioModelPose const* pose)
 {
     std::string model_key = BuildModelCacheKey(model_name, skin);
     auto existing_instance = model_instances_by_key_.find(model_key);
     if (existing_instance != model_instances_by_key_.end())
     {
         return AppendInstanceRanges(existing_instance->second, body, model_to_world, lighting_origin,
-            bone_offset, bone_count, io_scene, modulation, prop);
+            bone_offset, bone_count, io_scene, modulation, prop, pose);
     }
 
     std::vector<ModelMeshRange> cached_instances;
@@ -836,5 +990,5 @@ bool SourceModelManager::LoadModel(char const* model_name, int skin, int body, m
     auto it = model_instances_by_key_.emplace(std::move(model_key), std::move(cached_instances)).first;
 
     return AppendInstanceRanges(it->second, body, model_to_world, lighting_origin,
-        bone_offset, bone_count, io_scene, modulation, prop);
+        bone_offset, bone_count, io_scene, modulation, prop, pose);
 }

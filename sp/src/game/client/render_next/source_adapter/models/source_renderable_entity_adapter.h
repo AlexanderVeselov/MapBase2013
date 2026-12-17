@@ -6,6 +6,7 @@
 
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 class CClientRenderablesList;
 class IClientRenderable;
@@ -29,4 +30,6 @@ public:
 
 private:
     std::unordered_set<IClientRenderable const*> drawn_entities_;
+    std::vector<float> flex_weights_;
+    std::vector<float> flex_delayed_weights_;
 };

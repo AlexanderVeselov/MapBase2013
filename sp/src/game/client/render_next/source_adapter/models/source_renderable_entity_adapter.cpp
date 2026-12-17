@@ -5,6 +5,7 @@
 #include "../materials/source_texture_manager.h"
 
 #include "c_baseanimating.h"
+#include "c_baseflex.h"
 #include "c_baseviewmodel.h"
 #include "cliententitylist.h"
 #include "clientleafsystem.h"
@@ -47,6 +48,85 @@ ReflectionProbe& NearestProbe(std::vector<ReflectionProbe>& probes, Vector const
     return *nearest;
 }
 
+// The Eyes shader constants of every eyeball, in bodypart, model and eyeball order, as rows
+// $eyeorigin, $eyeup, $irisu and $irisv. They match what studiorender writes into the eye
+// materials: the eye looks at the view target, turned by twice zoffset to the side, and the
+// iris is projected along that axis with iris_scale texels per unit. $eyeup stays in bone space.
+// Returns the slot of the first eyeball, or kNoEyeball for a model without eyes.
+uint32_t AppendEyeballs(studiohdr_t* studio_hdr, matrix3x4_t const* bone_to_world, uint32_t bone_count,
+    Vector const* view_target, RenderScene& scene, float* flex_weights, float* flex_delayed_weights, int flex_count)
+{
+    uint32_t first = RenderInstance::kNoEyeball;
+    for (int body_part_index = 0; body_part_index < studio_hdr->numbodyparts; ++body_part_index)
+    {
+        mstudiobodyparts_t* body_part = studio_hdr->pBodypart(body_part_index);
+        for (int model_index = 0; model_index < body_part->nummodels; ++model_index)
+        {
+            mstudiomodel_t* model = body_part->pModel(model_index);
+            for (int eyeball_index = 0; eyeball_index < model->numeyeballs; ++eyeball_index)
+            {
+                mstudioeyeball_t const* eyeball = model->pEyeball(eyeball_index);
+                matrix3x4_t const& bone = bone_to_world[uint32_t(eyeball->bone) < bone_count ? eyeball->bone : 0];
+                Vector origin, up, forward;
+                VectorTransform(eyeball->org, bone, origin);
+                VectorRotate(eyeball->up, bone, up);
+                Vector const head_up = up;
+                if (view_target)
+                    forward = *view_target - origin;
+                else
+                    VectorRotate(eyeball->forward, bone, forward);
+                VectorNormalize(forward);
+                Vector right = CrossProduct(forward, up);
+                VectorNormalize(right);
+                forward += right * (2.0f * eyeball->zoffset);
+                VectorNormalize(forward);
+                right = CrossProduct(forward, up);
+                VectorNormalize(right);
+                up = CrossProduct(right, forward);
+                VectorNormalize(up);
+                // Eyelid FACS: the lid targets are heights on the eyeball. Their angles around the
+                // eyeball center are blended by the lowered, neutral and raised flex rule weights,
+                // the lid turns with the eye's pitch, and the lid flexdesc takes the resulting
+                // height, which drives the lid flexes. Matches the weights studiorender leaves.
+                float const radius = eyeball->radius;
+                float const pitch = asinf(clamp(DotProduct(forward, head_up), -1.0f, 1.0f));
+                auto lid = [&](int const (&desc)[3], float const (&target)[3], int lid_desc)
+                {
+                    if (eyeball->m_bNonFACS || lid_desc < 0 || lid_desc >= flex_count || radius <= 0.0f)
+                        return;
+                    for (float* weights : {flex_weights, flex_delayed_weights})
+                    {
+                        float angle = 0.0f;
+                        for (int k = 0; k < 3; ++k)
+                            if (desc[k] >= 0 && desc[k] < flex_count)
+                                angle += weights[desc[k]] * asinf(clamp(target[k] / radius, -1.0f, 1.0f));
+                        weights[lid_desc] = radius * sinf(angle + pitch);
+                    }
+                };
+                if (flex_weights && flex_delayed_weights)
+                {
+                    lid(eyeball->upperflexdesc, eyeball->uppertarget, eyeball->upperlidflexdesc);
+                    lid(eyeball->lowerflexdesc, eyeball->lowertarget, eyeball->lowerlidflexdesc);
+                }
+                Vector const iris_u = right * -eyeball->iris_scale;
+                Vector const iris_v = up * -eyeball->iris_scale;
+
+                SceneBoneMatrix constants = {};
+                float const rows[4][4] = {
+                    {origin.x, origin.y, origin.z, 0.0f},
+                    {eyeball->up.x, eyeball->up.y, eyeball->up.z, 0.0f},
+                    {iris_u.x, iris_u.y, iris_u.z, 0.5f - DotProduct(origin, iris_u)},
+                    {iris_v.x, iris_v.y, iris_v.z, 0.5f - DotProduct(origin, iris_v)}};
+                std::memcpy(constants.m, rows, sizeof(rows));
+                uint32_t const slot = scene.bones.Append(constants).offset;
+                if (first == RenderInstance::kNoEyeball)
+                    first = slot;
+            }
+        }
+    }
+    return first;
+}
+
 bool TryParseBrushSubmodelIndex(char const* model_name, int& out_submodel_index)
 {
     if (!model_name || model_name[0] != '*')
@@ -73,6 +153,7 @@ void SourceRenderableEntityAdapter::UpdateRenderableEntities(RenderScene& scene,
     SourceMaterialManager& material_manager)
 {
     drawn_entities_.clear();
+    model_manager.BeginFrameVertices(scene);
     if (scene.track_motion)
         scene.motion_history.BeginFrame();
     scene.prev_transforms.Truncate(build_cache.static_transform_count);
@@ -426,6 +507,7 @@ void SourceRenderableEntityAdapter::UpdateRenderableEntities(RenderScene& scene,
             AngleMatrix(entity->GetAbsAngles(), entity->GetAbsOrigin(), model_to_world);
             uint32_t bone_offset = RenderInstance::kInvalidBoneOffset;
             uint32_t bone_count = 0;
+            StudioModelPose pose;
             if (base_entity)
             {
                 if (base_animating)
@@ -445,6 +527,34 @@ void SourceRenderableEntityAdapter::UpdateRenderableEntities(RenderScene& scene,
                                     skin_matrix);
                                 scene.bones.Append(MakeSceneBoneMatrix(skin_matrix));
                             }
+
+                            // CModelRender::DrawModel: SetupWeights runs the flex rules and aims the
+                            // eyes (C_BaseFlex::SetViewTarget) before studiorender draws. Entities
+                            // without flex rules keep zero weights, and studiorender still applies the
+                            // eyelid FACS and the flexes to them; their eyes look straight ahead.
+                            studiohdr_t* render_hdr = const_cast<studiohdr_t*>(studio_hdr->GetRenderHdr());
+                            C_BaseFlex* flex = dynamic_cast<C_BaseFlex*>(base_animating);
+                            bool const flexed = render_hdr->numflexdesc > 0;
+                            Vector view_target;
+                            if (flexed)
+                            {
+                                int const count = (std::min)(render_hdr->numflexdesc, MAXSTUDIOFLEXDESC);
+                                flex_weights_.assign(count, 0.0f);
+                                flex_delayed_weights_.assign(count, 0.0f);
+                                renderable->SetupWeights(bone_to_world, count, flex_weights_.data(), flex_delayed_weights_.data());
+                                if (flex)
+                                    view_target = flex->SetViewTarget(studio_hdr);
+                            }
+                            pose.eyeball_offset = AppendEyeballs(render_hdr, bone_to_world, bone_count,
+                                flex ? &view_target : nullptr, scene, flexed ? flex_weights_.data() : nullptr,
+                                flexed ? flex_delayed_weights_.data() : nullptr, static_cast<int>(flex_weights_.size()));
+                            if (flexed)
+                            {
+                                pose.flex_weights = flex_weights_.data();
+                                pose.flex_delayed_weights = flex_delayed_weights_.data();
+                                pose.flex_count = static_cast<int>(flex_weights_.size());
+                                pose.key = renderable;
+                            }
                         }
                     }
                 }
@@ -456,7 +566,8 @@ void SourceRenderableEntityAdapter::UpdateRenderableEntities(RenderScene& scene,
             modelinfo->GetIlluminationPoint(model, renderable, renderable->GetRenderOrigin(),
                 renderable->GetRenderAngles(), &lighting_origin);
             if (!model_manager.LoadModel(model_name, renderable->GetSkin(), renderable->GetBody(), model_to_world, &lighting_origin,
-                    scene, bone_offset, bone_count, device, cmd_buffer, image_layouts, texture_manager, material_manager, modulation))
+                    scene, bone_offset, bone_count, device, cmd_buffer, image_layouts, texture_manager, material_manager, modulation,
+                    nullptr, &pose))
             {
                 continue;
             }

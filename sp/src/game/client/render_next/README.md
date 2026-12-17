@@ -2,7 +2,8 @@
 
 RenderNext is a Direct3D 12 renderer for Source SDK 2013 single-player mods. It draws the
 world and its models in place of the engine: BSP geometry, displacements, static and dynamic
-props, decals, the 2D sky and the water reflection. On top of that it adds:
+props with facial flexes and eyes, the view model, detail sprites, decals, the 2D and 3D sky and
+the water reflection. On top of that it adds:
 
 - cascaded and ray-traced sun shadows;
 - per-pixel local lights with shadow maps;
@@ -184,7 +185,8 @@ Console commands:
 
 - `client.dll` is 32-bit, so the client's address space is limited to 4 GB. Large scene buffers
   live in GPU memory, but each level's CPU-side data must still fit.
-- Source draws particles, sprites, the view model, the HUD and VGUI with Direct3D 9, so the
-  Direct3D 9 interop stays.
+- Source draws particles, sprites, the translucent world, the water surface, the HUD and VGUI
+  with Direct3D 9, so the Direct3D 9 interop stays.
+- Model decals and the eye glint are not drawn yet.
 - The engine's own world rendering is skipped, not replaced inside `engine.dll`. Engine features
   outside the client's views keep Source's rendering.

@@ -80,7 +80,7 @@ float SampleLayers(MaterialData material, float2 uv, float2 uv_x, float2 uv_y, f
     base_alpha = base.a;
     detail = 1.0f;
     [branch]
-    if (material.detail_texture_id != 0 && !lighting_only)
+    if (material.detail_texture_id != 0 && !lighting_only && (material.flags & MATERIAL_EYES) == 0)
     {
         // The texture view already matches the dx9 sampler sRGB state for this shader and mode.
         detail = SampleMaterial(material.detail_texture_id, material.detail_transform, uv, uv_x, uv_y);

@@ -24,6 +24,7 @@ struct InstanceData
     uint static_color_offset;
     uint lightmap_index;
     uint use_coverage;
+    uint eyeball;
 };
 
 StructuredBuffer<InstanceData> g_scene_instances : register(t2);

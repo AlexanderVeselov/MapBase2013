@@ -1,5 +1,6 @@
 static const uint MATERIAL_NO_CULL = 131072u;
 static const uint MATERIAL_NO_DEBUG_OVERRIDE = 1048576u;
+static const uint MATERIAL_EYES = 2097152u; // detail_texture_id is $iris, at the iris projection
 static const uint MATERIAL_UNLIT = 1u;
 static const uint MATERIAL_SELFILLUM = 2u;
 static const uint MATERIAL_SSBUMP = 8u;

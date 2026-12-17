@@ -489,6 +489,16 @@ float4 ShadeSurface(PSInput input, bool translucent_pass, bool front_face)
     float blend_weight, base_alpha;
     float alpha = SampleLayers(material, uv, uv_x, uv_y, input.blend_weight, input.lighting_kind != 0,
         lighting_only, base, detail, blend_weight, base_alpha);
+#ifndef RN_SURFACE_COMPUTE
+    // eyes_ps2x: lerp(sclera, iris, iris alpha), the iris at the eyeball's planar projection.
+    [branch] if ((material.flags & MATERIAL_EYES) != 0 && !lighting_only)
+    {
+        float2 iris_uv = input.lightmap_texcoord;
+        float4 identity[2] = {float4(1.0f, 0.0f, 0.0f, 0.0f), float4(0.0f, 1.0f, 0.0f, 0.0f)};
+        float4 iris = SampleMaterial(material.detail_texture_id, identity, iris_uv, ddx(iris_uv), ddy(iris_uv));
+        base.rgb = lerp(base.rgb, iris.rgb, iris.a);
+    }
+#endif
     bool coverage = input.use_coverage != 0 && material.alpha_test != 0 && material.blend == 0
         && g_coverage_samples > 1;
     if (coverage)

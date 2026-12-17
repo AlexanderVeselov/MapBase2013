@@ -454,6 +454,14 @@ uint32_t SourceMaterialManager::LoadMaterial(gpu::DevicePtr const& device, gpu::
     material.detail_texture_id = load_texture("$detail", srgb_detail ? Usage::kSrgb : Usage::kRaw, "$detailframe", &Material::detail_texture_id);
     if (shader && Q_stristr(shader, "UnlitTwoTexture"))
         material.detail_texture_id = load_texture("$texture2", Usage::kSrgb, "$frame2", &Material::detail_texture_id); // sampler 1 reads sRGB
+    // Eyes (eyes_dx8_dx9_helper.cpp): sampler 1 reads $iris as sRGB at the eyeball's iris projection.
+    // The procedural $glint (studiorender's _rt_eyeglint) is not drawn yet.
+    if (shader && (!Q_stricmp(shader, "Eyes") || !Q_stricmp(shader, "Eyes_dx9") || !Q_stricmp(shader, "SDK_Eyes")
+        || !Q_stricmp(shader, "SDK_Eyes_dx9")))
+    {
+        material.flags |= Material::kEyes;
+        material.detail_texture_id = load_texture("$iris", Usage::kSrgb, "$irisframe", &Material::detail_texture_id);
+    }
     material.bump_texture_id = load_texture("$bumpmap", Usage::kRaw, "$bumpframe", &Material::bump_texture_id);
     material.bump2_texture_id = load_texture("$bumpmap2", Usage::kRaw, "$bumpframe2", &Material::bump2_texture_id);
     material.blend_mask_id = load_texture("$blendmodulatetexture");

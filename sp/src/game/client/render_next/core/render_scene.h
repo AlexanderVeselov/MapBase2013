@@ -28,7 +28,8 @@ struct RenderScene
 
     // Also read by the ray traced sun shadows for the texture coordinates of alpha-tested hits.
     // Chunked: the static geometry of a large map is hundreds of MB on the CPU.
-    MirroredBuffer<Vertex> vertices{gpu::BufferFlags::kShaderResource, 1, 16ull << 20};
+    // Grows by 64K vertices: flexed models end it with vertices rebuilt every frame.
+    MirroredBuffer<Vertex> vertices{gpu::BufferFlags::kShaderResource, 1u << 16, 16ull << 20};
     MirroredBuffer<uint32_t> indices{gpu::BufferFlags::kShaderResource, 1, 16ull << 20};
     MirroredBuffer<SceneTransform> transforms{gpu::BufferFlags::kShaderResource, 512};
     MirroredBuffer<SceneTransform> prev_transforms{gpu::BufferFlags::kShaderResource, 512};
