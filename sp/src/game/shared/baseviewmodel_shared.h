@@ -135,6 +135,10 @@ public:
 	virtual int				DrawModel( int flags );
 	virtual int				InternalDrawModel( int flags );
 	int						DrawOverriddenViewmodel( int flags );
+	// DrawModel's work after drawing, for a scene renderer that drew the view model itself.
+	void					FinishExternalDraw();
+	// The view model draws as its plain model: no flip, no override of its drawing.
+	bool					DrawsPlainModel();
 	virtual int				GetFxBlend( void );
 	virtual bool			IsTransparent( void );
 	virtual bool			UsesPowerOfTwoFrameBufferTexture( void );

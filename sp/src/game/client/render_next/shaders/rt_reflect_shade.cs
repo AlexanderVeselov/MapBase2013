@@ -126,6 +126,7 @@ void main(uint3 thread_id : SV_DispatchThreadID)
     input.modulation = instance.color;
     input.local_cubemap = instance.local_cubemap;
     input.use_coverage = instance.use_coverage;
+    input.view_model = 0;
     input.curr_clip_position = 0;
     input.prev_clip_position = 0;
     if (skinned)

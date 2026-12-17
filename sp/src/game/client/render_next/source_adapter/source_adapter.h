@@ -2,6 +2,7 @@
 
 #include "materials/source_texture_manager.h"
 #include "decals/source_decal_manager.h"
+#include "detail/source_detail_props.h"
 #include "lighting/source_light_adapter.h"
 #include "models/source_model_manager.h"
 #include "models/source_renderable_entity_adapter.h"
@@ -29,7 +30,8 @@ public:
     void BuildWorldScene(char const* level_name, RenderScene& out_scene, gpu::DevicePtr const& device,
         gpu::CommandBuffer& cmd_buffer, std::unordered_map<gpu::Image*, gpu::ImageLayout>& image_layouts,
         SourceTextureManager& texture_manager, SourceMaterialManager& material_manager);
-    void UpdateRenderableEntities(RenderScene& scene, CClientRenderablesList const* renderables,
+    // view_models: also add the view models, as RenderInstance::kViewModel.
+    void UpdateRenderableEntities(RenderScene& scene, CClientRenderablesList const* renderables, bool view_models,
         gpu::DevicePtr const& device, gpu::CommandBuffer& cmd_buffer,
         std::unordered_map<gpu::Image*, gpu::ImageLayout>& image_layouts, SourceTextureManager& texture_manager,
         SourceMaterialManager& material_manager);
@@ -49,5 +51,6 @@ public:
     SourceLightAdapter light_adapter_;
     SourceModelManager model_manager_;
     SourceDecalManager decal_manager_;
+    SourceDetailProps detail_props_;
     SourceSceneBuildCache build_cache_;
 };

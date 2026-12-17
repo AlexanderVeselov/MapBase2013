@@ -5,6 +5,7 @@
 
 #include <cstdint>
 
+struct DetailQuad;
 struct RenderBackendContext;
 struct RenderBackendResources;
 struct Flashlight;
@@ -54,4 +55,8 @@ struct RenderTaskContext
     // The host's frame number and the time since its previous frame in seconds.
     uint32_t frame_index = 0;
     float frame_time = 0.0f;
+    // The view's detail sprites, back to front (FrameInputs).
+    DetailQuad const* detail_quads = nullptr;
+    uint32_t detail_quad_count = 0;
+    uint32_t detail_material = 0;
 };

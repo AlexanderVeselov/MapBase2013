@@ -36,6 +36,8 @@ private:
         gpu::GraphicsPipelinePtr decal;
         gpu::GraphicsPipelinePtr decal_additive;
         gpu::GraphicsPipelinePtr decal_modulate;
+        // Translucent pass: the detail sprites, blended without culling.
+        gpu::GraphicsPipelinePtr detail;
         // Opaque pass: depth prepass with the alpha test only.
         gpu::GraphicsPipelinePtr depth;
         gpu::GraphicsPipelinePtr depth_nocull;
@@ -43,6 +45,7 @@ private:
 
     // hdr: the RGBA16F scene target of r_rendernext_hdr, built on first use.
     void CreatePipelines(bool hdr);
+    void DrawDetailQuads(RenderTaskContext& context, gpu::GraphicsPipelinePtr const& pipeline);
 
 private:
     gpu::Device* device_ = nullptr;
@@ -60,4 +63,9 @@ private:
     InstancedDrawList draws_;
     gpu::Buffer const* bound_ids_ = nullptr;
     gpu::Buffer const* bound_depth_ids_ = nullptr;
+    // The detail pipeline's scene bindings and its quads (t17).
+    gpu::DescriptorSetPtr detail_descriptor_set_;
+    gpu::BufferPtr detail_buffer_;
+    gpu::BufferPtr detail_staging_buffer_;
+    gpu::Buffer const* bound_detail_buffer_ = nullptr;
 };

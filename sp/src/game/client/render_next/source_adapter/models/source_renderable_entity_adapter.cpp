@@ -5,6 +5,7 @@
 #include "../materials/source_texture_manager.h"
 
 #include "c_baseanimating.h"
+#include "c_baseviewmodel.h"
 #include "cliententitylist.h"
 #include "clientleafsystem.h"
 #include "engine/ICollideable.h"
@@ -66,7 +67,7 @@ bool TryParseBrushSubmodelIndex(char const* model_name, int& out_submodel_index)
 }
 
 void SourceRenderableEntityAdapter::UpdateRenderableEntities(RenderScene& scene, CClientRenderablesList const* renderables,
-    SourceSceneBuildCache& build_cache,
+    bool view_models, SourceSceneBuildCache& build_cache,
     SourceModelManager& model_manager, gpu::DevicePtr const& device, gpu::CommandBuffer& cmd_buffer,
     std::unordered_map<gpu::Image*, gpu::ImageLayout>& image_layouts, SourceTextureManager& texture_manager,
     SourceMaterialManager& material_manager)
@@ -358,6 +359,18 @@ void SourceRenderableEntityAdapter::UpdateRenderableEntities(RenderScene& scene,
             claim(renderables->m_RenderGroups[RENDER_GROUP_TRANSLUCENT_ENTITY][n].m_pRenderable);
     }
 
+    // CViewRender::DrawViewModels draws the leaf system's view model renderables.
+    std::unordered_set<IClientRenderable const*> view_model_set;
+    if (view_models)
+    {
+        CUtlVector<IClientRenderable*> opaque, translucent;
+        ClientLeafSystem()->CollateViewModelRenderables(opaque, translucent);
+        for (IClientRenderable* renderable : opaque)
+            view_model_set.insert(renderable);
+        for (IClientRenderable* renderable : translucent)
+            view_model_set.insert(renderable);
+    }
+
     for (int entity_index = 0; entity_index <= highest_entity_index; ++entity_index)
     {
         IClientEntity* entity = cl_entitylist->GetClientEntity(entity_index);
@@ -382,7 +395,9 @@ void SourceRenderableEntityAdapter::UpdateRenderableEntities(RenderScene& scene,
         if (client_class && !V_strcmp(client_class->m_pNetworkName, "CFuncAreaPortalWindow"))
             continue;
         C_BaseAnimating* base_animating = base_entity ? base_entity->GetBaseAnimating() : nullptr;
-        if (base_animating && base_animating->IsViewModel())
+        bool const view_model = view_model_set.count(renderable) != 0;
+        if (base_animating && base_animating->IsViewModel()
+            && (!view_model || !static_cast<C_BaseViewModel*>(base_animating)->DrawsPlainModel()))
         {
             continue;
         }
@@ -501,6 +516,12 @@ void SourceRenderableEntityAdapter::UpdateRenderableEntities(RenderScene& scene,
         else
         {
             continue;
+        }
+
+        if (view_model)
+        {
+            for (uint32_t i = first_instance; i < scene.instances.Size(); ++i)
+                scene.instances.Data()[i].is_visible = RenderInstance::kViewModel;
         }
 
         if (scene.local_atlas || scene.partition.Count())

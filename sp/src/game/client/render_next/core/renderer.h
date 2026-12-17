@@ -58,6 +58,9 @@ struct ViewDesc
     uint32_t fullbright = 0;
     // The host's target already holds this view's background (its 3D skybox or fog color).
     bool preserve_background = false;
+    // World to clip space for the RenderInstance::kViewModel instances, with the view model field
+    // of view and z range. Only the main view draws them.
+    VMatrix view_model_projection;
 };
 
 // The host's state of this frame, which the views read.
@@ -75,6 +78,11 @@ struct FrameInputs
     uint32_t flashlight_texture = 0;
     // The host's bloom scale, for the HDR bloom.
     float bloom_amount = 0.0f;
+    // The main view's detail sprites, back to front, and their material. The translucent pass draws
+    // them before the other translucent surfaces.
+    DetailQuad const* detail_quads = nullptr;
+    uint32_t detail_quad_count = 0;
+    uint32_t detail_material = 0;
 };
 
 // RenderNext's renderer: the GPU scene, the render graphs and their tasks, and the camera history.
@@ -219,6 +227,8 @@ private:
     VMatrix previous_view_projection_matrix_ = {};
     VMatrix current_view_projection_matrix_ = {};
     VMatrix clip_reprojection_matrix_ = {};
+    VMatrix previous_view_model_matrix_ = {};
+    VMatrix current_view_model_matrix_ = {};
     Vector2D jitter_ndc_ = Vector2D(0.0f, 0.0f);
     bool has_previous_view_projection_ = false;
 };

@@ -128,6 +128,9 @@ to `ISceneRenderer`.
 | `view.cpp` | `CViewRender::Init`, `LevelInit`, `LevelShutdown` and `Shutdown` call the scene renderer's. |
 | `viewrender.cpp`, `CBaseWorldView::DrawExecute` | For the main view and the water reflection, call `DrawMainView` / `DrawReflectionView` before `DrawWorld`. On `true`, skip `DrawWorld`, draw only the water surface, and pass the scene renderer to the renderable passes. |
 | `viewrender.cpp`, renderable helpers | Skip the renderables for which `DrawsRenderable` returns `true`. |
+| `viewrender.cpp`, `CViewRender::DrawViewModels` | Pass `ShouldDrawViewModel` to `DrawMainView`. When it drew the main view, drop the view models it drew from the lists and call `C_BaseViewModel::FinishExternalDraw` for them. |
+| `viewrender.cpp`, `DrawTranslucentRenderables` | When the scene renderer drew the main view, queue no detail props there: it drew them. |
+| `c_baseviewmodel.cpp`, `baseviewmodel_shared.h` | `FinishExternalDraw` (the bookkeeping of `DrawModel`) and `DrawsPlainModel` (not flipped or overridden). |
 | `viewrender.cpp`, `CViewRender::RenderView` | Call `PresentDebugView` after `PerformScreenSpaceEffects`. |
 | `viewrender.cpp`, water | `CSceneRendererWaterOcclusion`: an occlusion query on the main view's water surface skips the reflection while no water pixel is visible (`r_water_occlusion`). |
 | `viewpostprocess.cpp` | `UpdateAutoExposure` in place of Source's histogram, `DrawsBloom` to skip Source's bloom, and `GetSourceBloomAmount()`, which RenderNext reads to match Source's bloom scale. |
@@ -141,7 +144,7 @@ to `ISceneRenderer`.
 | `Init` / `Shutdown` | From `CViewRender::Init` / `Shutdown`. RenderNext creates its D3D12 device in `Init` and destroys it in `Shutdown`, before the DLL unloads. |
 | `LevelInit( map )` | Loads the BSP, builds the scene, the lightmaps and the shadow resources, and uploads the textures. |
 | `LevelShutdown` | Releases the level before the engine loads the next one. A 32-bit process cannot hold both. |
-| `DrawMainView` | Once per frame, in place of the engine's world draw. `false` leaves the view to Source, for example while `r_rendernext 0`. |
+| `DrawMainView` | Once per frame, in place of the engine's world draw, with the view models when Source would draw them. It also draws the detail sprites. `false` leaves the view to Source, for example while `r_rendernext 0`. |
 | `DrawReflectionView` | For the water reflection view, before the main view. |
 | `DrawsRenderable` | For each renderable of a view the scene renderer drew. |
 | `UpdateAutoExposure`, `DrawsBloom` | From Source's tone mapping and bloom. |

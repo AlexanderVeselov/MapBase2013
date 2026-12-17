@@ -67,6 +67,7 @@ struct VSOutput
     float4 tangent : TEXCOORD13;
     nointerpolation uint use_coverage : TEXCOORD14;
     nointerpolation uint instance_id : TEXCOORD15;
+    nointerpolation uint view_model : TEXCOORD16;
     float clip_distance : SV_ClipDistance0;
 };
 
@@ -139,10 +140,15 @@ VSOutput main(VSInput input, uint vertex_id : SV_VertexID, uint draw_instance : 
     }
 
     float4 world_position = float4(world_position_xyz, 1.0f);
-    output.curr_clip_position = mul(world_position, g_view_projection);
+    bool const view_model = instance_data.is_visible == 5u; // RenderInstance::kViewModel
+    output.view_model = view_model ? 1u : 0u;
+    output.curr_clip_position = mul(world_position, view_model ? g_view_model_view_projection : g_view_projection);
     // Sub-pixel TAA jitter is applied only to the rasterized position; velocity stays unjittered.
     output.position = output.curr_clip_position;
     output.position.xy += g_jitter_ndc * output.position.w;
+    // CViewRender::DrawViewModels: DepthRange(0, 0.1) keeps view models in front of the world.
+    if (view_model)
+        output.position.z *= 0.1f;
     output.normal = normalize(world_normal);
     // SkinPositionNormalAndTangentSpace leaves the tangent unnormalized.
     output.tangent = float4(world_tangent, input.tangent.w);
@@ -158,7 +164,8 @@ VSOutput main(VSInput input, uint vertex_id : SV_VertexID, uint draw_instance : 
     output.local_cubemap = instance_data.local_cubemap;
     output.use_coverage = instance_data.use_coverage;
 
-    output.prev_clip_position = mul(float4(prev_world_position_xyz, 1.0f), g_prev_view_projection);
+    output.prev_clip_position = mul(float4(prev_world_position_xyz, 1.0f),
+        view_model ? g_prev_view_model_view_projection : g_prev_view_projection);
 
     float3 vertex_color = float3(1.0f, 1.0f, 1.0f);
     output.lighting_kind = 0;

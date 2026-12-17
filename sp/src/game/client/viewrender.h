@@ -253,7 +253,7 @@ protected:
 	void			DrawTranslucentWorldInLeaves( bool bShadowDepth );
 
 	// Renders all translucent world + detail objects in a particular set of leaves
-	void			DrawTranslucentWorldAndDetailPropsInLeaves( int iCurLeaf, int iFinalLeaf, int nEngineDrawFlags, int &nDetailLeafCount, LeafIndex_t* pDetailLeafList, bool bShadowDepth );
+	void			DrawTranslucentWorldAndDetailPropsInLeaves( int iCurLeaf, int iFinalLeaf, int nEngineDrawFlags, int &nDetailLeafCount, LeafIndex_t* pDetailLeafList, bool bShadowDepth, bool bDetailProps = true );
 
 	// Purpose: Computes the actual world list info based on the render flags
 	void			PruneWorldListInfo();
@@ -418,6 +418,10 @@ public:
 	virtual bool		UpdateShadowDepthTexture( ITexture *pRenderTarget, ITexture *pDepthTexture, const CViewSetup &shadowView );
 	virtual void		SetSceneRenderer( ISceneRenderer *pSceneRenderer ) { m_pSceneRenderer = pSceneRenderer; }
 	virtual ISceneRenderer *GetSceneRenderer() const { return m_pSceneRenderer; }
+	// The main view of this frame draws the view models (ShouldDrawViewModel).
+	bool			DrawsViewModelsInScene() const { return m_bViewModelsInScene; }
+	// The scene renderer drew this frame's main view, and the view models it reports.
+	void			SetSceneRendererDrewMainView() { m_bSceneRendererDrewMainView = true; }
 
 	int GetBaseDrawFlags() { return m_BaseDrawFlags; }
 	virtual bool ShouldForceNoVis()  { return m_bForceNoVis; }
@@ -564,6 +568,8 @@ private:
 #endif
 
 	ISceneRenderer *m_pSceneRenderer = NULL;
+	bool			m_bViewModelsInScene = false;
+	bool			m_bSceneRendererDrewMainView = false;
 
 };
 

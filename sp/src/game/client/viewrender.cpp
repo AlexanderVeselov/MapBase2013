@@ -14,6 +14,7 @@
 #include "clientsideeffects.h"
 #include "particlemgr.h"
 #include "viewrender.h"
+#include "c_baseviewmodel.h"
 #include "iclientmode.h"
 #include "voice_status.h"
 #include "glow_overlay.h"
@@ -1213,6 +1214,27 @@ void CViewRender::DrawViewModels( const CViewSetup &view, bool drawViewmodel )
 			}
 		}
 
+		// Skip the view models the scene renderer drew in the main view. They still
+		// finish their draw like C_BaseViewModel::DrawModel.
+		if ( m_bSceneRendererDrewMainView && m_pSceneRenderer )
+		{
+			CUtlVector< IClientRenderable * > *pLists[] = { &opaqueViewModelList, &translucentViewModelList };
+			for ( int iList = 0; iList < 2; ++iList )
+			{
+				CUtlVector< IClientRenderable * > &list = *pLists[iList];
+				for ( int i = list.Count() - 1; i >= 0; --i )
+				{
+					if ( !m_pSceneRenderer->DrawsRenderable( list[i] ) )
+						continue;
+					C_BaseEntity *pEntity = list[i]->GetIClientUnknown()->GetBaseEntity();
+					C_BaseAnimating *pAnimating = pEntity ? pEntity->GetBaseAnimating() : NULL;
+					if ( pAnimating && pAnimating->IsViewModel() )
+						static_cast< C_BaseViewModel * >( pAnimating )->FinishExternalDraw();
+					list.Remove( i );
+				}
+			}
+		}
+
 		if ( !UpdateRefractIfNeededByList( opaqueViewModelList ) )
 		{
 			UpdateRefractIfNeededByList( translucentViewModelList );
@@ -1560,6 +1582,9 @@ void CViewRender::ViewDrawScene( bool bDrew3dSkybox, SkyboxVisibility_t nSkyboxV
 	}
 
 	ParticleMgr()->IncrementFrameCode();
+
+	if ( viewID == VIEW_MAIN )
+		m_bViewModelsInScene = ShouldDrawViewModel( bDrawViewModel );
 
 	DrawWorldAndEntities( drawSkybox, view, nClearFlags, pCustomVisibility );
 
@@ -2118,6 +2143,8 @@ void CViewRender::RenderView( const CViewSetup &view, int nClearFlags, int whatT
 	m_UnderWaterOverlayMaterial.Shutdown();					// underwater view will set
 
 	m_CurrentView = view;
+	m_bViewModelsInScene = false;
+	m_bSceneRendererDrewMainView = false;
 
 	C_BaseAnimating::AutoAllowBoneAccess boneaccess( true, true );
 	VPROF( "CViewRender::RenderView" );
@@ -4814,7 +4841,7 @@ void CRendering3dView::DrawTranslucentWorldInLeaves( bool bShadowDepth )
 //-----------------------------------------------------------------------------
 // Renders all translucent world + detail objects in a particular set of leaves
 //-----------------------------------------------------------------------------
-void CRendering3dView::DrawTranslucentWorldAndDetailPropsInLeaves( int iCurLeafIndex, int iFinalLeafIndex, int nEngineDrawFlags, int &nDetailLeafCount, LeafIndex_t* pDetailLeafList, bool bShadowDepth )
+void CRendering3dView::DrawTranslucentWorldAndDetailPropsInLeaves( int iCurLeafIndex, int iFinalLeafIndex, int nEngineDrawFlags, int &nDetailLeafCount, LeafIndex_t* pDetailLeafList, bool bShadowDepth, bool bDetailProps )
 {
 	VPROF_BUDGET( "CViewRender::DrawTranslucentWorldAndDetailPropsInLeaves", VPROF_BUDGETGROUP_WORLD_RENDERING );
 	const ClientWorldListInfo_t& info = *m_pWorldListInfo;
@@ -4833,7 +4860,7 @@ void CRendering3dView::DrawTranslucentWorldAndDetailPropsInLeaves( int iCurLeafI
 		}
 
 		// Queue up detail props that existed in this leaf
-		if ( ClientLeafSystem()->ShouldDrawDetailObjectsInLeaf( info.m_pLeafList[iCurLeafIndex], m_pMainView->BuildWorldListsNumber() ) )
+		if ( bDetailProps && ClientLeafSystem()->ShouldDrawDetailObjectsInLeaf( info.m_pLeafList[iCurLeafIndex], m_pMainView->BuildWorldListsNumber() ) )
 		{
 			pDetailLeafList[nDetailLeafCount] = info.m_pLeafList[iCurLeafIndex];
 			++nDetailLeafCount;
@@ -5084,6 +5111,8 @@ void CRendering3dView::DrawTranslucentRenderables( bool bInSkybox, bool bShadowD
 	unsigned long nEngineDrawFlags = BuildEngineDrawWorldListFlags( m_DrawFlags & ~DF_DRAWSKYBOX );
 
 	DetailObjectSystem()->BeginTranslucentDetailRendering();
+	// The scene renderer that drew the main view drew its detail props too.
+	bool bDetailProps = !( pSceneRenderer && g_CurrentViewID == VIEW_MAIN );
 
 	if ( m_pMainView->ShouldDrawEntities() && r_drawtranslucentrenderables.GetBool() )
 	{
@@ -5102,7 +5131,7 @@ void CRendering3dView::DrawTranslucentRenderables( bool bInSkybox, bool bShadowD
 			int iThisLeaf = pEntities[iCurTranslucentEntity].m_iWorldListInfoLeaf;
 
 			// First draw the translucent parts of the world up to and including those in this leaf
-			DrawTranslucentWorldAndDetailPropsInLeaves( iPrevLeaf, iThisLeaf, nEngineDrawFlags, nDetailLeafCount, pDetailLeafList, bShadowDepth );
+			DrawTranslucentWorldAndDetailPropsInLeaves( iPrevLeaf, iThisLeaf, nEngineDrawFlags, nDetailLeafCount, pDetailLeafList, bShadowDepth, bDetailProps );
 
 			// We're traversing the leaf list backwards to get the appropriate sort ordering (back to front)
 			iPrevLeaf = iThisLeaf - 1;
@@ -5110,7 +5139,7 @@ void CRendering3dView::DrawTranslucentRenderables( bool bInSkybox, bool bShadowD
 			// Draw all the translucent entities with this leaf.
 			int nLeaf = info.m_pLeafList[iThisLeaf];
 
-			bool bDrawDetailProps = ClientLeafSystem()->ShouldDrawDetailObjectsInLeaf( nLeaf, m_pMainView->BuildWorldListsNumber() );
+			bool bDrawDetailProps = bDetailProps && ClientLeafSystem()->ShouldDrawDetailObjectsInLeaf( nLeaf, m_pMainView->BuildWorldListsNumber() );
 			if ( bDrawDetailProps )
 			{
 				// Draw detail props up to but not including this leaf
@@ -5214,7 +5243,7 @@ void CRendering3dView::DrawTranslucentRenderables( bool bInSkybox, bool bShadowD
 	}
 
 	// Draw the rest of the surfaces in world leaves
-	DrawTranslucentWorldAndDetailPropsInLeaves( iPrevLeaf, 0, nEngineDrawFlags, nDetailLeafCount, pDetailLeafList, bShadowDepth );
+	DrawTranslucentWorldAndDetailPropsInLeaves( iPrevLeaf, 0, nEngineDrawFlags, nDetailLeafCount, pDetailLeafList, bShadowDepth, bDetailProps );
 
 	// Draw any queued-up detail props from previously visited leaves
 	DetailObjectSystem()->RenderTranslucentDetailObjects( CurrentViewOrigin(), CurrentViewForward(), CurrentViewRight(), CurrentViewUp(), nDetailLeafCount, pDetailLeafList );
@@ -6190,7 +6219,10 @@ void CBaseWorldView::DrawExecute( float waterHeight, view_id_t viewID, float wat
 				{
 					// Source can already have drawn the 3D sky or cleared to the far fog color.
 					bool preserveBackground = !( m_DrawFlags & DF_DRAWSKYBOX );
-					bDrawn = pInstalledRenderer->DrawMainView( *this, fogMaxDensity, preserveBackground, m_pRenderablesList );
+					bDrawn = pInstalledRenderer->DrawMainView( *this, fogMaxDensity, preserveBackground,
+						m_pMainView->DrawsViewModelsInScene(), m_pRenderablesList );
+					if ( bDrawn )
+						m_pMainView->SetSceneRendererDrewMainView();
 				}
 				if ( bDrawn )
 					pSceneRenderer = pInstalledRenderer;

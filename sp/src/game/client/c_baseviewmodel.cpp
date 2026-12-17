@@ -335,6 +335,38 @@ int C_BaseViewModel::DrawModel( int flags )
 }
 
 //-----------------------------------------------------------------------------
+// Purpose: The part of DrawModel after a STUDIO_RENDER draw, for a scene
+//			renderer that drew this view model itself.
+//-----------------------------------------------------------------------------
+void C_BaseViewModel::FinishExternalDraw()
+{
+	if ( m_nOldAnimationParity != m_nAnimationParity )
+	{
+		m_nOldAnimationParity = m_nAnimationParity;
+	}
+	C_BaseCombatWeapon *pWeapon = GetOwningWeapon();
+	if ( pWeapon )
+	{
+		pWeapon->ViewModelDrawn( this );
+	}
+}
+
+//-----------------------------------------------------------------------------
+// Purpose: True when DrawModel would draw the plain studio model: ready, not
+//			flipped and not drawn by the player or the weapon.
+//-----------------------------------------------------------------------------
+bool C_BaseViewModel::DrawsPlainModel()
+{
+	if ( !m_bReadyToDraw || ShouldFlipViewModel() )
+		return false;
+	C_BasePlayer *pPlayer = C_BasePlayer::GetLocalPlayer();
+	if ( pPlayer && pPlayer->IsOverridingViewmodel() )
+		return false;
+	C_BaseCombatWeapon *pWeapon = GetOwningWeapon();
+	return !pWeapon || !pWeapon->IsOverridingViewmodel();
+}
+
+//-----------------------------------------------------------------------------
 // Purpose: 
 //-----------------------------------------------------------------------------
 int C_BaseViewModel::InternalDrawModel( int flags )

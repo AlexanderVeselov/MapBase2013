@@ -34,6 +34,7 @@
 #include <cmath>
 #include <exception>
 #include <memory>
+#include <vector>
 
 ConVar r_rendernext("r_rendernext", "1", 0,
     "Use RenderNext for the main view. Set to 0 to compare against the original Source renderer.");
@@ -105,7 +106,8 @@ public:
     void LoadLevel(char const* level_name);
     // Release the level's scene before the engine loads the next map: a 32-bit process cannot hold both.
     void UnloadLevel();
-    bool RenderView(CViewSetup const& view_setup, float fog_max_density, bool preserve_background, CClientRenderablesList const* renderables);
+    bool RenderView(CViewSetup const& view_setup, float fog_max_density, bool preserve_background, bool view_models,
+        CClientRenderablesList const* renderables);
     bool RenderReflection(CViewSetup const& view_setup, float clip_z, float fog_max_density,
         CClientRenderablesList const* renderables);
     ISceneRenderer::AutoExposure_t UpdateAutoExposure(float min_exposure, float max_exposure, float current_exposure,
@@ -131,7 +133,7 @@ private:
         bool reflection) const;
     // This frame's light styles, the dynamic lights of world and the flashlight.
     FrameInputs GatherFrameInputs(WorldPartition::Id world);
-    void UpdateRenderableEntities(CClientRenderablesList const* renderables);
+    void UpdateRenderableEntities(CClientRenderablesList const* renderables, bool view_models);
 
 private:
     Renderer renderer_;
@@ -144,6 +146,8 @@ private:
     // GatherFrameInputs's storage.
     std::array<float, LightmapAtlas::kStyleCount> light_styles_ = {};
     std::array<RuntimeLight, Renderer::kMaxDynamicLights> dynamic_lights_ = {};
+    // The main view's detail sprites.
+    std::vector<DetailQuad> detail_quads_;
     // The player's flashlight, published each frame by CFlashlightEffect while it is on.
     Flashlight flashlight_ = {};
     int flashlight_frame_ = -1000;
@@ -252,6 +256,15 @@ ViewDesc SourceRenderNext::MakeViewDesc(CViewSetup const& view_setup, float fog_
     AngleVectors(view_setup.angles, &view.forward, &view.right, &view.up);
     view.z_near = view_setup.zNear;
     view.z_far = view_setup.zFar;
+    // CViewRender::DrawViewModels's view.
+    CViewSetup view_model_setup(view_setup);
+    view_model_setup.zNear = view_setup.zNearViewmodel;
+    view_model_setup.zFar = view_setup.zFarViewmodel;
+    view_model_setup.fov = view_setup.fovViewmodel;
+    view_model_setup.m_flAspectRatio = engine->GetScreenAspectRatio();
+    VMatrix view_model_view, view_model_projection, view_model_pixels;
+    render->GetMatricesForView(view_model_setup, &view_model_view, &view_model_projection, &view.view_model_projection,
+        &view_model_pixels);
     view.clip_z = clip_z;
 
     CMatRenderContextPtr render_context(materials);
@@ -298,7 +311,8 @@ FrameInputs SourceRenderNext::GatherFrameInputs(WorldPartition::Id world)
     return inputs;
 }
 
-bool SourceRenderNext::RenderView(CViewSetup const& view_setup, float fog_max_density, bool preserve_background, CClientRenderablesList const* renderables)
+bool SourceRenderNext::RenderView(CViewSetup const& view_setup, float fog_max_density, bool preserve_background,
+    bool view_models, CClientRenderablesList const* renderables)
 {
     if (!ready_ || !level_loaded_)
         return false;
@@ -329,9 +343,19 @@ bool SourceRenderNext::RenderView(CViewSetup const& view_setup, float fog_max_de
             flashlight_texture_ = texture_manager_.LoadTexture(backend.device, *backend.cmd_buffer,
                 backend.image_layouts, flashlight_.texture, SourceTextureManager::Usage::kSrgb);
         }
-        { frame_timing::Scope t("Entities"); UpdateRenderableEntities(renderables); }
-        renderer_.DrawMainView(output_, MakeViewDesc(view_setup, fog_max_density, -FLT_MAX, preserve_background, false),
-            GatherFrameInputs(scene.active_world), settings_);
+        adapter_.detail_props_.UpdateMaterial(scene);
+        { frame_timing::Scope t("Entities"); UpdateRenderableEntities(renderables, view_models); }
+        ViewDesc const view = MakeViewDesc(view_setup, fog_max_density, -FLT_MAX, preserve_background, false);
+        FrameInputs inputs = GatherFrameInputs(scene.active_world);
+        {
+            frame_timing::Scope t("DetailProps");
+            adapter_.detail_props_.Collect(view.origin, view.forward, view.right, view.up, view.tan_half_fov,
+                detail_quads_);
+        }
+        inputs.detail_quads = detail_quads_.data();
+        inputs.detail_quad_count = uint32_t(detail_quads_.size());
+        inputs.detail_material = adapter_.detail_props_.Material();
+        renderer_.DrawMainView(output_, view, inputs, settings_);
         composited_frame_ = gpGlobals->framecount;
         return true;
     }
@@ -368,7 +392,7 @@ bool SourceRenderNext::RenderReflection(CViewSetup const& view_setup, float clip
         WorldPartition::Id const world = renderer_.WorldAt(MainViewOrigin().Base(), settings_);
         FrameInputs const inputs = GatherFrameInputs(world);
         scene.track_motion = false;
-        { frame_timing::Scope t("ReflEntities"); UpdateRenderableEntities(renderables); }
+        { frame_timing::Scope t("ReflEntities"); UpdateRenderableEntities(renderables, false); }
         scene.track_motion = true;
         renderer_.DrawReflectionView(output_, MakeViewDesc(view_setup, fog_max_density, clip_z, false, true),
             inputs, settings_, world);
@@ -470,14 +494,14 @@ void SourceRenderNext::ReloadPipelines()
     }
 }
 
-void SourceRenderNext::UpdateRenderableEntities(CClientRenderablesList const* renderables)
+void SourceRenderNext::UpdateRenderableEntities(CClientRenderablesList const* renderables, bool view_models)
 {
     RenderBackendContext& backend = renderer_.Backend();
     RenderScene& scene = renderer_.Scene();
     renderer_.BeginEntityUpdate();
     {
         frame_timing::Scope t("Adapter");
-        adapter_.UpdateRenderableEntities(scene, renderables, backend.device, *backend.cmd_buffer,
+        adapter_.UpdateRenderableEntities(scene, renderables, view_models, backend.device, *backend.cmd_buffer,
             backend.image_layouts, texture_manager_, material_manager_);
     }
     {
@@ -515,10 +539,10 @@ public:
     void LevelInit(char const* map_name) override { if (renderer) renderer->LoadLevel(map_name); }
     void LevelShutdown() override { if (renderer) renderer->UnloadLevel(); }
 
-    bool DrawMainView(CViewSetup const& view, float fog_max_density, bool preserve_background,
+    bool DrawMainView(CViewSetup const& view, float fog_max_density, bool preserve_background, bool view_models,
         CClientRenderablesList const* renderables) override
     {
-        return renderer && renderer->RenderView(view, fog_max_density, preserve_background, renderables);
+        return renderer && renderer->RenderView(view, fog_max_density, preserve_background, view_models, renderables);
     }
     bool DrawReflectionView(CViewSetup const& view, float clip_z, float fog_max_density,
         CClientRenderablesList const* renderables) override

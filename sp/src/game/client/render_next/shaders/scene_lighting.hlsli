@@ -36,6 +36,10 @@ cbuffer CameraCB : register(b0)
     float g_flashlight_filter;         // PCF disk radius in texture space
     uint g_flashlight_slot;            // its shadow matrix in g_cascades
     float g_clip_z;                    // Source's height clip: geometry below is clipped (water reflection)
+    // View models (RenderInstance::kViewModel): world to clip with the view model field of view and
+    // z range, this frame and the last.
+    float4x4 g_view_model_view_projection;
+    float4x4 g_prev_view_model_view_projection;
 };
 
 uint LocalLightCount() { return g_local_flags & 65535u; }

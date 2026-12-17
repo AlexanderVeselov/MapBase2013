@@ -171,6 +171,7 @@ void SourceAdapter::UnloadWorld()
     build_cache_ = {};
     model_manager_.Reset();
     decal_manager_ = {};
+    detail_props_.Unload();
     renderable_entity_adapter_ = {};
     ResetStaticPropLightingWorld();
 }
@@ -190,6 +191,7 @@ void SourceAdapter::BuildWorldScene(char const* level_name, RenderScene& out_sce
     decal_manager_.BuildWorld(std::move(decal_data), out_scene, device, cmd_buffer, image_layouts, texture_manager,
         material_manager);
     light_adapter_.LoadWorldLights(resolved_level_name, out_scene);
+    detail_props_.Load(out_scene, device, cmd_buffer, image_layouts, texture_manager, material_manager);
     model_manager_.PreloadPrecachedModels(out_scene, device, cmd_buffer, image_layouts, texture_manager,
         material_manager);
     out_scene.world_instance_count = out_scene.instances.Size();
@@ -213,7 +215,7 @@ void SourceAdapter::BuildWorldScene(char const* level_name, RenderScene& out_sce
 }
 
 void SourceAdapter::UpdateRenderableEntities(RenderScene& scene, CClientRenderablesList const* renderables,
-    gpu::DevicePtr const& device, gpu::CommandBuffer& cmd_buffer,
+    bool view_models, gpu::DevicePtr const& device, gpu::CommandBuffer& cmd_buffer,
     std::unordered_map<gpu::Image*, gpu::ImageLayout>& image_layouts, SourceTextureManager& texture_manager,
     SourceMaterialManager& material_manager)
 {
@@ -222,7 +224,7 @@ void SourceAdapter::UpdateRenderableEntities(RenderScene& scene, CClientRenderab
         return;
     }
 
-    renderable_entity_adapter_.UpdateRenderableEntities(scene, renderables, build_cache_, model_manager_, device,
+    renderable_entity_adapter_.UpdateRenderableEntities(scene, renderables, view_models, build_cache_, model_manager_, device,
         cmd_buffer, image_layouts, texture_manager, material_manager);
     decal_manager_.Update(scene, device, cmd_buffer, image_layouts, texture_manager, material_manager);
 }

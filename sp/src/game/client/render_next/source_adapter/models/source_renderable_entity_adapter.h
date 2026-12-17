@@ -19,7 +19,9 @@ class SourceRenderableEntityAdapter
 {
 public:
     bool DrawsEntity(IClientRenderable const* renderable) const { return drawn_entities_.count(renderable) != 0; }
-    void UpdateRenderableEntities(RenderScene& scene, CClientRenderablesList const* renderables,
+    // view_models: also add the view models CViewRender::DrawViewModels would draw as plain
+    // models, as RenderInstance::kViewModel.
+    void UpdateRenderableEntities(RenderScene& scene, CClientRenderablesList const* renderables, bool view_models,
         SourceSceneBuildCache& build_cache, SourceModelManager& model_manager,
         gpu::DevicePtr const& device, gpu::CommandBuffer& cmd_buffer,
         std::unordered_map<gpu::Image*, gpu::ImageLayout>& image_layouts, SourceTextureManager& texture_manager,

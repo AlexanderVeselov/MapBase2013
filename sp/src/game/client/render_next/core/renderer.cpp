@@ -417,8 +417,10 @@ void Renderer::PrepareFrame(ViewDesc const& view, FrameInputs const& inputs, Ren
         float flashlight_filter;
         uint32_t flashlight_slot;
         float clip_z;
+        VMatrix view_model_view_projection;
+        VMatrix previous_view_model_view_projection;
     };
-    static_assert(sizeof(CameraFrameData) == 368 && sizeof(CameraFrameData) <= 512, "CameraCB layout and render_backend.cpp camera_size");
+    static_assert(sizeof(CameraFrameData) == 496 && sizeof(CameraFrameData) <= 512, "CameraCB layout and render_backend.cpp camera_size");
 
     viewport_width_ = resources.color_texture->GetWidth();
     viewport_height_ = resources.color_texture->GetHeight();
@@ -476,6 +478,13 @@ void Renderer::PrepareFrame(ViewDesc const& view, FrameInputs const& inputs, Ren
     camera_frame_data.local_flags = scene_.local_atlas && !secondary ? scene_.lightmap_atlas.world_light_count : 0;
     if (debug_view_ == 10 && !secondary) camera_frame_data.local_flags |= 65536u;
     camera_frame_data.clip_z = view.clip_z;
+    VMatrix view_model;
+    MatrixTranspose(view.view_model_projection, view_model);
+    camera_frame_data.view_model_view_projection = view_model;
+    camera_frame_data.previous_view_model_view_projection = has_previous_view_projection_ && !secondary
+        ? previous_view_model_matrix_ : view_model;
+    if (!secondary)
+        current_view_model_matrix_ = view_model;
     if (Flashlight const* flashlight = inputs.flashlight)
     {
         VMatrix world_to_texture;
@@ -557,6 +566,12 @@ void Renderer::DrawScene(bool preserve_background, FrameInputs const& inputs, Re
     task_context.output_scale = view_output_scale_;
     task_context.frame_index = inputs.frame_index;
     task_context.frame_time = inputs.frame_time;
+    if (!secondary)
+    {
+        task_context.detail_quads = inputs.detail_quads;
+        task_context.detail_quad_count = inputs.detail_quad_count;
+        task_context.detail_material = inputs.detail_material;
+    }
     (secondary ? reflection_graph_ : render_graph_).Execute(task_context);
 }
 
@@ -577,6 +592,7 @@ void Renderer::FinalizeFrame(OutputTarget& output, bool preserve_background, Fra
     exposure_frame_ = auto_exposure_task_.Resolve(&exposure_measurement_) ? int64_t(inputs.frame_index) : -1;
     bloom_frame_ = bloom_enabled_ ? int64_t(inputs.frame_index) : -1;
     previous_view_projection_matrix_ = current_view_projection_matrix_;
+    previous_view_model_matrix_ = current_view_model_matrix_;
     has_previous_view_projection_ = true;
     scene_.grid_staging.reset();
     output.CompositeFrame(preserve_background, false);

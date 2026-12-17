@@ -5,6 +5,25 @@
 #include <cstdint>
 #include <string>
 
+// One quad of a detail sprite, as Source's detail object system emits it: the corners are
+// origin + sway, origin + height, origin + height + width and origin + width + sway, with the
+// texture coordinates uv_ul at the first corner and uv_lr at the third. The color is RGBA8 in
+// gamma space: vertex color, which the shader converts to linear, and the fade alpha.
+struct DetailQuad
+{
+    Vector origin;
+    uint32_t color = 0;
+    Vector width;
+    float padding0 = 0.0f;
+    Vector height;
+    float padding1 = 0.0f;
+    Vector sway;
+    float padding2 = 0.0f;
+    float uv_ul[2] = {};
+    float uv_lr[2] = {};
+};
+static_assert(sizeof(DetailQuad) == 80, "DetailQuad must match render_detail.vs");
+
 struct Vertex
 {
     Vector pos;
@@ -67,6 +86,9 @@ struct RenderInstance
     static constexpr uint32_t kColorOnly = 3;
     // Overlays and decals: drawn over the opaque scene before translucents, never cast shadows.
     static constexpr uint32_t kDecal = 4;
+    // View models: drawn in the main view only, with the view model projection in front of the
+    // scene. They cast no shadows and are not traced.
+    static constexpr uint32_t kViewModel = 5;
     static constexpr uint32_t kInvalidAmbientCubeOffset = UINT32_MAX;
     static constexpr uint32_t kInvalidBoneOffset = UINT32_MAX;
     static constexpr uint32_t kVisible = 1;

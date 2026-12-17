@@ -5,6 +5,7 @@
 #include "../backend/render_backend.h"
 #include "../core/texture_table.h"
 #include "../core/render_scene.h"
+#include "../core/render_types.h"
 
 #include <algorithm>
 
@@ -50,6 +51,13 @@ void DrawSceneTask::Initialize(gpu::DevicePtr const& device, gpu::BufferPtr cons
     shadowmap_sampler_ = device->GetSampler(shadowmap_sampler_desc);
 
     descriptor_set_ = pipelines_[0].pipeline->CreateDescriptorSet();
+    detail_descriptor_set_.reset();
+    bound_detail_buffer_ = nullptr;
+    if (pipelines_[0].detail)
+    {
+        detail_descriptor_set_ = pipelines_[0].detail->CreateDescriptorSet();
+        detail_descriptor_set_->SetSkipMissingBindings(true);
+    }
     depth_descriptor_set_.reset();
     if (pipelines_[0].depth)
     {
@@ -134,6 +142,14 @@ void DrawSceneTask::CreatePipelines(bool hdr)
         // linear HDR target the shader converts the modulation to linear light instead.
         decal_desc.color_attachment_formats[0] = color_format;
         pipelines.decal_modulate = device_->CreateGraphicsPipeline(decal_desc);
+
+        // CDetailObjectSystem draws its sprites with UnlitGeneric $translucent $nocull.
+        gpu::GraphicsPipelineDesc detail_desc = nocull_desc;
+        detail_desc.vs_filename = "render_detail.vs";
+        auto& detail_blend = detail_desc.color_blend_attachments[0];
+        detail_blend.dst_color_blend_factor = gpu::BlendFactor::kOneMinusSrcAlpha;
+        detail_blend.color_write_mask = gpu::kColorWriteR | gpu::kColorWriteG | gpu::kColorWriteB | gpu::kColorWriteA;
+        pipelines.detail = device_->CreateGraphicsPipeline(detail_desc);
     }
 }
 
@@ -209,6 +225,36 @@ void DrawSceneTask::UpdateSceneBindings(gpu::BufferPtr const& camera_buffer, Ren
     bind(*descriptor_set_);
     if (depth_descriptor_set_)
         bind(*depth_descriptor_set_);
+    if (detail_descriptor_set_)
+    {
+        bind(*detail_descriptor_set_);
+        bound_detail_buffer_ = nullptr;
+    }
+}
+
+void DrawSceneTask::DrawDetailQuads(RenderTaskContext& context, gpu::GraphicsPipelinePtr const& pipeline)
+{
+    if (!pipeline || !detail_descriptor_set_ || !context.detail_quads || context.detail_quad_count == 0)
+        return;
+
+    auto& commands = *context.backend.cmd_buffer;
+    size_t const size = size_t(context.detail_quad_count) * sizeof(DetailQuad);
+    if (!detail_buffer_ || detail_buffer_->GetSize() < size)
+    {
+        // Grow by half again so that a slowly growing count does not reallocate every frame.
+        detail_buffer_ = device_->CreateBuffer(size + size / 2, sizeof(DetailQuad), gpu::BufferFlags::kNone);
+    }
+    UploadBufferData(context.backend.device, commands, detail_staging_buffer_, detail_buffer_,
+        context.detail_quads, size);
+    if (detail_buffer_.get() != bound_detail_buffer_)
+    {
+        detail_descriptor_set_->BindBuffer(*detail_buffer_, 17);
+        bound_detail_buffer_ = detail_buffer_.get();
+    }
+    commands.BindPipeline(pipeline);
+    commands.BindDescriptorSet(detail_descriptor_set_);
+    commands.SetRootConstants(&context.detail_material, sizeof(context.detail_material));
+    commands.Draw(context.detail_quad_count * 6);
 }
 
 char const* DrawSceneTask::GetName() const
@@ -259,6 +305,8 @@ void DrawSceneTask::Execute(RenderTaskContext& context)
     gpu::BufferPtr const& index_buffer = context.scene.indices.GpuBuffer();
     if (!vertex_buffer || !index_buffer || context.scene.instances.Size() == 0)
     {
+        if (pass_type_ == PassType::kTranslucent)
+            DrawDetailQuads(context, pipelines.detail);
         return;
     }
 
@@ -276,7 +324,8 @@ void DrawSceneTask::Execute(RenderTaskContext& context)
     {
         RenderInstance const& instance = context.scene.instances[instance_index];
         if (!context.scene.InActiveWorld(instance_index) || instance.index_count == 0 || instance.is_visible == RenderInstance::kHidden
-            || instance.is_visible == RenderInstance::kShadowOnly)
+            || instance.is_visible == RenderInstance::kShadowOnly
+            || (instance.is_visible == RenderInstance::kViewModel && context.secondary_view))
         {
             return;
         }
@@ -335,6 +384,7 @@ void DrawSceneTask::Execute(RenderTaskContext& context)
         draws_.Add(index, instance, (material.flags & Material::kDecalModulate) ? kDecalModulate
             : material.blend == Material::kAdditive ? kDecalAdditive : kDecal);
     }
+    uint32_t const decal_draw_end = draws_.DrawCount();
 
     std::stable_sort(transparent_draws.begin(), transparent_draws.end(),
         [](TransparentDraw const& a, TransparentDraw const& b) { return a.depth > b.depth; });
@@ -348,6 +398,8 @@ void DrawSceneTask::Execute(RenderTaskContext& context)
     }
     if (draws_.DrawCount() == 0)
     {
+        if (pass_type_ == PassType::kTranslucent)
+            DrawDetailQuads(context, pipelines.detail);
         return;
     }
 
@@ -368,8 +420,24 @@ void DrawSceneTask::Execute(RenderTaskContext& context)
             first = end;
         }
     }
+    // Detail sprites follow the decals and precede the sorted translucent surfaces.
+    bool details_drawn = pass_type_ != PassType::kTranslucent;
+    auto draw_details = [&]()
+    {
+        if (details_drawn)
+            return;
+        details_drawn = true;
+        if (!srgb_color)
+        {
+            set_render_targets(true);
+            srgb_color = true;
+        }
+        DrawDetailQuads(context, pipelines.detail);
+    };
     for (uint32_t first = 0; first < draws_.DrawCount();)
     {
+        if (first >= decal_draw_end)
+            draw_details();
         uint32_t const variant = draws_[first].variant;
         uint32_t const end = draws_.VariantEnd(first);
         // DecalModulate writes the gamma-space framebuffer; every other blended draw writes linear color.
@@ -385,4 +453,5 @@ void DrawSceneTask::Execute(RenderTaskContext& context)
         draws_.RecordRange(context.backend, pipeline, descriptor_set_, first, end);
         first = end;
     }
+    draw_details();
 }

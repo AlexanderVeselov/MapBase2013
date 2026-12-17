@@ -18,6 +18,7 @@ struct PSInput
     float4 tangent : TEXCOORD13;
     nointerpolation uint use_coverage : TEXCOORD14;
     nointerpolation uint instance_id : TEXCOORD15;
+    nointerpolation uint view_model : TEXCOORD16;
 };
 
 static const uint RENDER_NEW_MAX_TEXTURES = 2048;
@@ -812,7 +813,8 @@ float4 ShadeSurface(PSInput input, bool translucent_pass, bool front_face)
         return float4(EncodeSceneColor(s_envmap_active ? (s_traced_reflection.a > 0.0f
             ? s_traced_reflection.rgb : float3(0.25f, 0.0f, 0.25f)) : 0.0f), 1);
     color *= g_linear_tone_scale;
-    if (g_fog_mode != 0 && (material.flags & MATERIAL_NO_FOG) == 0)
+    // Source draws the view models after DisableFog.
+    if (g_fog_mode != 0 && (material.flags & MATERIAL_NO_FOG) == 0 && input.view_model == 0)
         color = lerp(color, material.blend == 2 ? 0.0f : SrgbToLinear(g_fog_color), ComputeFogFactor(input.world_position));
     float out_alpha = (material.flags & MATERIAL_OPAQUE_ALPHA) != 0 ? 1.0f : alpha * input.modulation.a;
     // Blended passes render through the sRGB view so blending happens in linear space, as Source's

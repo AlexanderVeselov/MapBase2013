@@ -42,7 +42,7 @@ bool IsTraced(RenderScene const& scene, RenderInstance const& instance)
 {
     if (instance.index_count < 3 || instance.material_index >= scene.materials.Size())
         return false;
-    if (instance.is_visible == RenderInstance::kDecal)
+    if (instance.is_visible == RenderInstance::kDecal || instance.is_visible == RenderInstance::kViewModel)
         return false;
     return scene.materials[instance.material_index].blend == Material::kOpaque;
 }
