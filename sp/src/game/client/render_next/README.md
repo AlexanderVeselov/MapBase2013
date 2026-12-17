@@ -30,9 +30,10 @@ resources, so Source's later passes depth-test against RenderNext's geometry.
 
 ```
 render_next/
-  render_next.cpp/.h   RenderNext as Source's scene renderer (see "Integration")
-  core/                Renderer types without Source dependencies: settings, scene, render graph,
-                       task contract, texture table and output target interfaces, logging
+  render_next.cpp/.h   RenderNext as Source's scene renderer (see "Integration"): turns Source's
+                       views, settings and entities into the Renderer's inputs
+  core/                The Renderer and its types without Source dependencies: settings, scene,
+                       render graph, task contract, texture table and output target interfaces, logging
   backend/             GPU resources on GpuApi (D3D12): render targets, scene buffers, instanced draws
   tasks/               Render graph tasks: scene draws, sky, shadows, ray tracing, TAA,
                        post-processing, auto exposure
@@ -44,6 +45,11 @@ render_next/
 Only `source_adapter/` and `render_next.cpp` include Source headers for engine data. The core,
 backend and tasks reach Source only through the interfaces in `core/`: `RenderSettings`,
 `TextureTable`, `OutputTarget` and the `rn::Log` callback.
+
+The `Renderer` (`core/renderer.h`) owns the GPU scene, the render graphs and the camera history.
+Each view, the host passes it plain data: a `ViewDesc` (matrices, camera basis, fog, exposure) and
+the frame's `FrameInputs` (light styles, dynamic lights, flashlight). The host loads the level by
+filling `Renderer::Scene()` directly.
 
 ## Building
 

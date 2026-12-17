@@ -4,11 +4,40 @@
 #include "../core/render_scene.h"
 #include "../core/render_settings.h"
 #include "convar.h"
+#include "materialsystem/imaterialsystemhardwareconfig.h"
 
 #include <algorithm>
 
+// Also read by the BSP loader and the video options.
+ConVar r_dynamic_shadows("r_dynamic_shadows", "0", FCVAR_ARCHIVE,
+    "RenderNext: dynamic sun and local shadows (r_dynamic_shadows_local). Sun mode: "
+    "1 = cascaded shadow maps, 2 = ray traced with RadeonRays (experimental).",
+    true, 0.0f, true, 2.0f);
+
 namespace
 {
+// Features.
+ConVar r_rendernext_hdr("r_rendernext_hdr", "0", FCVAR_ARCHIVE,
+    "RenderNext: render into a linear 16-bit float target and encode it in a post-processing pass "
+    "(the new post-processing pipeline). 0 = 8-bit sRGB scene target, as Source.", true, 0.0f, true, 1.0f);
+ConVar r_rendernext_taa("r_rendernext_taa", "1", FCVAR_ARCHIVE,
+    "Enable RenderNext temporal anti-aliasing (sub-pixel projection jitter and history resolve).", true, 0.0f, true, 1.0f);
+ConVar r_rendernext_world_partition("r_rendernext_world_partition", "1", 0,
+    "Restrict RenderNext views, local lights and shadow casters to the camera's connected BSP world.");
+ConVar r_dynamic_shadows_local_debug("r_dynamic_shadows_local_debug", "0", 0,
+    "Display the RGB fraction blocked by local shadows (black = unchanged).");
+ConVar r_dynamic_shadows_local("r_dynamic_shadows_local", "1", FCVAR_ARCHIVE,
+    "Evaluate local BSP lights per pixel with static and dynamic shadow maps. Requires r_dynamic_shadows.");
+ConVar r_rendernext_rt_reflections("r_rendernext_rt_reflections", "0", FCVAR_ARCHIVE,
+    "RenderNext: replace the cubemap reflections of opaque surfaces with mirror rays traced with RadeonRays, "
+    "shaded with static lighting (experimental). 2 = show only the traced reflections (purple: cubemap kept).",
+    true, 0.0f, true, 2.0f);
+ConVar r_rendernext_autoexposure("r_rendernext_autoexposure", "2", FCVAR_ARCHIVE,
+    "RenderNext with r_rendernext_hdr 1 and mat_hdr_level 2: meter auto exposure on the HDR scene color. "
+    "0 = Source's histogram of the 8-bit framebuffer, 1 = Source's algorithm on the HDR color, "
+    "2 = modern: center-weighted log histogram, percentile window average, adaptation in EV.",
+    true, 0.0f, true, 2.0f);
+
 // Post-processing.
 ConVar r_rendernext_tonemapper("r_rendernext_tonemapper", "2", FCVAR_ARCHIVE,
     "RenderNext with r_rendernext_hdr 1: 0 = clip like Source's 8-bit framebuffer, 1 = AgX, "
@@ -177,6 +206,19 @@ void ReadSourceRenderSettings(RenderSettings& out)
     local.only_light = r_dynamic_shadows_local_only.GetInt();
     local.stats = Unsigned(r_dynamic_shadows_local_stats);
     local.quality = r_dynamic_shadows_local_quality.GetFloat();
+
+    out.hdr = r_rendernext_hdr.GetBool();
+    out.taa.enabled = r_rendernext_taa.GetBool();
+    out.world_partition = r_rendernext_world_partition.GetBool();
+    out.shadows.sun = Unsigned(r_dynamic_shadows);
+    out.shadows.local = r_dynamic_shadows_local.GetBool();
+    out.shadows.local_debug = r_dynamic_shadows_local_debug.GetBool();
+    out.rt.reflections = Unsigned(r_rendernext_rt_reflections);
+    // RenderNext meters the HDR color only with Source's integer HDR and its dynamic tone mapping on.
+    static ConVarRef mat_dynamic_tonemapping("mat_dynamic_tonemapping");
+    bool const host_tonemapping = mat_dynamic_tonemapping.IsValid() && mat_dynamic_tonemapping.GetBool()
+        && g_pMaterialSystemHardwareConfig->GetHDRType() == HDR_TYPE_INTEGER;
+    out.exposure.mode = host_tonemapping ? Unsigned(r_rendernext_autoexposure) : 0u;
 
     out.indirect_draws = r_rendernext_indirect.GetBool();
     out.hitch_ms = r_rendernext_hitch_ms.GetFloat();

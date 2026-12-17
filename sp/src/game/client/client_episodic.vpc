@@ -153,6 +153,8 @@ $Project "Client (Episodic)"
 			}
 			$Folder "Core"
 			{
+				$File "render_next\core\renderer.cpp"
+				$File "render_next\core\renderer.h"
 				$File "render_next\core\frame_timing.cpp"
 				{
 					$Configuration

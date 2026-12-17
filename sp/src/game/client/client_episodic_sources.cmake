@@ -27,6 +27,7 @@ set(CLIENT_RENDER_NEW_SOURCES
     "${SOURCE_SDK_ROOT}/game/client/render_next/source_adapter/models/source_model_manager.cpp"
     "${SOURCE_SDK_ROOT}/game/client/render_next/source_adapter/materials/source_texture_manager.cpp"
     "${SOURCE_SDK_ROOT}/game/client/render_next/core/render_graph.cpp"
+    "${SOURCE_SDK_ROOT}/game/client/render_next/core/renderer.cpp"
     "${SOURCE_SDK_ROOT}/game/client/render_next/core/frame_timing.cpp"
     "${SOURCE_SDK_ROOT}/game/client/render_next/core/log.cpp"
     "${SOURCE_SDK_ROOT}/game/client/render_next/source_adapter/source_render_settings.cpp"

@@ -7,6 +7,19 @@
 // host themselves. The defaults are the host's defaults.
 struct RenderSettings
 {
+    // Linear RGBA16F scene color with RenderNext's post-processing; otherwise an 8-bit sRGB scene
+    // target like the host's.
+    bool hdr = false;
+    // Restrict views, local lights and shadow casters to the camera's connected world.
+    bool world_partition = true;
+
+    struct Shadows
+    {
+        uint32_t sun = 0;      // 0: baked, 1: cascaded shadow maps, 2: ray traced
+        bool local = true;     // per-pixel local lights with shadow maps, while sun is not 0
+        bool local_debug = false; // show the fraction of light the local shadows block
+    } shadows;
+
     struct PostProcess
     {
         // HDR output: 0 = clip like an 8-bit framebuffer, 1 = AgX, 2 = Khronos PBR Neutral,
@@ -23,6 +36,9 @@ struct RenderSettings
 
     struct Exposure
     {
+        // Auto exposure on the HDR scene color: 0 = the host meters its framebuffer, 1 = Source's
+        // algorithm, 2 = center-weighted log histogram with adaptation in EV.
+        uint32_t mode = 2;
         // Mode 2: the percentile window averaged by the metering, and the center weight.
         float low_percent = 50.0f;
         float high_percent = 95.0f;
@@ -47,6 +63,7 @@ struct RenderSettings
 
     struct Taa
     {
+        bool enabled = true;
         uint32_t history_filter = 1;
     } taa;
 
@@ -56,6 +73,7 @@ struct RenderSettings
         uint32_t sun_rays = 4;
         bool shadow_alpha_test = true;
         uint32_t alpha_layers = 4;
+        uint32_t reflections = 0; // mirror reflections: 1 = traced, 2 = show only the traced ones
         uint32_t reflections_debug = 0;
     } rt;
 
