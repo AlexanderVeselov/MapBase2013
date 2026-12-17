@@ -21,7 +21,7 @@ struct PSInput
     nointerpolation uint view_model : TEXCOORD16;
 };
 
-static const uint RENDER_NEW_MAX_TEXTURES = 2048;
+static const uint RENDER_NEW_MAX_TEXTURES = 8192;
 static const uint RENDER_NEXT_MAX_SHADOWMAPS = 4;
 
 #if !defined(RN_SURFACE_COMPUTE) && !defined(RN_PREPASS)

@@ -10,7 +10,7 @@
 //   reflection rays (g_mode 1): the hit is recorded for rt_reflect_shade.cs; misses and sky faces
 //   record nothing and keep the cubemap.
 
-static const uint RENDER_NEW_MAX_TEXTURES = 2048;
+static const uint RENDER_NEW_MAX_TEXTURES = 8192;
 static const uint kModeShadow = 0;
 static const uint kModeReflection = 1;
 

@@ -10,7 +10,7 @@ class TextureTable
 {
 public:
     // Descriptor array size: texture ids are below this limit.
-    static constexpr uint32_t kTextureLimit = 2048;
+    static constexpr uint32_t kTextureLimit = 8192;
 
     virtual ~TextureTable() = default;
     virtual uint32_t GetTextureCount() const = 0;

@@ -19,7 +19,7 @@ cbuffer g_RootConstants : register(b1)
     uint g_hdr_output; // r_rendernext_hdr: write linear, unclamped color
 };
 
-static const uint RENDER_NEXT_MAX_TEXTURES = 2048;
+static const uint RENDER_NEXT_MAX_TEXTURES = 8192;
 
 Texture2D g_textures[RENDER_NEXT_MAX_TEXTURES] : register(t0, space1);
 SamplerState g_sky_sampler : register(s0, space2);
