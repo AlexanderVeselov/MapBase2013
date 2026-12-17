@@ -456,12 +456,17 @@ class CSkyboxView : public CRendering3dView
 public:
 	CSkyboxView(CViewRender *pMainView) : 
 		CRendering3dView( pMainView ),
-		m_pSky3dParams( NULL )
+		m_pSky3dParams( NULL ),
+		m_bForMainView( false )
 	  {
 	  }
 
 	bool			Setup( const CViewSetup &view, int *pClearFlags, SkyboxVisibility_t *pSkyboxVisible );
 	void			Draw();
+
+	// The skybox behind the main view: only that one is left to the scene renderer,
+	// not those of monitors or intros.
+	void			SetForMainView() { m_bForMainView = true; }
 
 protected:
 
@@ -479,6 +484,7 @@ protected:
 	sky3dparams_t *	PreRender3dSkyboxWorld( SkyboxVisibility_t nSkyboxVisible );
 
 	sky3dparams_t *m_pSky3dParams;
+	bool m_bForMainView;
 };
 
 //-----------------------------------------------------------------------------
@@ -2238,6 +2244,7 @@ void CViewRender::RenderView( const CViewSetup &view, int nClearFlags, int whatT
 #ifndef MAPBASE // Moved to respective ViewDrawScenes() for script_intro skybox fix
 		// if the 3d skybox world is drawn, then don't draw the normal skybox
 		CSkyboxView *pSkyView = new CSkyboxView( this );
+		pSkyView->SetForMainView();
 		if ( ( bDrew3dSkybox = pSkyView->Setup( view, &nClearFlags, &nSkyboxVisible ) ) != false )
 		{
 			AddViewToScene( pSkyView );
@@ -2268,6 +2275,7 @@ void CViewRender::RenderView( const CViewSetup &view, int nClearFlags, int whatT
 
 			// if the 3d skybox world is drawn, then don't draw the normal skybox
 			CSkyboxView *pSkyView = new CSkyboxView( this );
+			pSkyView->SetForMainView();
 			if ( ( bDrew3dSkybox = pSkyView->Setup( view, &nClearFlags, &nSkyboxVisible ) ) != false )
 			{
 				AddViewToScene( pSkyView );
@@ -5538,7 +5546,7 @@ void CSkyboxView::DrawInternal( view_id_t iSkyBoxViewID, bool bInvokePreAndPostR
 	// behind them, so Source must not have cleared to its own sky color.
 	ISceneRenderer *pSceneRenderer = NULL;
 	ISceneRenderer *pInstalledRenderer = m_pMainView->GetSceneRenderer();
-	if ( iSkyBoxViewID == VIEW_3DSKY && !pRenderTarget && ( m_DrawFlags & DF_DRAWSKYBOX ) && pInstalledRenderer )
+	if ( m_bForMainView && iSkyBoxViewID == VIEW_3DSKY && !pRenderTarget && ( m_DrawFlags & DF_DRAWSKYBOX ) && pInstalledRenderer )
 	{
 		// Raw DX9 calls must see the active hardware view in Source's submission order.
 		CMatRenderContextPtr pHardwareContext( materials );
@@ -6243,8 +6251,24 @@ void CBaseWorldView::DrawExecute( float waterHeight, view_id_t viewID, float wat
 				{
 					// Source can already have drawn the 3D sky or cleared to the far fog color.
 					bool preserveBackground = !( m_DrawFlags & DF_DRAWSKYBOX );
+					// DrawTranslucentRenderables: the leaves in view whose detail sprites
+					// BuildDetailObjectRenderLists marked this frame.
+					// DrawTranslucentRenderablesNoWorld draws none.
+					LeafIndex_t *pDetailLeaves = NULL;
+					int nDetailLeafCount = 0;
+					if ( m_pWorldListInfo && r_drawtranslucentworld.GetBool() )
+					{
+						pDetailLeaves = (LeafIndex_t *)stackalloc( m_pWorldListInfo->m_LeafCount * sizeof( LeafIndex_t ) );
+						int buildNumber = m_pMainView->BuildWorldListsNumber();
+						for ( int i = 0; i < m_pWorldListInfo->m_LeafCount; ++i )
+						{
+							LeafIndex_t leaf = m_pWorldListInfo->m_pLeafList[i];
+							if ( ClientLeafSystem()->ShouldDrawDetailObjectsInLeaf( leaf, buildNumber ) )
+								pDetailLeaves[nDetailLeafCount++] = leaf;
+						}
+					}
 					bDrawn = pInstalledRenderer->DrawMainView( *this, fogMaxDensity, preserveBackground,
-						m_pMainView->DrawsViewModelsInScene(), m_pRenderablesList );
+						m_pMainView->DrawsViewModelsInScene(), m_pRenderablesList, pDetailLeaves, nDetailLeafCount );
 					if ( bDrawn )
 						m_pMainView->SetSceneRendererDrewMainView();
 				}

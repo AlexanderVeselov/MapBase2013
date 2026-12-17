@@ -441,15 +441,12 @@ void SourceRenderableEntityAdapter::UpdateRenderableEntities(RenderScene& scene,
     }
 
     // CViewRender::DrawViewModels draws the leaf system's view model renderables.
-    std::unordered_set<IClientRenderable const*> view_model_set;
+    view_models_.RemoveAll();
+    view_model_scratch_.RemoveAll();
     if (view_models)
     {
-        CUtlVector<IClientRenderable*> opaque, translucent;
-        ClientLeafSystem()->CollateViewModelRenderables(opaque, translucent);
-        for (IClientRenderable* renderable : opaque)
-            view_model_set.insert(renderable);
-        for (IClientRenderable* renderable : translucent)
-            view_model_set.insert(renderable);
+        ClientLeafSystem()->CollateViewModelRenderables(view_models_, view_model_scratch_);
+        view_models_.AddVectorToTail(view_model_scratch_);
     }
 
     for (int entity_index = 0; entity_index <= highest_entity_index; ++entity_index)
@@ -476,7 +473,7 @@ void SourceRenderableEntityAdapter::UpdateRenderableEntities(RenderScene& scene,
         if (client_class && !V_strcmp(client_class->m_pNetworkName, "CFuncAreaPortalWindow"))
             continue;
         C_BaseAnimating* base_animating = base_entity ? base_entity->GetBaseAnimating() : nullptr;
-        bool const view_model = view_model_set.count(renderable) != 0;
+        bool const view_model = view_models_.Find(renderable) != view_models_.InvalidIndex();
         if (base_animating && base_animating->IsViewModel()
             && (!view_model || !static_cast<C_BaseViewModel*>(base_animating)->DrawsPlainModel()))
         {

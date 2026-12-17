@@ -191,7 +191,7 @@ void SourceAdapter::BuildWorldScene(char const* level_name, RenderScene& out_sce
     decal_manager_.BuildWorld(std::move(decal_data), out_scene, device, cmd_buffer, image_layouts, texture_manager,
         material_manager);
     light_adapter_.LoadWorldLights(resolved_level_name, out_scene);
-    detail_props_.Load(out_scene, device, cmd_buffer, image_layouts, texture_manager, material_manager);
+    detail_props_.Load();
     model_manager_.PreloadPrecachedModels(out_scene, device, cmd_buffer, image_layouts, texture_manager,
         material_manager);
     out_scene.world_instance_count = out_scene.instances.Size();

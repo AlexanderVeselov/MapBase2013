@@ -168,7 +168,7 @@ float2 LocalVisibility(uint id, LocalBinding light, float3 p, float3 normal, boo
     float visible = StaticVisibility(id,light,p,normal);
     float2 result = visible;
     // Near a model's terminator only the BSP shadows it (TerminatorBlend).
-    [branch] if (dynamicShadows && visible > 0 && light.faces)
+    [branch] if (dynamicShadows && visible > 0 && light.faces && !s_view_model)
         result.y *= 1 - DynamicOcclusion(light,p,normal) * TerminatorBlend(normalize(light.origin - p));
     return result;
 }

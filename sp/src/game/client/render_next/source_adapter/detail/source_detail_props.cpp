@@ -23,18 +23,7 @@ extern ConVar r_DrawDetailProps;
 
 namespace
 {
-constexpr float kCellSize = 512.0f;
 constexpr char const* kDefaultMaterial = "detail/detailsprites";
-
-int32_t CellCoordinate(float value)
-{
-    return int32_t(std::floor(value / kCellSize));
-}
-
-uint64_t CellKey(Vector const& position)
-{
-    return (uint64_t(uint32_t(CellCoordinate(position.x))) << 32) | uint32_t(CellCoordinate(position.y));
-}
 
 bool LoadLump(int lump_id, CUtlMemory<unsigned char>& memory, int& size)
 {
@@ -66,15 +55,14 @@ void SourceDetailProps::Unload()
     dict_flipped_.clear();
     sprites_.clear();
     styles_.clear();
-    cells_.clear();
+    leaves_.clear();
     visible_.clear();
     material_ = 0;
-    source_material_ = nullptr;
+    source_material_.Shutdown();
+    material_resolved_ = false;
 }
 
-void SourceDetailProps::Load(RenderScene& scene, gpu::DevicePtr const& device, gpu::CommandBuffer& cmd_buffer,
-    std::unordered_map<gpu::Image*, gpu::ImageLayout>& image_layouts, SourceTextureManager& texture_manager,
-    SourceMaterialManager& material_manager)
+void SourceDetailProps::Load()
 {
     Unload();
 
@@ -99,28 +87,6 @@ void SourceDetailProps::Load(RenderScene& scene, gpu::DevicePtr const& device, g
         entry = {lump.m_UL, lump.m_LR, lump.m_TexUL, lump.m_TexLR};
     }
 
-    // CDetailObjectSystem::LevelInitPostEntity (Mapbase): the world's detail material, and the
-    // texture coordinates adjusted for a non-square texture by its integer width / height.
-    char const* material_name = kDefaultMaterial;
-    C_World* world = GetClientWorldEntity();
-    if (world && world->GetDetailSpriteMaterial() && *world->GetDetailSpriteMaterial())
-        material_name = world->GetDetailSpriteMaterial();
-    IMaterial* material = materials->FindMaterial(material_name, TEXTURE_GROUP_OTHER);
-    if (material && !material->IsErrorMaterial() && material->GetMappingHeight() > 0)
-    {
-        float const ratio = float(material->GetMappingWidth() / material->GetMappingHeight());
-        if (ratio > 1.0f)
-        {
-            for (SpriteDict& entry : dict_)
-            {
-                entry.tex_ul.y *= ratio;
-                entry.tex_lr.y *= ratio;
-            }
-        }
-    }
-    dict_flipped_ = dict_;
-    for (SpriteDict& entry : dict_flipped_)
-        std::swap(entry.tex_ul.x, entry.tex_lr.x);
 
     int const object_count = buffer.GetInt();
     sprites_.reserve(Max(object_count, 0));
@@ -143,6 +109,7 @@ void SourceDetailProps::Load(RenderScene& scene, gpu::DevicePtr const& device, g
         sprite.first_style = lump.m_LightStyles;
         sprite.style_count = lump.m_LightStyleCount;
         sprite.sprite = lump.m_DetailModel;
+        sprite.leaf = lump.m_Leaf;
         sprite.orientation = lump.m_Orientation;
         sprite.flipped = flipped;
         sprite.scale = lump.m_flScale;
@@ -197,22 +164,51 @@ void SourceDetailProps::Load(RenderScene& scene, gpu::DevicePtr const& device, g
 
     if (sprites_.empty())
         return;
-    material_ = material_manager.LoadMaterial(device, cmd_buffer, image_layouts, scene, texture_manager, material_name);
-    if (material && !material->IsErrorMaterial() && material->HasProxy())
-        source_material_ = material;
 
-    // Bucket the sprites in a grid for the per-view distance query.
+    // Group the sprites by leaf, as CClientLeafSystem lists them.
     std::stable_sort(sprites_.begin(), sprites_.end(),
-        [](Sprite const& a, Sprite const& b) { return CellKey(a.origin) < CellKey(b.origin); });
+        [](Sprite const& a, Sprite const& b) { return a.leaf < b.leaf; });
     for (uint32_t i = 0; i < sprites_.size();)
     {
-        uint64_t const key = CellKey(sprites_[i].origin);
         uint32_t end = i + 1;
-        while (end < sprites_.size() && CellKey(sprites_[end].origin) == key)
+        while (end < sprites_.size() && sprites_[end].leaf == sprites_[i].leaf)
             ++end;
-        cells_[key] = {i, end};
+        leaves_[sprites_[i].leaf] = {i, end};
         i = end;
     }
+}
+
+void SourceDetailProps::ResolveMaterial(RenderScene& scene, gpu::DevicePtr const& device,
+    gpu::CommandBuffer& cmd_buffer, std::unordered_map<gpu::Image*, gpu::ImageLayout>& image_layouts,
+    SourceTextureManager& texture_manager, SourceMaterialManager& material_manager)
+{
+    material_resolved_ = true;
+    // CDetailObjectSystem::LevelInitPostEntity (Mapbase): the world's detail material, and the
+    // texture coordinates adjusted for a non-square texture by its integer width / height.
+    char const* material_name = kDefaultMaterial;
+    C_World* world = GetClientWorldEntity();
+    if (world && world->GetDetailSpriteMaterial() && *world->GetDetailSpriteMaterial())
+        material_name = world->GetDetailSpriteMaterial();
+    IMaterial* material = materials->FindMaterial(material_name, TEXTURE_GROUP_OTHER);
+    if (material && !material->IsErrorMaterial() && material->GetMappingHeight() > 0)
+    {
+        float const ratio = float(material->GetMappingWidth() / material->GetMappingHeight());
+        if (ratio > 1.0f)
+        {
+            for (SpriteDict& entry : dict_)
+            {
+                entry.tex_ul.y *= ratio;
+                entry.tex_lr.y *= ratio;
+            }
+        }
+    }
+    dict_flipped_ = dict_;
+    for (SpriteDict& entry : dict_flipped_)
+        std::swap(entry.tex_ul.x, entry.tex_lr.x);
+
+    material_ = material_manager.LoadMaterial(device, cmd_buffer, image_layouts, scene, texture_manager, material_name);
+    if (material && !material->IsErrorMaterial() && material->HasProxy())
+        source_material_.Init(material);
     DevMsg("RenderNext: %u detail sprites, material %s\n", uint32_t(sprites_.size()), material_name);
 }
 
@@ -331,7 +327,7 @@ DetailQuad SourceDetailProps::MakeQuad(Sprite const& sprite, Vector const& view_
 }
 
 void SourceDetailProps::Collect(Vector const& origin, Vector const& forward, Vector const& right, Vector const& up,
-    Vector2D const& tan_half_fov, std::vector<DetailQuad>& out_quads)
+    Vector2D const& tan_half_fov, unsigned short const* leaves, int leaf_count, std::vector<DetailQuad>& out_quads)
 {
     out_quads.clear();
     if (sprites_.empty() || material_ == 0 || r_DrawDetailProps.GetInt() == 0)
@@ -349,53 +345,47 @@ void SourceDetailProps::Collect(Vector const& origin, Vector const& forward, Vec
     float const fast_fade_squared = Min(fade_squared, max_squared - 1);
     float const fast_falloff = 1.0f / (max_squared - fast_fade_squared);
     float const falloff = 255.0f / (max_squared - fade_squared);
-    float const max_distance = sqrtf(Max(max_squared, 0.0f));
 
     float const side_x = sqrtf(1.0f + tan_half_fov.x * tan_half_fov.x);
     float const side_y = sqrtf(1.0f + tan_half_fov.y * tan_half_fov.y);
     visible_.clear();
-    int32_t const x0 = CellCoordinate(origin.x - max_distance), x1 = CellCoordinate(origin.x + max_distance);
-    int32_t const y0 = CellCoordinate(origin.y - max_distance), y1 = CellCoordinate(origin.y + max_distance);
-    for (int32_t x = x0; x <= x1; ++x)
+    for (int leaf_index = 0; leaf_index < leaf_count; ++leaf_index)
     {
-        for (int32_t y = y0; y <= y1; ++y)
+        auto const leaf = leaves_.find(leaves[leaf_index]);
+        if (leaf == leaves_.end())
+            continue;
+        for (uint32_t i = leaf->second.first; i < leaf->second.second; ++i)
         {
-            auto const cell = cells_.find((uint64_t(uint32_t(x)) << 32) | uint32_t(y));
-            if (cell == cells_.end())
+            Sprite const& sprite = sprites_[i];
+            Vector const delta = sprite.origin - origin;
+            float const distance_squared = delta.LengthSqr();
+            if (distance_squared >= max_squared)
                 continue;
-            for (uint32_t i = cell->second.first; i < cell->second.second; ++i)
+
+            // Keep the sprites of the leaves in view that can touch the frustum.
+            float const depth = DotProduct(delta, forward);
+            float const r = sprite.radius;
+            if (depth < -r
+                || fabsf(DotProduct(delta, right)) - tan_half_fov.x * depth > r * side_x
+                || fabsf(DotProduct(delta, up)) - tan_half_fov.y * depth > r * side_y)
+                continue;
+
+            uint8_t alpha = 255;
+            if (sprite.fast)
             {
-                Sprite const& sprite = sprites_[i];
-                Vector const delta = sprite.origin - origin;
-                float const distance_squared = delta.LengthSqr();
-                if (distance_squared >= max_squared)
+                // BuildOutSortedSprites culls the sprites behind the view plane.
+                if (depth < 0)
                     continue;
-
-                // Source draws the sprites of the leaves in view; keep those that can touch the frustum.
-                float const depth = DotProduct(delta, forward);
-                float const r = sprite.radius;
-                if (depth < -r
-                    || fabsf(DotProduct(delta, right)) - tan_half_fov.x * depth > r * side_x
-                    || fabsf(DotProduct(delta, up)) - tan_half_fov.y * depth > r * side_y)
-                    continue;
-
-                uint8_t alpha = 255;
-                if (sprite.fast)
-                {
-                    // BuildOutSortedSprites culls the sprites behind the view plane.
-                    if (depth < 0)
-                        continue;
-                    float const fade = Clamp((distance_squared - fast_fade_squared) * fast_falloff, 0.0f, 1.0f);
-                    alpha = uint8_t(lrintf(255.0f * (1.0f - fade)));
-                }
-                else if (fade_squared > 0 && distance_squared > fade_squared)
-                {
-                    alpha = uint8_t(falloff * (max_squared - distance_squared));
-                }
-                if (alpha == 0)
-                    continue;
-                visible_.push_back({i, distance_squared, alpha});
+                float const fade = Clamp((distance_squared - fast_fade_squared) * fast_falloff, 0.0f, 1.0f);
+                alpha = uint8_t(lrintf(255.0f * (1.0f - fade)));
             }
+            else if (fade_squared > 0 && distance_squared > fade_squared)
+            {
+                alpha = uint8_t(falloff * (max_squared - distance_squared));
+            }
+            if (alpha == 0)
+                continue;
+            visible_.push_back({i, distance_squared, alpha});
         }
     }
 

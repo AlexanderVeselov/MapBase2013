@@ -316,7 +316,7 @@ void DrawSceneTask::Execute(RenderTaskContext& context)
         &pipelines.additive, &pipelines.additive_nocull, &pipelines.decal, &pipelines.decal_additive,
         &pipelines.decal_modulate};
 
-    struct TransparentDraw { uint32_t index; float depth; };
+    struct TransparentDraw { uint32_t index; float depth; bool view_model; };
     std::vector<TransparentDraw> transparent_draws;
     std::vector<uint32_t> decal_draws;
     draws_.Clear();
@@ -367,7 +367,8 @@ void DrawSceneTask::Execute(RenderTaskContext& context)
             for (int axis = 0; axis < 3; ++axis)
                 center[axis] += local.x * transform[0][axis] + local.y * transform[1][axis] + local.z * transform[2][axis];
         }
-        transparent_draws.push_back({instance_index, DotProduct(center - context.camera_origin, context.camera_forward)});
+        transparent_draws.push_back({instance_index, DotProduct(center - context.camera_origin, context.camera_forward),
+            instance.is_visible == RenderInstance::kViewModel});
     };
     // Opaque draws need no order: instances with the same geometry are drawn together.
     if (pass_type_ == PassType::kOpaque)
@@ -386,8 +387,10 @@ void DrawSceneTask::Execute(RenderTaskContext& context)
     }
     uint32_t const decal_draw_end = draws_.DrawCount();
 
+    // CViewRender::DrawViewModels draws the view models after all of the scene's translucents.
     std::stable_sort(transparent_draws.begin(), transparent_draws.end(),
-        [](TransparentDraw const& a, TransparentDraw const& b) { return a.depth > b.depth; });
+        [](TransparentDraw const& a, TransparentDraw const& b)
+        { return a.view_model != b.view_model ? b.view_model : a.depth > b.depth; });
     for (auto const& draw : transparent_draws)
     {
         RenderInstance const& instance = context.scene.instances[draw.index];

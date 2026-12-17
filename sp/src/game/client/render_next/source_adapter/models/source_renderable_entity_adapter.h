@@ -4,6 +4,8 @@
 #include "gpu_device.hpp"
 #include "gpu_image.hpp"
 
+#include "tier1/utlvector.h"
+
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -30,6 +32,9 @@ public:
 
 private:
     std::unordered_set<IClientRenderable const*> drawn_entities_;
+    // The leaf system's view models of this frame (a handful), and CollateViewModelRenderables' second list.
+    CUtlVector<IClientRenderable*> view_models_;
+    CUtlVector<IClientRenderable*> view_model_scratch_;
     std::vector<float> flex_weights_;
     std::vector<float> flex_delayed_weights_;
 };

@@ -23,6 +23,9 @@ struct PSInput
 
 // A model pixel's interpolated vertex normal, zero elsewhere (TerminatorBlend).
 static float3 s_model_normal = 0;
+// Source shadows view models only with the flashlight: they take neither the sun's shadow maps
+// nor the dynamic local ones, and the ray traced images leave them out.
+static bool s_view_model = false;
 
 // Source lights models through half-Lambert, which reaches past the terminator onto faces
 // turned away from the light; a closed mesh always shadows those itself, along the edges of
@@ -196,7 +199,7 @@ float RtSunVisibility()
 float ModelSunVisibility(Light light, float3 p, float3 plane_normal, float far_visibility)
 {
     if (light.shadowmap_index >= RENDER_NEXT_MAX_SHADOWMAPS) return 1;
-    if (s_reflection_hit) return far_visibility;
+    if (s_reflection_hit || s_view_model) return far_visibility;
     // far_visibility: whether the model's lighting origin sees the sky, as Source decides it.
     float pixel = TerminatorBlend(-light.direction);
     if (g_sun_shadow_mode == SUN_SHADOWS_RT)
@@ -492,7 +495,8 @@ float4 ShadeSurface(PSInput input, bool translucent_pass, bool front_face)
 {
     MaterialData material = g_scene_materials[input.material_index];
     bool lighting_only = g_fullbright == 2 && !(material.flags & MATERIAL_NO_DEBUG_OVERRIDE);
-    s_opaque_pixel = !translucent_pass;
+    s_view_model = input.view_model != 0;
+    s_opaque_pixel = !translucent_pass && !s_view_model;
     s_pixel = uint2(input.position.xy);
     float2 uv = input.texcoord;
 #ifdef RN_SURFACE_COMPUTE

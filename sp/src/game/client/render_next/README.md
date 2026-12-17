@@ -128,10 +128,10 @@ to `ISceneRenderer`.
 | `viewrender.h` | `CViewRender::m_pSceneRenderer` and the accessors. `DrawOpaqueRenderables`, `DrawTranslucentRenderables` and `DrawTranslucentRenderablesNoWorld` take the scene renderer that drew the view, or `NULL`. |
 | `view.cpp` | `CViewRender::Init`, `LevelInit`, `LevelShutdown` and `Shutdown` call the scene renderer's. |
 | `viewrender.cpp`, `CBaseWorldView::DrawExecute` | For the main view and the water reflection, call `DrawMainView` / `DrawReflectionView` before `DrawWorld`. On `true`, skip `DrawWorld`, draw only the water surface, and pass the scene renderer to the renderable passes. |
-| `viewrender.cpp`, `CSkyboxView::DrawInternal` | When the skybox view draws the 2D sky, call `DrawSkyboxView` before `DrawWorld`. On `true`, skip `DrawWorld`, draw only the water surface, and pass the scene renderer to the renderable passes. |
+| `viewrender.cpp`, `CSkyboxView::DrawInternal` | For the main view's skybox (`SetForMainView`, not those of monitors or intros), when it draws the 2D sky, call `DrawSkyboxView` before `DrawWorld`. On `true`, skip `DrawWorld`, draw only the water surface, and pass the scene renderer to the renderable passes. |
 | `viewrender.cpp`, renderable helpers | Skip the renderables for which `DrawsRenderable` returns `true`. |
-| `viewrender.cpp`, `CViewRender::DrawViewModels` | Pass `ShouldDrawViewModel` to `DrawMainView`. When it drew the main view, drop the view models it drew from the lists and call `C_BaseViewModel::FinishExternalDraw` for them. |
-| `viewrender.cpp`, `DrawTranslucentRenderables` | When the scene renderer drew the main view, queue no detail props there: it drew them. |
+| `viewrender.cpp`, `ViewDrawScene` and `CViewRender::DrawViewModels` | `ViewDrawScene` stores `ShouldDrawViewModel`, which the main view passes to `DrawMainView`. When it drew the main view, `DrawViewModels` drops the view models it drew from the lists and calls `C_BaseViewModel::FinishExternalDraw` for them. |
+| `viewrender.cpp`, `DrawTranslucentRenderables` | When the scene renderer drew the main view, queue no detail props there: it drew them. `DrawMainView` gets the leaves whose detail props Source would draw. |
 | `c_baseviewmodel.cpp`, `baseviewmodel_shared.h` | `FinishExternalDraw` (the bookkeeping of `DrawModel`) and `DrawsPlainModel` (not flipped or overridden). |
 | `viewrender.cpp`, `CViewRender::RenderView` | Call `PresentDebugView` after `PerformScreenSpaceEffects`. |
 | `viewrender.cpp`, water | `CSceneRendererWaterOcclusion`: an occlusion query on the main view's water surface skips the reflection while no water pixel is visible (`r_water_occlusion`). |
@@ -172,6 +172,7 @@ Main console variables:
 | `r_dynamic_shadows_local` | 1 | Per-pixel local lights with shadow maps (needs `r_dynamic_shadows`). |
 | `r_rendernext_rt_reflections` | 0 | Ray-traced mirror reflections (experimental). |
 | `r_rendernext_water_reflection` | 1 | Draw the water reflection with RenderNext. |
+| `r_rendernext_3dsky` | 1 | Draw the 3D skybox with RenderNext. |
 | `r_water_occlusion` | 1 | Skip the water reflection while no water pixel is visible. |
 | `r_rendernext_hitch_ms` | 0 | Print the CPU sections of frames longer than this. |
 

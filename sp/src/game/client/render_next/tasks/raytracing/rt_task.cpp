@@ -576,13 +576,15 @@ void RayTracingTask::DrawPrepass(RenderTaskContext& context)
     commands.ClearImage(reflection_directions_, 0.0f, 0.0f, 0.0f, 0.0f);
     commands.ClearDepthImage(depth_, 1.0f);
 
-    // DrawSceneTask's opaque selection; variant 1 is $nocull.
+    // DrawSceneTask's opaque selection; variant 1 is $nocull. View models, drawn with their own
+    // projection, take no traced sun or reflections (s_view_model).
     prepass_draws_.Clear();
     ForEachInstanceGrouped(context.scene, 0, scene.instances.Size(), [&](uint32_t index)
     {
         RenderInstance const& instance = scene.instances[index];
         if (!scene.InActiveWorld(index) || instance.index_count == 0 || instance.is_visible == RenderInstance::kHidden
-            || instance.is_visible == RenderInstance::kShadowOnly || instance.is_visible == RenderInstance::kDecal)
+            || instance.is_visible == RenderInstance::kShadowOnly || instance.is_visible == RenderInstance::kDecal
+            || instance.is_visible == RenderInstance::kViewModel)
             return;
         Material const& material = scene.materials[instance.material_index];
         if (material.blend != Material::kOpaque || instance.color[3] < 1.0f)

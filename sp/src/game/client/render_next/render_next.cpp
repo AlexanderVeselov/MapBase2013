@@ -109,7 +109,7 @@ public:
     // Release the level's scene before the engine loads the next map: a 32-bit process cannot hold both.
     void UnloadLevel();
     bool RenderView(CViewSetup const& view_setup, float fog_max_density, bool preserve_background, bool view_models,
-        CClientRenderablesList const* renderables);
+        CClientRenderablesList const* renderables, unsigned short const* detail_leaves, int detail_leaf_count);
     bool RenderReflection(CViewSetup const& view_setup, float clip_z, float fog_max_density,
         CClientRenderablesList const* renderables);
     bool RenderSkybox(CViewSetup const& view_setup, Vector const& sky_origin, float fog_max_density,
@@ -319,7 +319,8 @@ FrameInputs SourceRenderNext::GatherFrameInputs(WorldPartition::Id world)
 }
 
 bool SourceRenderNext::RenderView(CViewSetup const& view_setup, float fog_max_density, bool preserve_background,
-    bool view_models, CClientRenderablesList const* renderables)
+    bool view_models, CClientRenderablesList const* renderables, unsigned short const* detail_leaves,
+    int detail_leaf_count)
 {
     if (!ready_ || !level_loaded_)
         return false;
@@ -350,6 +351,13 @@ bool SourceRenderNext::RenderView(CViewSetup const& view_setup, float fog_max_de
             flashlight_texture_ = texture_manager_.LoadTexture(backend.device, *backend.cmd_buffer,
                 backend.image_layouts, flashlight_.texture, SourceTextureManager::Usage::kSrgb);
         }
+        if (adapter_.detail_props_.NeedsMaterial())
+        {
+            RenderBackendContext& backend = renderer_.Backend();
+            EnsureRenderCommandBuffer(backend);
+            adapter_.detail_props_.ResolveMaterial(scene, backend.device, *backend.cmd_buffer, backend.image_layouts,
+                texture_manager_, material_manager_);
+        }
         adapter_.detail_props_.UpdateMaterial(scene);
         { frame_timing::Scope t("Entities"); UpdateRenderableEntities(renderables, view_models); }
         ViewDesc const view = MakeViewDesc(view_setup, fog_max_density, -FLT_MAX, preserve_background, false);
@@ -357,7 +365,7 @@ bool SourceRenderNext::RenderView(CViewSetup const& view_setup, float fog_max_de
         {
             frame_timing::Scope t("DetailProps");
             adapter_.detail_props_.Collect(view.origin, view.forward, view.right, view.up, view.tan_half_fov,
-                detail_quads_);
+                detail_leaves, detail_leaf_count, detail_quads_);
         }
         inputs.detail_quads = detail_quads_.data();
         inputs.detail_quad_count = uint32_t(detail_quads_.size());
@@ -573,9 +581,10 @@ public:
     void LevelShutdown() override { if (renderer) renderer->UnloadLevel(); }
 
     bool DrawMainView(CViewSetup const& view, float fog_max_density, bool preserve_background, bool view_models,
-        CClientRenderablesList const* renderables) override
+        CClientRenderablesList const* renderables, unsigned short const* detail_leaves, int detail_leaf_count) override
     {
-        return renderer && renderer->RenderView(view, fog_max_density, preserve_background, view_models, renderables);
+        return renderer && renderer->RenderView(view, fog_max_density, preserve_background, view_models, renderables,
+            detail_leaves, detail_leaf_count);
     }
     bool DrawReflectionView(CViewSetup const& view, float clip_z, float fog_max_density,
         CClientRenderablesList const* renderables) override

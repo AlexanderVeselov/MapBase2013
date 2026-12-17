@@ -38,10 +38,12 @@ public:
 	// already drawn the 3D skybox or cleared to the fog color. bDrawViewModels:
 	// also draw the view models in front of the scene, with the view's viewmodel
 	// field of view and z range, as CViewRender::DrawViewModels. Source then draws
-	// only those it leaves to Source. It also draws the detail sprites, which
-	// Source then skips in the main view. False leaves the view to Source.
+	// only those it leaves to Source. It also draws the detail sprites of
+	// pDetailLeaves, the leaves Source would draw them in, which Source then skips
+	// in the main view. False leaves the view to Source.
 	virtual bool	DrawMainView( const CViewSetup &view, float flFogMaxDensity, bool bPreserveBackground,
-						bool bDrawViewModels, const CClientRenderablesList *pRenderables ) = 0;
+						bool bDrawViewModels, const CClientRenderablesList *pRenderables,
+						const unsigned short *pDetailLeaves, int nDetailLeafCount ) = 0;
 	// Draws the water reflection view. flClipZ: geometry below this height is
 	// clipped (-FLT_MAX: none). False leaves the view to Source.
 	virtual bool	DrawReflectionView( const CViewSetup &view, float flClipZ, float flFogMaxDensity,
