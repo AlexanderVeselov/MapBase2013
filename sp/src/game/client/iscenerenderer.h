@@ -10,14 +10,15 @@
 #endif
 
 class CViewSetup;
+class Vector;
 class CClientRenderablesList;
 class IClientRenderable;
 struct FlashlightState_t;
 
 //-----------------------------------------------------------------------------
-// Draws the world and the models of the main view and of the water reflection
-// into the render targets Source has bound. Source keeps everything else: the
-// view setup, the 3D skybox, the entities the scene renderer leaves to it, the
+// Draws the world and the models of the main view, the 3D skybox and the water
+// reflection into the render targets Source has bound. Source keeps everything
+// else: the view setup, the entities the scene renderer leaves to it, the
 // post-processing and the HUD.
 //
 // Install it with IViewRender::SetSceneRenderer before IViewRender::Init.
@@ -44,6 +45,11 @@ public:
 	// Draws the water reflection view. flClipZ: geometry below this height is
 	// clipped (-FLT_MAX: none). False leaves the view to Source.
 	virtual bool	DrawReflectionView( const CViewSetup &view, float flClipZ, float flFogMaxDensity,
+						const CClientRenderablesList *pRenderables ) = 0;
+	// Draws the 3D skybox view, with the 2D sky behind it, in the world of the
+	// sky camera at vecSkyOrigin. view is CSkyboxView's, already scaled and moved
+	// to the sky camera, with the skybox fog set. False leaves the view to Source.
+	virtual bool	DrawSkyboxView( const CViewSetup &view, const Vector &vecSkyOrigin, float flFogMaxDensity,
 						const CClientRenderablesList *pRenderables ) = 0;
 	// True for the renderables it drew in the last view it drew, which Source skips.
 	virtual bool	DrawsRenderable( const IClientRenderable *pRenderable ) const = 0;

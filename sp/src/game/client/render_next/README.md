@@ -13,8 +13,8 @@ props, decals, the 2D sky and the water reflection. On top of that it adds:
 - experimental ray-traced reflections.
 
 RenderNext lives in `client.dll` and does not change the engine. Source keeps the frame
-structure: it sets up the views, draws the 3D skybox, the HUD and what RenderNext leaves to it
-(the view model, particles, sprites and other native effects), and presents the frame. RenderNext
+structure: it sets up the views, draws the HUD and what RenderNext leaves to it (particles,
+sprites, the water surface and other native effects), and presents the frame. RenderNext
 draws into Source's own color and depth targets through Direct3D 9Ex / Direct3D 12 shared
 resources, so Source's later passes depth-test against RenderNext's geometry.
 
@@ -127,6 +127,7 @@ to `ISceneRenderer`.
 | `viewrender.h` | `CViewRender::m_pSceneRenderer` and the accessors. `DrawOpaqueRenderables`, `DrawTranslucentRenderables` and `DrawTranslucentRenderablesNoWorld` take the scene renderer that drew the view, or `NULL`. |
 | `view.cpp` | `CViewRender::Init`, `LevelInit`, `LevelShutdown` and `Shutdown` call the scene renderer's. |
 | `viewrender.cpp`, `CBaseWorldView::DrawExecute` | For the main view and the water reflection, call `DrawMainView` / `DrawReflectionView` before `DrawWorld`. On `true`, skip `DrawWorld`, draw only the water surface, and pass the scene renderer to the renderable passes. |
+| `viewrender.cpp`, `CSkyboxView::DrawInternal` | When the skybox view draws the 2D sky, call `DrawSkyboxView` before `DrawWorld`. On `true`, skip `DrawWorld`, draw only the water surface, and pass the scene renderer to the renderable passes. |
 | `viewrender.cpp`, renderable helpers | Skip the renderables for which `DrawsRenderable` returns `true`. |
 | `viewrender.cpp`, `CViewRender::DrawViewModels` | Pass `ShouldDrawViewModel` to `DrawMainView`. When it drew the main view, drop the view models it drew from the lists and call `C_BaseViewModel::FinishExternalDraw` for them. |
 | `viewrender.cpp`, `DrawTranslucentRenderables` | When the scene renderer drew the main view, queue no detail props there: it drew them. |
@@ -146,6 +147,7 @@ to `ISceneRenderer`.
 | `LevelShutdown` | Releases the level before the engine loads the next one. A 32-bit process cannot hold both. |
 | `DrawMainView` | Once per frame, in place of the engine's world draw, with the view models when Source would draw them. It also draws the detail sprites. `false` leaves the view to Source, for example while `r_rendernext 0`. |
 | `DrawReflectionView` | For the water reflection view, before the main view. |
+| `DrawSkyboxView` | For the 3D skybox view, before the main view, which keeps it as its background. |
 | `DrawsRenderable` | For each renderable of a view the scene renderer drew. |
 | `UpdateAutoExposure`, `DrawsBloom` | From Source's tone mapping and bloom. |
 | `OwnsFlashlight`, `SetFlashlight` | From `CFlashlightEffect` each frame while the flashlight is on. |

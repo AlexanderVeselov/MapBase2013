@@ -66,17 +66,20 @@ void Renderer::Initialize(TextureTable const& textures)
     render_graph_.AddTask(auto_exposure_task_);
     render_graph_.AddTask(copy_depth_task_);
 
-    reflection_resources_.camera_buffer = backend_resources_.camera_buffer;
-    reflection_resources_.camera_staging_buffer = backend_resources_.camera_staging_buffer;
-    reflection_resources_.inverse_view_proj_buffer = backend_resources_.inverse_view_proj_buffer;
-    reflection_resources_.inverse_view_proj_staging_buffer = backend_resources_.inverse_view_proj_staging_buffer;
-    reflection_graph_.Reset();
-    reflection_graph_.AddTask(sky_render_task_);
-    reflection_graph_.AddTask(draw_opaque_scene_task_);
-    reflection_graph_.AddTask(draw_translucent_scene_task_);
-    reflection_graph_.AddTask(taa_task_);
-    reflection_graph_.AddTask(post_process_task_);
-    reflection_graph_.AddTask(copy_depth_task_);
+    for (RenderBackendResources* resources : {&reflection_resources_, &skybox_resources_})
+    {
+        resources->camera_buffer = backend_resources_.camera_buffer;
+        resources->camera_staging_buffer = backend_resources_.camera_staging_buffer;
+        resources->inverse_view_proj_buffer = backend_resources_.inverse_view_proj_buffer;
+        resources->inverse_view_proj_staging_buffer = backend_resources_.inverse_view_proj_staging_buffer;
+    }
+    secondary_graph_.Reset();
+    secondary_graph_.AddTask(sky_render_task_);
+    secondary_graph_.AddTask(draw_opaque_scene_task_);
+    secondary_graph_.AddTask(draw_translucent_scene_task_);
+    secondary_graph_.AddTask(taa_task_);
+    secondary_graph_.AddTask(post_process_task_);
+    secondary_graph_.AddTask(copy_depth_task_);
 }
 
 void Renderer::Shutdown()
@@ -86,6 +89,7 @@ void Renderer::Shutdown()
         backend_.device->WaitIdle();
     ClearSharedTargets(backend_resources_);
     ClearSharedTargets(reflection_resources_);
+    ClearSharedTargets(skybox_resources_);
 }
 
 void Renderer::ReleaseLevelTargets()
@@ -93,10 +97,13 @@ void Renderer::ReleaseLevelTargets()
     backend_resources_.scene_color_texture.reset();
     backend_resources_.velocity_texture.reset();
     backend_resources_.depth_texture.reset();
-    reflection_resources_.scene_color_texture.reset();
-    reflection_resources_.hdr_color_texture.reset();
-    reflection_resources_.velocity_texture.reset();
-    reflection_resources_.depth_texture.reset();
+    for (RenderBackendResources* resources : {&reflection_resources_, &skybox_resources_})
+    {
+        resources->scene_color_texture.reset();
+        resources->hdr_color_texture.reset();
+        resources->velocity_texture.reset();
+        resources->depth_texture.reset();
+    }
     taa_task_.ResetHistory(backend_);
     backend_.image_layouts.clear();
     ray_tracing_task_.Reset();
@@ -263,34 +270,51 @@ void Renderer::DrawMainView(OutputTarget& output, ViewDesc const& view, FrameInp
         rn::Log(rn::LogLevel::kDeveloper, "RenderNext: composited the first frame into Source.\n");
 }
 
-bool Renderer::BeginReflectionView(OutputTarget& output)
+RenderBackendResources& Renderer::Resources(ViewKind kind)
 {
-    if (!output.PrepareFrame(*backend_.device, reflection_resources_.color_texture,
-        reflection_resources_.shared_depth_texture, nullptr))
+    switch (kind)
+    {
+    case ViewKind::kReflection: return reflection_resources_;
+    case ViewKind::kSkybox: return skybox_resources_;
+    default: return backend_resources_;
+    }
+}
+
+bool Renderer::BeginSecondaryView(OutputTarget& output, ViewKind kind)
+{
+    RenderBackendResources& resources = Resources(kind);
+    if (!output.PrepareFrame(*backend_.device, resources.color_texture, resources.shared_depth_texture, nullptr))
         return false;
-    ResizeRenderTargets(backend_, reflection_resources_, reflection_resources_.color_texture->GetWidth(),
-        reflection_resources_.color_texture->GetHeight(), hdr_);
+    ResizeRenderTargets(backend_, resources, resources.color_texture->GetWidth(), resources.color_texture->GetHeight(),
+        hdr_ && kind != ViewKind::kSkybox);
     return true;
 }
 
-void Renderer::DrawReflectionView(OutputTarget& output, ViewDesc const& view, FrameInputs const& inputs,
+void Renderer::DrawSecondaryView(OutputTarget& output, ViewKind kind, ViewDesc const& view, FrameInputs const& inputs,
     RenderSettings const& settings, WorldPartition::Id world)
 {
+    bool const skybox = kind == ViewKind::kSkybox;
+    RenderBackendResources& resources = Resources(kind);
     UploadLightStyles(inputs.light_styles);
     UploadDynamicLights(inputs.dynamic_lights, inputs.dynamic_light_count);
-    { frame_timing::Scope t("ReflPrepare"); PrepareFrame(view, inputs, settings, reflection_resources_, true); }
+    // The 3D skybox becomes the main view's background, which it decodes as Source's 8-bit output.
+    bool const hdr = hdr_;
+    if (skybox)
+        hdr_ = false;
+    { frame_timing::Scope t(skybox ? "SkyPrepare" : "ReflPrepare"); PrepareFrame(view, inputs, settings, resources, true); }
     auto const previous_world = scene_.active_world;
     scene_.active_world = world;
-    DrawScene(false, inputs, settings, reflection_resources_, true);
+    DrawScene(false, inputs, settings, resources, true);
     scene_.active_world = previous_world;
-    { frame_timing::Scope t("ReflSubmit+wait"); FinalizeFrame(output, false, inputs, reflection_resources_, true); }
-    ClearSharedTargets(reflection_resources_);
+    hdr_ = hdr;
+    { frame_timing::Scope t(skybox ? "SkySubmit+wait" : "ReflSubmit+wait"); FinalizeFrame(output, false, inputs, resources, true); }
+    ClearSharedTargets(resources);
 }
 
-void Renderer::AbortView(bool reflection)
+void Renderer::AbortView(ViewKind kind)
 {
     backend_.cmd_buffer.reset();
-    ClearSharedTargets(reflection ? reflection_resources_ : backend_resources_);
+    ClearSharedTargets(Resources(kind));
 }
 
 void Renderer::ResetHistory()
@@ -572,7 +596,7 @@ void Renderer::DrawScene(bool preserve_background, FrameInputs const& inputs, Re
         task_context.detail_quad_count = inputs.detail_quad_count;
         task_context.detail_material = inputs.detail_material;
     }
-    (secondary ? reflection_graph_ : render_graph_).Execute(task_context);
+    (secondary ? secondary_graph_ : render_graph_).Execute(task_context);
 }
 
 void Renderer::FinalizeFrame(OutputTarget& output, bool preserve_background, FrameInputs const& inputs,

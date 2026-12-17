@@ -63,6 +63,17 @@ struct ViewDesc
     VMatrix view_model_projection;
 };
 
+// The views a frame draws. The secondary ones have their own targets and share the camera buffers.
+enum class ViewKind
+{
+    kMain,
+    // The water reflection, before the main view.
+    kReflection,
+    // The 3D skybox, drawn before the main view into the target the main view then keeps as its
+    // background.
+    kSkybox,
+};
+
 // The host's state of this frame, which the views read.
 struct FrameInputs
 {
@@ -130,14 +141,15 @@ public:
     void SelectMainView(RenderSettings const& settings, Vector const& origin, Flashlight const* flashlight);
     void DrawMainView(OutputTarget& output, ViewDesc const& view, FrameInputs const& inputs,
         RenderSettings const& settings);
-    // A view besides the main one, the water reflection, in the given world. It reuses the main
-    // view's shadow maps, keeps only static shadows and leaves the main view's TAA, velocity and
-    // exposure state alone.
-    bool BeginReflectionView(OutputTarget& output);
-    void DrawReflectionView(OutputTarget& output, ViewDesc const& view, FrameInputs const& inputs,
+    // A view besides the main one, in the given world. It reuses the main view's shadow maps, keeps
+    // only static shadows and leaves the main view's TAA, velocity and exposure state alone. The 3D
+    // skybox is written like Source's, 8-bit with the view's exposure, also with HDR: the main view
+    // reads it back as its background.
+    bool BeginSecondaryView(OutputTarget& output, ViewKind kind);
+    void DrawSecondaryView(OutputTarget& output, ViewKind kind, ViewDesc const& view, FrameInputs const& inputs,
         RenderSettings const& settings, WorldPartition::Id world);
     // After an exception in a view: drops its targets and the recorded commands.
-    void AbortView(bool reflection);
+    void AbortView(ViewKind kind);
 
     // The camera history of the main view, which TAA and the velocity read.
     bool HasHistory() const { return has_previous_view_projection_; }
@@ -162,6 +174,7 @@ public:
     gpu::PipelineReloadResult ReloadPipelines();
 
 private:
+    RenderBackendResources& Resources(ViewKind kind);
     void ClearSharedTargets(RenderBackendResources& resources);
     void ReleaseLevelTargets();
     void RefreshShadowmaps(RenderSettings const& settings);
@@ -180,9 +193,10 @@ private:
     RenderBackendContext backend_;
     RenderBackendResources backend_resources_;
     RenderGraph render_graph_;
-    // The water reflection view: its own targets, sharing the camera buffers.
+    // The secondary views' targets, sharing the camera buffers, and their graph.
     RenderBackendResources reflection_resources_;
-    RenderGraph reflection_graph_;
+    RenderBackendResources skybox_resources_;
+    RenderGraph secondary_graph_;
     SkyRenderTask sky_render_task_;
     RenderShadowmapsTask render_shadowmaps_task_;
     RayTracingTask ray_tracing_task_;

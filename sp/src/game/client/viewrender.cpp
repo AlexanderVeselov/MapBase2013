@@ -5534,13 +5534,37 @@ void CSkyboxView::DrawInternal( view_id_t iSkyBoxViewID, bool bInvokePreAndPostR
 
 	g_pClientShadowMgr->ComputeShadowTextures( (*this), m_pWorldListInfo->m_LeafCount, m_pWorldListInfo->m_pLeafList );
 
-	DrawWorld( 0.0f );
+	// The scene renderer that drew this view's world and models, if any. It draws the 2D sky
+	// behind them, so Source must not have cleared to its own sky color.
+	ISceneRenderer *pSceneRenderer = NULL;
+	ISceneRenderer *pInstalledRenderer = m_pMainView->GetSceneRenderer();
+	if ( iSkyBoxViewID == VIEW_3DSKY && !pRenderTarget && ( m_DrawFlags & DF_DRAWSKYBOX ) && pInstalledRenderer )
+	{
+		// Raw DX9 calls must see the active hardware view in Source's submission order.
+		CMatRenderContextPtr pHardwareContext( materials );
+		if ( !pHardwareContext->GetCallQueue() && g_pMaterialSystemHardwareConfig->GetHDRType() != HDR_TYPE_FLOAT )
+		{
+			pHardwareContext->Flush();
+#ifdef MAPBASE
+			const Vector &vecSkyOrigin = m_pSky3dParams->skycamera ? m_pSky3dParams->skycamera->GetAbsOrigin() : m_pSky3dParams->origin.Get();
+#else
+			const Vector &vecSkyOrigin = m_pSky3dParams->origin.Get();
+#endif
+			if ( pInstalledRenderer->DrawSkyboxView( *this, vecSkyOrigin, GetSkyboxFogMaxDensity(), m_pRenderablesList ) )
+				pSceneRenderer = pInstalledRenderer;
+		}
+	}
+
+	if ( !pSceneRenderer )
+		DrawWorld( 0.0f );
+	else if ( ( m_DrawFlags & DF_RENDER_WATER ) && r_drawopaqueworld.GetBool() )
+		render->DrawWorldLists( m_pWorldRenderList, DRAWWORLDLISTS_DRAW_WATERSURFACE, 0.0f );
 
 	// Iterate over all leaves and render objects in those leaves
-	DrawOpaqueRenderables( DEPTH_MODE_NORMAL );
+	DrawOpaqueRenderables( DEPTH_MODE_NORMAL, pSceneRenderer );
 
 	// Iterate over all leaves and render objects in those leaves
-	DrawTranslucentRenderables( true, false );
+	DrawTranslucentRenderables( true, false, pSceneRenderer );
 	DrawNoZBufferTranslucentRenderables();
 
 #ifdef MAPBASE

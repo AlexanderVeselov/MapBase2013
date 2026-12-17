@@ -813,9 +813,10 @@ float4 ShadeSurface(PSInput input, bool translucent_pass, bool front_face)
         return float4(EncodeSceneColor(s_envmap_active ? (s_traced_reflection.a > 0.0f
             ? s_traced_reflection.rgb : float3(0.25f, 0.0f, 0.25f)) : 0.0f), 1);
     color *= g_linear_tone_scale;
-    // Source draws the view models after DisableFog.
+    // Source draws the view models after DisableFog. With integer HDR, the shader API passes the fog
+    // color in linear light scaled by the tone mapping scale, like the lighting.
     if (g_fog_mode != 0 && (material.flags & MATERIAL_NO_FOG) == 0 && input.view_model == 0)
-        color = lerp(color, material.blend == 2 ? 0.0f : SrgbToLinear(g_fog_color), ComputeFogFactor(input.world_position));
+        color = lerp(color, material.blend == 2 ? 0.0f : SrgbToLinear(g_fog_color) * g_linear_tone_scale, ComputeFogFactor(input.world_position));
     float out_alpha = (material.flags & MATERIAL_OPAQUE_ALPHA) != 0 ? 1.0f : alpha * input.modulation.a;
     // Blended passes render through the sRGB view so blending happens in linear space, as Source's
     // sRGB writes do on DX10-class hardware (CHardwareConfig::UsesSRGBCorrectBlending).

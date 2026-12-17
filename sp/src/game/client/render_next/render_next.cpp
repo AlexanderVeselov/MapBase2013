@@ -46,6 +46,8 @@ static ConVar r_rendernext_exposure_debug("r_rendernext_exposure_debug", "0", 0,
     true, 0.0f, true, 2.0f);
 static ConVar r_rendernext_water_reflection("r_rendernext_water_reflection", "1", FCVAR_ARCHIVE,
     "Render the water reflection view with RenderNext instead of Source's DX9 scene redraw.");
+static ConVar r_rendernext_3dsky("r_rendernext_3dsky", "1", FCVAR_ARCHIVE,
+    "Render the 3D skybox with RenderNext instead of Source.");
 
 namespace
 {
@@ -110,6 +112,8 @@ public:
         CClientRenderablesList const* renderables);
     bool RenderReflection(CViewSetup const& view_setup, float clip_z, float fog_max_density,
         CClientRenderablesList const* renderables);
+    bool RenderSkybox(CViewSetup const& view_setup, Vector const& sky_origin, float fog_max_density,
+        CClientRenderablesList const* renderables);
     ISceneRenderer::AutoExposure_t UpdateAutoExposure(float min_exposure, float max_exposure, float current_exposure,
         float* value);
     bool DrawsBloom() const { return ready_ && renderer_.DrewBloom(uint32_t(gpGlobals->framecount)); }
@@ -134,6 +138,9 @@ private:
     // This frame's light styles, the dynamic lights of world and the flashlight.
     FrameInputs GatherFrameInputs(WorldPartition::Id world);
     void UpdateRenderableEntities(CClientRenderablesList const* renderables, bool view_models);
+    // A view before the main one, in the world that contains world_origin.
+    bool RenderSecondaryView(ViewKind kind, CViewSetup const& view_setup, Vector const& world_origin, float clip_z,
+        float fog_max_density, CClientRenderablesList const* renderables);
 
 private:
     Renderer renderer_;
@@ -363,7 +370,7 @@ bool SourceRenderNext::RenderView(CViewSetup const& view_setup, float fog_max_de
     {
         Warning("RenderNext frame failed, restoring Source rendering: %s\n", error.what());
         ready_ = false;
-        renderer_.AbortView(false);
+        renderer_.AbortView(ViewKind::kMain);
         return false;
     }
 }
@@ -374,36 +381,62 @@ bool SourceRenderNext::RenderView(CViewSetup const& view_setup, float fog_max_de
 bool SourceRenderNext::RenderReflection(CViewSetup const& view_setup, float clip_z, float fog_max_density,
     CClientRenderablesList const* renderables)
 {
-    if (!ready_ || !level_loaded_ || !r_rendernext.GetBool() || !r_rendernext_water_reflection.GetBool())
+    if (!r_rendernext_water_reflection.GetBool())
         return false;
-    // Wait for the main view to set up the frame state the reflection reuses.
+    // The mirrored eye can be in solid, or inside another world below the water.
+    return RenderSecondaryView(ViewKind::kReflection, view_setup, MainViewOrigin(), clip_z, fog_max_density,
+        renderables);
+}
+
+bool SourceRenderNext::RenderSkybox(CViewSetup const& view_setup, Vector const& sky_origin, float fog_max_density,
+    CClientRenderablesList const* renderables)
+{
+    if (!r_rendernext_3dsky.GetBool())
+        return false;
+    // CSkyboxView::DrawInternal's visibility: the sky camera's area, wherever the scaled eye is.
+    return RenderSecondaryView(ViewKind::kSkybox, view_setup, sky_origin, -FLT_MAX, fog_max_density, renderables);
+}
+
+bool SourceRenderNext::RenderSecondaryView(ViewKind kind, CViewSetup const& view_setup, Vector const& world_origin,
+    float clip_z, float fog_max_density, CClientRenderablesList const* renderables)
+{
+    if (!ready_ || !level_loaded_ || !r_rendernext.GetBool())
+        return false;
+    // Wait for the main view to set up the frame state the secondary views reuse.
     if (gpGlobals->framecount - composited_frame_ > 2)
         return false;
 
+    bool const skybox = kind == ViewKind::kSkybox;
     ReadSourceRenderSettings(settings_);
-    frame_timing::Scope frame_scope("Reflection");
+    // This pass runs before the main view, including on the frame of a teleport.
+    WorldPartition::Id const world = renderer_.WorldAt(world_origin.Base(), settings_);
+    // Without its own world the skybox view would draw the whole level from the sky camera.
+    if (skybox && !world)
+        return false;
+    frame_timing::Scope frame_scope(skybox ? "Skybox" : "Reflection");
     RenderScene& scene = renderer_.Scene();
     try
     {
-        if (!renderer_.BeginReflectionView(output_))
+        if (!renderer_.BeginSecondaryView(output_, kind))
             return false;
-        // The mirrored eye can be in solid, or inside another world below the water.
-        // This pass runs before the main view, including on the frame of a teleport.
-        WorldPartition::Id const world = renderer_.WorldAt(MainViewOrigin().Base(), settings_);
-        FrameInputs const inputs = GatherFrameInputs(world);
+        FrameInputs inputs = GatherFrameInputs(world);
+        // The player's flashlight is in the main view's coordinates.
+        if (skybox)
+            inputs.flashlight = nullptr;
         scene.track_motion = false;
-        { frame_timing::Scope t("ReflEntities"); UpdateRenderableEntities(renderables, false); }
+        { frame_timing::Scope t(skybox ? "SkyEntities" : "ReflEntities"); UpdateRenderableEntities(renderables, false); }
         scene.track_motion = true;
-        renderer_.DrawReflectionView(output_, MakeViewDesc(view_setup, fog_max_density, clip_z, false, true),
+        renderer_.DrawSecondaryView(output_, kind, MakeViewDesc(view_setup, fog_max_density, clip_z, false, !skybox),
             inputs, settings_, world);
         return true;
     }
     catch (std::exception const& error)
     {
         scene.track_motion = true;
-        Warning("RenderNext reflection failed, restoring Source rendering: %s\n", error.what());
+        Warning("RenderNext %s failed, restoring Source rendering: %s\n", skybox ? "3D skybox" : "reflection",
+            error.what());
         ready_ = false;
-        renderer_.AbortView(true);
+        renderer_.AbortView(kind);
         return false;
     }
 }
@@ -548,6 +581,11 @@ public:
         CClientRenderablesList const* renderables) override
     {
         return renderer && renderer->RenderReflection(view, clip_z, fog_max_density, renderables);
+    }
+    bool DrawSkyboxView(CViewSetup const& view, Vector const& sky_origin, float fog_max_density,
+        CClientRenderablesList const* renderables) override
+    {
+        return renderer && renderer->RenderSkybox(view, sky_origin, fog_max_density, renderables);
     }
     bool DrawsRenderable(IClientRenderable const* renderable) const override
     {
