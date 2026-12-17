@@ -2,11 +2,9 @@
 #include "gpu_scene_resources.h"
 #include "../core/render_scene.h"
 #include "../core/log.h"
-#include "rt_lightmaps.h"
 #include "render_backend.h"
 
 #include "mathlib/compressed_vector.h"
-#include "bspfile.h"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -83,18 +81,14 @@ static bool BuildLightGrid(LightmapAtlas& atlas, float cell)
     size_t entries = 0;
     for (auto& light : atlas.local_sources)
     {
-        auto record = data.data() + rtlight::depthStride * light.id;
+        auto record = data.data() + LightmapAtlas::kStaticDepthRecordWords * light.id;
         int edge = int(record[1]);
         if (!edge) continue;
         auto depths = data.data() + record[0];
-        // Beyond the runtime radius vrad_rt baked this light into BounceSky.
-        float fade[3];
-        std::memcpy(fade, record + 2, sizeof(fade));
-        float runtime = rtlight::RuntimeRadius(light.type, (std::max)({light.intensity.x, light.intensity.y,
-            light.intensity.z}), light.attenuation.x, light.attenuation.y, light.attenuation.z, fade[0], fade[1],
-            fade[2]) * 1.01f + 1.f;
+        // Beyond the runtime radius the baker put this light into the bounce layer.
+        float runtime = light.runtime_radius * 1.01f + 1.f;
         Vector center = light.origin - origin;
-        if (light.type == emit_surface) center += light.direction * .03125f;
+        if (light.type == LocalSource::kSurface) center += light.direction * .03125f;
         int block = edge / 8;
         float reach = 0;
         for (int face = 0; face < 6; ++face)
@@ -107,11 +101,11 @@ static bool BuildLightGrid(LightmapAtlas& atlas, float cell)
                 // Expand by a texel for the four bilinear comparisons.
                 float u0 = 2.f*(u-1)/edge-1, u1 = 2.f*(u+block+1)/edge-1;
                 float v0 = 2.f*(v-1)/edge-1, v1 = 2.f*(v+block+1)/edge-1;
-                if (light.type != emit_point)
+                if (light.type != LocalSource::kPoint)
                 {
                     Vector const& n = light.direction;
                     float cone = sign*n[z] + (std::max)(u0*n[x],u1*n[x]) + (std::max)(v0*n[y],v1*n[y]);
-                    if (cone <= (light.type == emit_surface ? 0.f : light.outer)) continue;
+                    if (cone <= (light.type == LocalSource::kSurface ? 0.f : light.outer)) continue;
                 }
                 uint16_t peak = 0;
                 for (int j = v; j < v+block; ++j)

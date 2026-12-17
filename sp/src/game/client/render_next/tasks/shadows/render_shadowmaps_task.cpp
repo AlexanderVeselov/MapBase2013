@@ -14,7 +14,6 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include "bspfile.h"
 #include <cstring>
 
 namespace
@@ -78,13 +77,13 @@ void Basis(Vector const& forward, Vector& right, Vector& up)
 // and grazing walls stretch that into steps several units long.
 bool SingleProjection(LocalSource const& light)
 {
-    return light.type == emit_spotlight && light.outer > .5736f && light.direction.LengthSqr() > .001f;
+    return light.type == LocalSource::kSpot && light.outer > .5736f && light.direction.LengthSqr() > .001f;
 }
 
 // Whether a sphere can reach the cone of a spotlight rendered as a cube.
 bool InsideCone(LocalSource const& light, Vector const& delta, float radius)
 {
-    if (light.type != emit_spotlight || light.direction.LengthSqr() <= .001f)
+    if (light.type != LocalSource::kSpot || light.direction.LengthSqr() <= .001f)
         return true;
     float distance = delta.Length();
     if (distance <= radius)
@@ -485,7 +484,7 @@ void SelectLocalLights(RenderTaskContext& context, LocalSelection& out)
             float radius = (std::min)(light.radius, 768.f);
             importance = radius / (dist + 64.f) * std::sqrt((std::min)(light.peak, 4.f));
             if (spot) importance *= 1.6f;
-            if (light.type == emit_surface) importance *= .5f;
+            if (light.type == LocalSource::kSurface) importance *= .5f;
             if (local.only_light >= 0 && int(light.id) != local.only_light) importance = 0;
         }
         uint32_t cost = 0;
@@ -718,7 +717,7 @@ void SelectLocalLights(RenderTaskContext& context, LocalSelection& out)
         if (context.settings.local_shadows.stats == 2 && context.frame_index % 60 == 0)
             rn::Log(rn::LogLevel::kInfo, "  light %u (%s at %.0f %.0f %.0f, %.0f from camera) face %d: want %.0f, got %d; rect %d..%d x %d..%d, "
                 "light / camera distance %.2f, tangent %.2f\n", r.light->id,
-                SingleProjection(*r.light) ? "spot" : r.light->type == emit_surface ? "surface" : "point",
+                SingleProjection(*r.light) ? "spot" : r.light->type == LocalSource::kSurface ? "surface" : "point",
                 r.light->origin.x, r.light->origin.y, r.light->origin.z, r.light->origin.DistTo(context.camera_origin),
                 r.face, kMinTile * std::exp2(r.want), tile.size, state.rect[0], state.rect[2], state.rect[1],
                 state.rect[3], state.ratio, tile.frustum.tangent);

@@ -440,6 +440,28 @@ bool LoadBspDisplacementLumps(uint8_t const* file_data, size_t file_size, dheade
     return true;
 }
 
+static_assert(LocalSource::kSurface == emit_surface && LocalSource::kPoint == emit_point
+    && LocalSource::kSpot == emit_spotlight, "LocalSource types follow emittype_t");
+static_assert(LightmapAtlas::kStaticDepthRecordWords == rtlight::depthStride, "RTLM depth record layout");
+
+// The runtime radius of each local source from the fade of its depth record (rtlight::RuntimeRadius).
+static void SetRuntimeRadii(LightmapAtlas& atlas)
+{
+    auto const& data = atlas.static_depths;
+    for (auto& light : atlas.local_sources)
+    {
+        light.runtime_radius = 0.0f;
+        size_t const record = size_t(rtlight::depthStride) * light.id;
+        if (record + rtlight::depthStride > data.size())
+            continue;
+        float fade[3];
+        std::memcpy(fade, data.data() + record + 2, sizeof(fade));
+        light.runtime_radius = rtlight::RuntimeRadius(light.type, (std::max)({light.intensity.x, light.intensity.y,
+            light.intensity.z}), light.attenuation.x, light.attenuation.y, light.attenuation.z, fade[0], fade[1],
+            fade[2]);
+    }
+}
+
 bool LoadBspLightingLumps(uint8_t const* file_data, size_t file_size, dheader_t const& header,
     BspLoadData& out_data, LightmapAtlas& atlas)
 {
@@ -735,6 +757,7 @@ bool RefreshLightmapAtlas(LightmapAtlas& atlas, bool has_sun_pair)
     atlas.no_sun_pixels.swap(next.no_sun_pixels);
     atlas.bounce_pixels.swap(next.bounce_pixels);
     atlas.static_depths.swap(next.static_depths);
+    SetRuntimeRadii(atlas);
     return true;
 }
 
@@ -2038,6 +2061,7 @@ void LoadBsp(char const* filename, RenderScene& io_scene, gpu::DevicePtr const& 
     out_lightmap_atlas.world_max = bsp.models[0].maxs;
     out_lightmap_atlas.source_hash = rtlight::Hash(bsp_bytes, bsp_size);
     if (!LoadBspLightingLumps(bsp_bytes, bsp_size, hdr, bsp, out_lightmap_atlas)) return;
+    SetRuntimeRadii(out_lightmap_atlas);
 
     auto face_worlds = BuildWorldPartition(bsp_bytes, bsp_size, hdr, bsp, io_scene.partition);
     for (auto& light : out_lightmap_atlas.local_sources)
