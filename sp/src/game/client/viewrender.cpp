@@ -6312,8 +6312,10 @@ void CBaseWorldView::DrawExecute( float waterHeight, view_id_t viewID, float wat
 			DrawWorld( waterZAdjust );
 		else if ( (m_DrawFlags & DF_RENDER_WATER) && r_drawopaqueworld.GetBool() )
 		{
-			// A water surface the scene renderer drew is drawn again only for the query: its depth
-			// is already in place, and color writes are off.
+			// A water surface the scene renderer drew is drawn again only for the query, without
+			// color writes. Its depth is already in place but not bit-exact (the scene renderer
+			// jitters it for TAA), so the redraw is pulled slightly toward the eye to pass the depth
+			// test against it; otherwise the query would see no pixel and skip the reflection for good.
 			CMatRenderContextPtr pQueryContext( materials );
 			bool bQueryOnly = viewID == VIEW_MAIN && pSceneRenderer->DrawsWaterSurface();
 			if ( !bQueryOnly || r_water_occlusion.GetBool() )
@@ -6322,12 +6324,16 @@ void CBaseWorldView::DrawExecute( float waterHeight, view_id_t viewID, float wat
 				{
 					pQueryContext->OverrideColorWriteEnable( true, false );
 					pQueryContext->OverrideAlphaWriteEnable( true, false );
+					pQueryContext->OverrideDepthEnable( true, false );
+					pQueryContext->DepthRange( 0.0f, 0.999f );
 				}
 				g_SceneRendererWaterOcclusion.Begin( pQueryContext );
 				render->DrawWorldLists( m_pWorldRenderList, DRAWWORLDLISTS_DRAW_WATERSURFACE, waterZAdjust );
 				g_SceneRendererWaterOcclusion.End( pQueryContext );
 				if ( bQueryOnly )
 				{
+					pQueryContext->DepthRange( 0.0f, 1.0f );
+					pQueryContext->OverrideDepthEnable( false, true );
 					pQueryContext->OverrideColorWriteEnable( false, true );
 					pQueryContext->OverrideAlphaWriteEnable( false, true );
 				}
