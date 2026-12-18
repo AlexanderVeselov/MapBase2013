@@ -107,6 +107,18 @@ void FindSkyCamera(std::string const& entities, Scene& scene)
         }
 }
 
+bool FindPlayerStart(std::string const& entities, Vec& origin, float& yaw)
+{
+    for (auto& e : Parse(entities))
+        if (e["classname"] == "info_player_start")
+        {
+            origin = Vector(e["origin"]);
+            yaw = e["angles"].empty() ? 0 : Vector(e["angles"]).y;
+            return true;
+        }
+    return false;
+}
+
 // VRAD's MakePatches offsets each brush model's faces by its entity origin
 // (face_offset): BSP stores them around the model's origin brush.
 std::vector<Vec> SubmodelOrigins(std::string const& entities, size_t models)

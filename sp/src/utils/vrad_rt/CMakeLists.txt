@@ -11,17 +11,17 @@ set(GPU_API_BUILD_SAMPLES OFF CACHE BOOL "" FORCE)
 get_filename_component(GPU "${CMAKE_CURRENT_SOURCE_DIR}/../../thirdparty/GpuApi" ABSOLUTE)
 add_subdirectory("${GPU}" gpuapi)
 
-add_executable(vrad_rt main.cpp bsp.cpp scene.cpp ambient.cpp materials.cpp vtf.cpp lights.cpp gpu.cpp)
+add_executable(vrad_rt main.cpp bsp.cpp scene.cpp ambient.cpp materials.cpp vtf.cpp lights.cpp gpu.cpp view.cpp)
 target_compile_features(vrad_rt PRIVATE cxx_std_20)
 target_compile_definitions(vrad_rt PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
 target_compile_definitions(vrad_rt PRIVATE $<$<CONFIG:Debug>:_HAS_ITERATOR_DEBUGGING=0>)
 target_include_directories(vrad_rt PRIVATE ../../public "${GPU}/src/d3d12")
-target_link_libraries(vrad_rt PRIVATE GpuApi)
+target_link_libraries(vrad_rt PRIVATE GpuApi glfw3::glfw3)
 set(DXC "${GPU}/third_party/dxc_2022_12_16/bin/x64")
 add_custom_target(bake_assets
     COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:vrad_rt>"
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different
-        "${CMAKE_CURRENT_SOURCE_DIR}/bake.hlsl" "${CMAKE_CURRENT_SOURCE_DIR}/../../game/client/render_next/shaders/vrad_light.hlsli" "${DXC}/dxcompiler.dll" "${DXC}/dxil.dll"
+        "${CMAKE_CURRENT_SOURCE_DIR}/bake.hlsl" "${CMAKE_CURRENT_SOURCE_DIR}/view.hlsl" "${CMAKE_CURRENT_SOURCE_DIR}/../../game/client/render_next/shaders/vrad_light.hlsli" "${DXC}/dxcompiler.dll" "${DXC}/dxil.dll"
         "$<TARGET_FILE_DIR:vrad_rt>" VERBATIM)
 add_dependencies(vrad_rt bake_assets)
 

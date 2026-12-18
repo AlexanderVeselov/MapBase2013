@@ -1,4 +1,5 @@
 #include "gpu_readback.h"
+#include "view.h"
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -33,8 +34,9 @@ struct Uploads
 };
 
 // Average the direct irradiance (lights and sun, without the sky that escaping paths bring) of
-// the unbumped samples in world-space cells, one per dominant normal axis. The keys and the
-// open-addressing table must match LightCacheKey and CachedDirect in bake.hlsl.
+// the unbumped samples in world-space cells, one per dominant normal axis, weighted by the area
+// of each luxel in the cell. The keys and the open-addressing table must match LightCacheKey
+// and CachedDirect in bake.hlsl.
 struct CacheEntry
 {
     uint32_t key[2];
@@ -63,17 +65,37 @@ std::vector<CacheEntry> BuildLightCache(Scene const& scene, std::vector<Lighting
             continue;
         // Offset along the normal like path vertices, so a surface on a cell boundary is consistent.
         Vec p = s.position + s.normal * 0.125f;
-        Vec a{std::abs(s.normal.x), std::abs(s.normal.y), std::abs(s.normal.z)};
-        uint32_t axis = a.x >= a.y && a.x >= a.z ? 0 : (a.y >= a.z ? 1 : 2);
-        float component = axis == 0 ? s.normal.x : (axis == 1 ? s.normal.y : s.normal.z);
-        axis = axis * 2 + (component < 0 ? 1 : 0);
-        auto c = [cell](float v) { return uint32_t(int32_t(std::floor(v / cell))); };
-        uint32_t k0 = (c(p.x) & 0xffff) | (c(p.y) << 16);
-        uint32_t k1 = (c(p.z) & 0xffff) | (axis << 16) | (1u << 24);
-        auto& sum = cells[uint64_t(k1) << 32 | k0];
+        float n[3] = {s.normal.x, s.normal.y, s.normal.z};
+        float a[3] = {std::abs(n[0]), std::abs(n[1]), std::abs(n[2])};
+        uint32_t axis = a[0] >= a[1] && a[0] >= a[2] ? 0 : (a[1] >= a[2] ? 1 : 2);
+        uint32_t const sign = n[axis] < 0 ? 1 : 0;
+        // Cover the luxel's square on the surface, not only the cell of its center: a luxel is
+        // often several cells wide (lightmap scale 64 or 128), and a path vertex in a cell no
+        // luxel center reaches would miss the cache. Points one cell apart step over the two
+        // other axes and stay on the surface plane; each adds its share of the luxel's area to
+        // its cell. A luxel no larger than a cell keeps to the cell of its center.
+        uint32_t const b = (axis + 1) % 3, c = (axis + 2) % 3;
+        float const luxel = std::max(s.luxel, 0.f);
+        int const steps = std::max(1, int(std::ceil(luxel / cell - 0.01f)));
+        float const step = luxel / float(steps);
+        float const area = std::max(step, 1.f) * std::max(step, 1.f);
         Lighting const& l = direct[i];
-        sum.irradiance = sum.irradiance + l.local + l.environment - l.sky;
-        sum.count += 1;
+        Vec const irradiance = (l.local + l.environment - l.sky) * area;
+        auto floorCell = [cell](float v) { return uint32_t(int32_t(std::floor(v / cell))); };
+        for (int u = 0; u < steps; ++u)
+            for (int v = 0; v < steps; ++v)
+            {
+                float du = (float(u) + 0.5f) * step - luxel / 2, dv = (float(v) + 0.5f) * step - luxel / 2;
+                float q[3] = {p.x, p.y, p.z};
+                q[b] += du;
+                q[c] += dv;
+                q[axis] -= (n[b] * du + n[c] * dv) / n[axis];
+                uint32_t k0 = (floorCell(q[0]) & 0xffff) | (floorCell(q[1]) << 16);
+                uint32_t k1 = (floorCell(q[2]) & 0xffff) | ((axis * 2 + sign) << 16) | (1u << 24);
+                auto& sum = cells[uint64_t(k1) << 32 | k0];
+                sum.irradiance = sum.irradiance + irradiance;
+                sum.count += area;
+            }
     }
     size_t size = 1024;
     while (size < cells.size() * 2)
@@ -93,7 +115,7 @@ std::vector<CacheEntry> BuildLightCache(Scene const& scene, std::vector<Lighting
 }  // namespace
 
 std::vector<Lighting> Trace(Scene const& scene, Options const& options, std::vector<uint32_t>& depths,
-    AmbientJob* ambient)
+    AmbientJob* ambient, ViewHook const* view)
 {
     using namespace gpu;
     std::unique_ptr<Api> api(Api::Create(ApiType::kD3D12));
@@ -243,7 +265,7 @@ std::vector<Lighting> Trace(Scene const& scene, Options const& options, std::vec
     for (auto const& l : scene.lights)
         if (l.type == Sky) skyIrradiance = skyIrradiance + l.intensity;
     bool const indirect = options.bounces && options.rays;
-    size_t const total = result.size() * (indirect ? 2 : 1);
+    size_t const total = result.size() * (indirect && !view ? 2 : 1);
     size_t done = 0;
     auto lastReport = Clock::now();
     std::fprintf(stderr, "DXR: 0%% (0/%zu samples, %zu lights)\n", total, scene.lights.size());
@@ -332,7 +354,7 @@ std::vector<Lighting> Trace(Scene const& scene, Options const& options, std::vec
     std::vector<CacheEntry> empty(1);
     auto none = upload(empty);
     run(0, none, 0, result, scene.samples, options.rays);
-    if (!indirect)
+    if (!indirect && !view)
         return result;
 
     uint32_t mask = 0;
@@ -342,6 +364,12 @@ std::vector<Lighting> Trace(Scene const& scene, Options const& options, std::vec
         auto entries = BuildLightCache(scene, result, options.cacheCell);
         mask = uint32_t(entries.size() - 1);
         cache = upload(entries);
+    }
+    if (view)
+    {
+        (*view)(ViewContext{*device, queue, *tlas, *surfaces, *lights, *materials, *pixels, *cache, mask,
+            opaqueCount, skyIrradiance});
+        return result;
     }
     std::vector<Lighting> paths(result.size());
     run(1, cache, mask, paths, scene.samples, options.rays);

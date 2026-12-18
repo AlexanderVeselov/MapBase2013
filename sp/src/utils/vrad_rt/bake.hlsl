@@ -7,7 +7,7 @@ struct SamplePoint
     float3 normal;
     uint flags;
     float3 basis;
-    float padding;
+    float luxel;
 };
 struct Surface
 {
@@ -286,13 +286,15 @@ uint LightCacheHash(uint2 key)
     return h;
 }
 
-bool CachedDirect(float3 position, float3 n, uint seed, out float3 irradiance)
+bool CachedDirect(float3 position, float3 n, uint seed, out float3 irradiance, bool jittered = true)
 {
     irradiance = 0;
     if (cacheCell <= 0) return false;
     // Jitter within the surface plane: a stochastic bilinear filter across cells. Near the edge
     // of a surface the jittered cell can be empty, then fall back to the cell of the hit itself.
-    float3 jitter = (float3(Random(seed), Random(seed ^ 0x68bc21eb), Random(seed ^ 0x02e5be93)) - 0.5) * cacheCell;
+    // The viewer can turn it off to show the cells.
+    float3 jitter = (float3(Random(seed), Random(seed ^ 0x68bc21eb), Random(seed ^ 0x02e5be93)) - 0.5)
+        * (jittered ? cacheCell : 0);
     jitter -= n * dot(jitter, n);
     for (uint attempt = 0; attempt < 2; ++attempt)
     {
@@ -312,6 +314,78 @@ bool CachedDirect(float3 position, float3 n, uint seed, out float3 irradiance)
     return false;
 }
 
+// One diffuse path from a luxel (or a leaf ambient sample, ambient) along d. All quantities are
+// irradiance in VRAD units: a surface reflects albedo times the irradiance it receives, and a
+// cosine-distributed ray estimates the irradiance at its origin by the radiance it finds times pi.
+// Each vertex adds its direct light from the cache (shadow rays to every light where the cache has
+// no samples) and continues with one cosine ray. Rays that escape to the sky bring its radiance,
+// except from the first vertex, whose sky is the explicit primary estimate.
+float3 TracePath(float3 origin, float3 d, float3 throughput, uint seed, uint flags, bool ambient)
+{
+    float3 indirect = 0;
+    float3 reflectance = 1;
+    for (uint bounce = 0; bounce < maxBounces; ++bounce)
+    {
+        float t;
+        float2 bary;
+        uint hit = Trace(origin, d, farDistance, t, bary);
+        // A leaf ambient ray (CalcRayAmbientLighting, CLightSurface) meets only the drawn
+        // faces from the front: it passes nodraw sides and the back of surfaces.
+        if (ambient && bounce == 0)
+            for (uint skip = 0; skip < 16 && hit != miss && !surfaces[hit].sky
+                && (surfaces[hit].material == 0 || dot(surfaces[hit].normal, d) >= 0); ++skip)
+            {
+                origin += d * (t + 0.03125);
+                hit = Trace(origin, d, farDistance, t, bary);
+            }
+        if (hit == miss) break;
+        Surface surface = surfaces[hit];
+        if (surface.sky)
+        {
+            // VRAD's leaf ambient rays take the sky ambient at any sky face, the 3D skybox
+            // does not block them.
+            if (ambient && bounce == 0)
+                indirect += throughput * skyIrradiance;
+            else if (bounce > 0 && PassesSkybox(origin, d, flags & 4))
+                indirect += throughput * skyIrradiance;
+            break;
+        }
+        // A solid nodraw hit absorbs the path and never evaluates a light or a texture.
+        if (surface.material == 0) break;
+        float3 n = surface.normal;
+        if (dot(n, d) >= 0) break;
+        // Approximate a diffuse ray cone by the angular spacing of the primary rays.
+        float footprint = t*surface.uvDensity*rsqrt(bounceRays*max(0.1,-dot(n,d)));
+        float3 albedo = saturate(BaseColor(surface,materials[surface.material],bary,footprint).rgb);
+        throughput *= albedo;
+        reflectance *= albedo;
+        float3 b = origin + d * t + n * bias;
+        // Never mask secondary illumination. Even a realtime sun contributes GI.
+        float3 incident;
+        if (!CachedDirect(b, n, seed, incident))
+        {
+            Lighting direct = Direct(b, n, n, seed, 0, flags & 4);
+            incident = direct.local + direct.environment;
+        }
+        indirect += throughput * incident;
+        // Russian roulette after the second bounce, by the path's remaining reflectance.
+        seed = seed * 1664525u + 1013904223u;
+        if (bounce >= 1)
+        {
+            float survive = clamp(max(reflectance.r, max(reflectance.g, reflectance.b)), 0.05, 0.95);
+            if (Random(seed) >= survive) break;
+            throughput /= survive;
+            reflectance /= survive;
+        }
+        seed = seed * 1664525u + 1013904223u;
+        d = Hemisphere(n, 0, 1, seed);
+        origin = b;
+    }
+    return indirect;
+}
+
+// The viewer (view.hlsl) includes these functions and has its own entry point.
+#ifndef VRAD_VIEW
 [numthreads(64,1,1)]
 void main(uint3 id : SV_DispatchThreadID)
 {
@@ -378,12 +452,7 @@ void main(uint3 id : SV_DispatchThreadID)
         return;
     }
 
-    // Diffuse path tracing. All quantities are irradiance in VRAD units: a surface reflects
-    // albedo times the irradiance it receives, and a cosine-distributed ray estimates the
-    // irradiance at its origin by the radiance it finds times pi. Each vertex adds its direct
-    // light from the cache (shadow rays to every light where the cache has no samples) and
-    // continues with one cosine ray. Rays that escape to the sky bring its
-    // radiance, except from the first vertex, whose sky is the explicit primary estimate.
+    // Diffuse path tracing, cosine-weighted around the normal (TracePath).
     float total = 0;
     for (uint i = 0; i < bounceRays; ++i)
     {
@@ -391,66 +460,7 @@ void main(uint3 id : SV_DispatchThreadID)
         float3 d = Hemisphere(s.normal, i, bounceRays, s.seed ^ 0xa53b1f37);
         float weight = saturate(dot(s.basis, d)) / max(0.0001, dot(s.normal, d));
         total += weight;
-        float3 origin = p;
-        float3 throughput = weight;
-        float3 reflectance = 1;
-        for (uint bounce = 0; bounce < maxBounces; ++bounce)
-        {
-            float t;
-            float2 bary;
-            uint hit = Trace(origin, d, farDistance, t, bary);
-            // A leaf ambient ray (CalcRayAmbientLighting, CLightSurface) meets only the drawn
-            // faces from the front: it passes nodraw sides and the back of surfaces.
-            if (passMode == 3 && bounce == 0)
-                for (uint skip = 0; skip < 16 && hit != miss && !surfaces[hit].sky
-                    && (surfaces[hit].material == 0 || dot(surfaces[hit].normal, d) >= 0); ++skip)
-                {
-                    origin += d * (t + 0.03125);
-                    hit = Trace(origin, d, farDistance, t, bary);
-                }
-            if (hit == miss) break;
-            Surface surface = surfaces[hit];
-            if (surface.sky)
-            {
-                // VRAD's leaf ambient rays take the sky ambient at any sky face, the 3D skybox
-                // does not block them.
-                if (passMode == 3 && bounce == 0)
-                    result.indirect += throughput * skyIrradiance;
-                else if (bounce > 0 && PassesSkybox(origin, d, s.flags & 4))
-                    result.indirect += throughput * skyIrradiance;
-                break;
-            }
-            // A solid nodraw hit absorbs the path and never evaluates a light or a texture.
-            if (surface.material == 0) break;
-            float3 n = surface.normal;
-            if (dot(n, d) >= 0) break;
-            // Approximate a diffuse ray cone by the angular spacing of the primary rays.
-            float footprint = t*surface.uvDensity*rsqrt(bounceRays*max(0.1,-dot(n,d)));
-            float3 albedo = saturate(BaseColor(surface,materials[surface.material],bary,footprint).rgb);
-            throughput *= albedo;
-            reflectance *= albedo;
-            float3 b = origin + d * t + n * bias;
-            // Never mask secondary illumination. Even a realtime sun contributes GI.
-            float3 incident;
-            if (!CachedDirect(b, n, seed, incident))
-            {
-                Lighting direct = Direct(b, n, n, seed, 0, s.flags & 4);
-                incident = direct.local + direct.environment;
-            }
-            result.indirect += throughput * incident;
-            // Russian roulette after the second bounce, by the path's remaining reflectance.
-            seed = seed * 1664525u + 1013904223u;
-            if (bounce >= 1)
-            {
-                float survive = clamp(max(reflectance.r, max(reflectance.g, reflectance.b)), 0.05, 0.95);
-                if (Random(seed) >= survive) break;
-                throughput /= survive;
-                reflectance /= survive;
-            }
-            seed = seed * 1664525u + 1013904223u;
-            d = Hemisphere(n, 0, 1, seed);
-            origin = b;
-        }
+        result.indirect += TracePath(p, d, weight, seed, s.flags, passMode == 3);
     }
     result.indirect /= max(total, 0.0001);
     // A leaf ambient cube side (ComputeAmbientFromSphericalSamples): the light reflected by the
@@ -479,3 +489,4 @@ void main(uint3 id : SV_DispatchThreadID)
     }
     outputLight[id.x] = result;
 }
+#endif

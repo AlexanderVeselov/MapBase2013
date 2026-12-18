@@ -1,0 +1,246 @@
+#include "view.h"
+#include "gpu_command_buffer.hpp"
+#include "gpu_descriptor_set.hpp"
+#include "gpu_image.hpp"
+#include "gpu_imgui.hpp"
+#include "gpu_pipeline.hpp"
+#include "gpu_swapchain.hpp"
+
+#include <GLFW/glfw3.h>
+#define GLFW_EXPOSE_NATIVE_WIN32
+#include <GLFW/glfw3native.h>
+#include <imgui.h>
+
+#include <chrono>
+#include <cstring>
+#include <numbers>
+
+namespace bake
+{
+namespace
+{
+using namespace gpu;
+
+// view.hlsl's ViewConstants.
+struct ViewConstants
+{
+    Vec position;
+    uint32_t frame;
+    Vec forward;
+    uint32_t mode;
+    Vec right;
+    float exposure;
+    Vec up;
+    float pixelAngle;
+    uint32_t width, height;
+    uint32_t displayOnly, cacheView;
+};
+static_assert(sizeof(ViewConstants) == 80);
+
+// bake.hlsl's g_RootConstants, as Trace fills them for the path pass.
+struct RootConstants
+{
+    uint32_t count, lights, rays, skyRays;
+    Vec skyOrigin;
+    float skyScale;
+    uint32_t opaqueCount, maxBounces, pass, cacheMask;
+    Vec skyIrradiance;
+    float cacheCell;
+};
+static_assert(sizeof(RootConstants) == 64);
+
+constexpr char const* kModes[] = {"Lit: albedo x luxel", "Luxel: direct + indirect", "Direct", "Indirect",
+    "Albedo", "Surfaces as rays see them"};
+
+struct Window
+{
+    GLFWwindow* handle = nullptr;
+    Window(unsigned width, unsigned height, char const* title)
+    {
+        Check(glfwInit() == GLFW_TRUE, "Cannot initialize GLFW");
+        glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
+        glfwWindowHint(GLFW_RESIZABLE, GLFW_FALSE);
+        handle = glfwCreateWindow(int(width), int(height), title, nullptr, nullptr);
+        if (!handle)
+            glfwTerminate();
+        Check(handle != nullptr, "Cannot create the viewer window");
+    }
+    ~Window()
+    {
+        glfwDestroyWindow(handle);
+        glfwTerminate();
+    }
+};
+
+double scrollDelta = 0;
+}  // namespace
+
+void RunViewer(ViewContext const& context, Scene const& scene, Options const& options, ViewCamera camera)
+{
+    Device& device = context.device;
+    Queue& queue = context.queue;
+    unsigned const width = options.width, height = options.height;
+    Window window(width, height, "vrad_rt view");
+    auto swapchain = device.CreateSwapchain(glfwGetWin32Window(window.handle), width, height, 2);
+    auto imgui = device.CreateImGuiRenderer(window.handle, *swapchain);
+    glfwSetScrollCallback(window.handle, [](GLFWwindow*, double, double y) { scrollDelta += y; });
+    ImGui::GetIO().IniFilename = nullptr;
+
+    auto pipeline = device.CreateComputePipeline("view.hlsl");
+    auto accumulation = device.CreateImage(width, height, ImageFormat::kRGBA32_Float, ImageFlags::kStorage);
+    auto output = device.CreateImage(width, height, swapchain->GetFormat(),
+        ImageFlags::kStorage | ImageFlags::kShaderResource);
+    auto constants = device.CreateBuffer(sizeof(ViewConstants), sizeof(ViewConstants),
+        BufferFlags::kConstant | BufferFlags::kCpuAccess);
+    auto bindings = pipeline->CreateDescriptorSet();
+    bindings->SetSkipMissingBindings(true);
+    bindings->BindAccelerationStructure(context.tlas, 0);
+    bindings->BindBuffer(context.surfaces, 1);
+    bindings->BindBuffer(context.lights, 2);
+    bindings->BindBuffer(context.materials, 6);
+    bindings->BindBuffer(context.pixels, 7);
+    bindings->BindBuffer(context.cache, 8);
+    bindings->BindBuffer(*constants, 12);
+    bindings->BindImage(*accumulation, 10);
+    bindings->BindImage(*output, 11);
+
+    int mode = 0, bounces = int(options.bounces), maxSamples = 4096;
+    float exposure = 0, speed = 400, fov = 90;
+    bool useCache = options.cacheCell > 0 && context.cacheMask > 0;
+    bool cacheAtHit = false, cacheCells = true;
+    uint32_t frame = 0;
+    bool firstFrame = true;
+    ImageLayout outputLayout = ImageLayout::kUndefined;
+    double lastX = 0, lastY = 0;
+    bool looking = false;
+    using Clock = std::chrono::steady_clock;
+    auto last = Clock::now();
+    float frameMs = 0;
+    float shownExposure = exposure;
+
+    while (!glfwWindowShouldClose(window.handle))
+    {
+        glfwPollEvents();
+        auto now = Clock::now();
+        float dt = std::min(0.1f, std::chrono::duration<float>(now - last).count());
+        last = now;
+        frameMs = frameMs * 0.9f + dt * 100.f;
+
+        imgui->NewFrame();
+        auto& io = ImGui::GetIO();
+        bool reset = false;
+        ImGui::SetNextWindowPos({8, 8}, ImGuiCond_Once);
+        ImGui::SetNextWindowBgAlpha(0.8f);
+        ImGui::Begin("vrad_rt", nullptr, ImGuiWindowFlags_AlwaysAutoResize);
+        ImGui::Text("%u samples per pixel, %.1f ms per frame", frame, frameMs);
+        ImGui::Text("Position %.0f %.0f %.0f", camera.origin.x, camera.origin.y, camera.origin.z);
+        for (int i = 0; i < int(std::size(kModes)); ++i)
+            reset |= ImGui::RadioButton(kModes[i], &mode, i);
+        ImGui::SliderFloat("Exposure", &exposure, -8, 8, "%.1f stops");
+        reset |= ImGui::SliderInt("Bounces", &bounces, 1, 64);
+        if (options.cacheCell > 0 && context.cacheMask > 0)
+        {
+            reset |= ImGui::Checkbox("Light cache at path vertices", &useCache);
+            ImGui::BeginDisabled(!useCache);
+            reset |= ImGui::Checkbox("Light cache at the camera hit", &cacheAtHit);
+            ImGui::SameLine();
+            reset |= ImGui::Checkbox("Show cells", &cacheCells);
+            ImGui::EndDisabled();
+        }
+        reset |= ImGui::SliderFloat("Field of view", &fov, 30, 120, "%.0f deg");
+        ImGui::SliderFloat("Speed", &speed, 16, 4096, "%.0f units/s", ImGuiSliderFlags_Logarithmic);
+        ImGui::SliderInt("Stop at samples", &maxSamples, 1, 65536, "%d", ImGuiSliderFlags_Logarithmic);
+        reset |= ImGui::Button("Restart");
+        ImGui::TextDisabled("Right mouse: look. WASD, Space/Ctrl: move. Shift: faster. Wheel: speed.");
+        ImGui::End();
+
+        // Right mouse button looks around, the keys fly.
+        bool right = glfwGetMouseButton(window.handle, GLFW_MOUSE_BUTTON_RIGHT) == GLFW_PRESS;
+        double x, y;
+        glfwGetCursorPos(window.handle, &x, &y);
+        if (right && !looking && !io.WantCaptureMouse)
+        {
+            looking = true;
+            glfwSetInputMode(window.handle, GLFW_CURSOR, GLFW_CURSOR_DISABLED);
+            glfwGetCursorPos(window.handle, &x, &y);
+        }
+        else if (!right && looking)
+        {
+            looking = false;
+            glfwSetInputMode(window.handle, GLFW_CURSOR, GLFW_CURSOR_NORMAL);
+        }
+        if (looking && (x != lastX || y != lastY))
+        {
+            camera.yaw -= float(x - lastX) * 0.15f;
+            camera.pitch = std::clamp(camera.pitch - float(y - lastY) * 0.15f, -89.f, 89.f);
+            reset = true;
+        }
+        lastX = x;
+        lastY = y;
+        if (scrollDelta != 0 && !io.WantCaptureMouse)
+            speed = std::clamp(speed * std::pow(1.25f, float(scrollDelta)), 16.f, 4096.f);
+        scrollDelta = 0;
+
+        float const yaw = camera.yaw * std::numbers::pi_v<float> / 180;
+        float const pitch = camera.pitch * std::numbers::pi_v<float> / 180;
+        Vec forward{std::cos(pitch) * std::cos(yaw), std::cos(pitch) * std::sin(yaw), std::sin(pitch)};
+        Vec side{std::sin(yaw), -std::cos(yaw), 0};
+        Vec up = Cross(side, forward);
+        if (!io.WantCaptureKeyboard)
+        {
+            auto key = [&](int k) { return glfwGetKey(window.handle, k) == GLFW_PRESS ? 1.f : 0.f; };
+            Vec move = forward * (key(GLFW_KEY_W) - key(GLFW_KEY_S)) + side * (key(GLFW_KEY_D) - key(GLFW_KEY_A))
+                + Vec{0, 0, 1} * (key(GLFW_KEY_SPACE) - key(GLFW_KEY_LEFT_CONTROL));
+            if (Dot(move, move) > 0)
+            {
+                float boost = key(GLFW_KEY_LEFT_SHIFT) ? 4.f : 1.f;
+                camera.origin = camera.origin + Normal(move) * (speed * boost * dt);
+                reset = true;
+            }
+        }
+        if (reset)
+            frame = 0;
+
+        // One frame in flight: the constants are rewritten while the GPU is idle.
+        queue.WaitIdle();
+        bool const trace = frame < uint32_t(maxSamples);
+        bool const redisplay = !trace && exposure != shownExposure;
+        shownExposure = exposure;
+        float const tanHalf = std::tan(fov * std::numbers::pi_v<float> / 360);
+        ViewConstants view{camera.origin, frame, forward, uint32_t(mode), side * tanHalf, exposure,
+            up * (tanHalf * float(height) / float(width)), 2 * tanHalf / float(width), width, height, redisplay ? 1u : 0u,
+            uint32_t(useCache && cacheAtHit ? 1 + (cacheCells ? 2 : 0) : 0)};
+        std::memcpy(constants->Map(), &view, sizeof(view));
+        constants->Unmap();
+        RootConstants root{width * height, uint32_t(scene.lights.size()), options.rays, options.skyRays,
+            scene.skyOrigin, scene.skyScale, context.opaqueCount, uint32_t(bounces), 5,
+            useCache ? context.cacheMask : 0, context.skyIrradiance, useCache ? options.cacheCell : 0};
+
+        auto cmd = queue.CreateCommandBuffer();
+        if (firstFrame)
+            cmd->TransitionBarrier(accumulation, ImageLayout::kUndefined, ImageLayout::kShaderReadWrite);
+        firstFrame = false;
+        if (trace || redisplay || outputLayout == ImageLayout::kUndefined)
+        {
+            cmd->TransitionBarrier(output, outputLayout, ImageLayout::kShaderReadWrite);
+            cmd->BindPipeline(pipeline);
+            cmd->BindDescriptorSet(bindings);
+            cmd->SetRootConstants(&root, sizeof(root));
+            cmd->Dispatch((width + 7) / 8, (height + 7) / 8, 1);
+            cmd->TransitionBarrier(output, ImageLayout::kShaderReadWrite, ImageLayout::kCopySrc);
+            outputLayout = ImageLayout::kCopySrc;
+            if (trace)
+                ++frame;
+        }
+        auto target = swapchain->GetCurrentImage();
+        cmd->TransitionBarrier(target, ImageLayout::kPresent, ImageLayout::kCopyDst);
+        cmd->CopyImage(target, output);
+        cmd->TransitionBarrier(target, ImageLayout::kCopyDst, ImageLayout::kRenderTarget);
+        imgui->Render(*cmd);
+        cmd->TransitionBarrier(target, ImageLayout::kRenderTarget, ImageLayout::kPresent);
+        queue.Submit(std::move(cmd));
+        swapchain->Present();
+    }
+    queue.WaitIdle();
+}
+}  // namespace bake

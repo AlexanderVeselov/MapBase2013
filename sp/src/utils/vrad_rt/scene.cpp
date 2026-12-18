@@ -417,6 +417,22 @@ void AddChart(Layout& layout, Scene& scene, Mesh const& mesh, Face& f, size_t in
                 sample.basis = s * basis[j].x + t * basis[j].y + hit.n * basis[j].z;
             }
         }
+    // The luxel's size on the surface: the larger spacing to the neighbouring luxels.
+    int const w = f.size[0] + 1, h = f.size[1] + 1;
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x)
+        {
+            size_t id = first + y * w + x;
+            auto spacing = [&](size_t other) {
+                Vec d = scene.samples[other].position - scene.samples[id].position;
+                return std::sqrt(Dot(d, d));
+            };
+            float size = 0;
+            if (w > 1) size = std::max(size, spacing(x + 1 < w ? id + 1 : id - 1));
+            if (h > 1) size = std::max(size, spacing(y + 1 < h ? id + w : id - w));
+            for (unsigned j = 0; j < directions; ++j)
+                scene.samples[id + j * count].luxel = size;
+        }
 }
 }  // namespace
 

@@ -48,7 +48,7 @@ struct Sample
     Vec normal;
     uint32_t flags;
     Vec basis;
-    float padding;
+    float luxel;  // world size of a lightmap luxel: the light cache spreads the sample over it
 };
 struct Surface
 {
@@ -147,6 +147,8 @@ struct Options
     bool indirectFile = true, noEnvFile = true;
     unsigned bounces = 8, rays = 16, skyRays = 32;
     float cacheCell = 16;  // light cache cell for path vertices, 0 traces every light there
+    bool view = false;     // vrad_rt view: fly through the scene the bake traces
+    unsigned width = 1280, height = 720;
 };
 // Leaf ambient lighting, traced after the lightmaps with their light cache. Candidate positions
 // (normal: leaf mins, basis: leaf maxs) come back with local.x 1 where valid; select turns that
@@ -157,10 +159,15 @@ struct AmbientJob
     std::function<std::vector<Sample>(std::vector<Lighting> const& valid)> select;
     std::vector<Lighting> sides;  // indirect: the light of each side, in select's order
 };
+// The GPU scene of a bake, handed to the viewer (view.h) in place of the path tracing pass.
+struct ViewContext;
+using ViewHook = std::function<void(ViewContext const&)>;
 std::vector<Lighting> Trace(Scene const& scene, Options const& options, std::vector<uint32_t>& depths,
-    AmbientJob* ambient = nullptr);
+    AmbientJob* ambient = nullptr, ViewHook const* view = nullptr);
 void RestoreFades(std::string const& entities, std::vector<Light>& lights);
 std::vector<Light> ParseLights(std::string const& entities);
 void FindSkyCamera(std::string const& entities, Scene& scene);
+// The first info_player_start: origin and yaw in degrees. False when the map has none.
+bool FindPlayerStart(std::string const& entities, Vec& origin, float& yaw);
 std::vector<Vec> SubmodelOrigins(std::string const& entities, size_t models);
 }  // namespace bake

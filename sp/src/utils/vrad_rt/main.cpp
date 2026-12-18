@@ -1,4 +1,5 @@
 #include "bsp.h"
+#include "view.h"
 #include <charconv>
 #include <cstdio>
 #include <iostream>
@@ -16,8 +17,10 @@ unsigned Integer(std::string const& text, unsigned lo, unsigned hi)
 
 Options Parse(int argc, char** argv)
 {
-    Check(argc >= 3 && std::string(argv[1]) == "bake", "Expected bake <map.bsp>");
+    std::string command = argc >= 2 ? argv[1] : "";
+    Check(argc >= 3 && (command == "bake" || command == "view"), "Expected bake or view <map.bsp>");
     Options opts;
+    opts.view = command == "view";
     opts.input = argv[2];
     for (int i = 3; i < argc; ++i)
     {
@@ -49,6 +52,13 @@ Options Parse(int argc, char** argv)
             opts.rays = Integer(value, 1, 1024);
         else if (key == "--cache-cell")
             opts.cacheCell = float(Integer(value, 0, 256));
+        else if (key == "--size" && opts.view)
+        {
+            auto x = value.find('x');
+            Check(x != std::string::npos, "Expected --size <width>x<height>");
+            opts.width = Integer(value.substr(0, x), 64, 7680);
+            opts.height = Integer(value.substr(x + 1), 64, 4320);
+        }
         else if (key == "--sky-rays")
             opts.skyRays = Integer(value, 1, 1024);
         else if (key == "--bsp-mode")
@@ -72,6 +82,12 @@ Options Parse(int argc, char** argv)
             throw std::runtime_error("Unknown flag: " + key);
     }
     Check(opts.input.extension() == ".bsp", "Expected an input .bsp");
+    if (opts.view)
+    {
+        Check(opts.output.empty() && opts.directory.empty(), "view writes no files");
+        opts.external = true;
+        return opts;
+    }
     opts.external = opts.output.empty();
     if (opts.external)
     {
@@ -202,6 +218,46 @@ void Bake(Bsp& bsp, Options const& options, MaterialLibrary const& materials)
         leafAmbient = ambient->Encode();
     Export(bsp, layout, scene.lights, result, options, depths, ambient ? &leafAmbient : nullptr);
 }
+// Fly through the scene of a bake: its surfaces, materials, lights and light cache, with the
+// luxel's own direct light and paths at every pixel (view.hlsl). HDR when the map has it.
+void View(Bsp& bsp, Options const& options, MaterialLibrary const& materials)
+{
+    auto const& lumps = bsp.header.lumps;
+    bool hdr = options.layers == Options::Layers::Hdr
+        || (options.layers == Options::Layers::All && lumps[HdrLightData].length);
+    if (hdr)
+    {
+        auto faces = bsp.Read<Face>(HdrFaces);
+        Check(faces.size() == bsp.faces.size() && lumps[HdrFaces].version <= 1, "Invalid HDR faces");
+        bsp.faces.swap(faces);
+        bsp.hdr = true;
+    }
+    Scene scene{materials};
+    BuildScene(bsp, scene, options.external);
+    std::cout << (bsp.hdr ? "HDR" : "LDR") << " view: " << scene.surfaces.size() << " triangles, "
+              << scene.lights.size() << " lights, light cache from " << scene.samples.size() << " samples\n";
+    auto entities = bsp.Read<char>(Entities);
+    std::string text(entities.begin(), entities.end());
+    ViewCamera camera;
+    if (FindPlayerStart(text, camera.origin, camera.yaw))
+        camera.origin.z += 64;  // eye height
+    else if (!scene.vertices.empty())
+    {
+        Vec lo = scene.vertices[0], hi = lo;
+        for (auto const& v : scene.vertices)
+        {
+            lo = {std::min(lo.x, v.x), std::min(lo.y, v.y), std::min(lo.z, v.z)};
+            hi = {std::max(hi.x, v.x), std::max(hi.y, v.y), std::max(hi.z, v.z)};
+        }
+        camera.origin = (lo + hi) * 0.5f;
+    }
+    // Only the direct light and its cache are traced up front, without the shadow depth cubes.
+    Options trace = options;
+    trace.external = false;
+    std::vector<uint32_t> depths;
+    ViewHook hook = [&](ViewContext const& context) { RunViewer(context, scene, options, camera); };
+    Trace(scene, trace, depths, nullptr, &hook);
+}
 }  // namespace bake
 
 int main(int argc, char** argv)
@@ -210,7 +266,9 @@ try
     using namespace bake;
     if (argc == 1 || std::string(argv[1]) == "--help")
     {
-        std::cout << "vrad_rt bake map.bsp [--dir folder | --out new.bsp] [--bounces 0..64] [--rays 1..1024] [--sky-rays 1..1024] [--cache-cell 0..256]\n"
+        std::cout << "vrad_rt view map.bsp [--game mod-folder] [--layout ldr|hdr] [--bounces 0..64] [--rays 1..1024] [--sky-rays 1..1024] [--cache-cell 0..256] [--size 1280x720]\n"
+                  << "             Fly through the scene the bake traces, each pixel lit like a luxel there.\n"
+                  << "vrad_rt bake map.bsp [--dir folder | --out new.bsp] [--bounces 0..64] [--rays 1..1024] [--sky-rays 1..1024] [--cache-cell 0..256]\n"
                   << "             Default: external RTLM files for each existing LDR/HDR layout. --out creates a new LDR BSP.\n"
                   << "             [--game mod-folder] [--layout ldr|hdr] [--log errors.log] [--bsp-mode full|indirect|noenv] [--sidecar both|indirect|noenv|none]\n";
         return argc == 1 ? 1 : 0;
@@ -218,6 +276,11 @@ try
     auto options = Parse(argc, argv);
     Bsp bsp(options.input);
     auto materials = LoadMaterials(bsp, options);
+    if (options.view)
+    {
+        View(bsp, options, materials);
+        return 0;
+    }
     if (!options.bounces && (options.indirectFile || options.bspMode == Mode::Indirect))
         std::cout << "With zero bounces the indirect-only layer is black.\n";
     auto const& lumps = bsp.header.lumps;
