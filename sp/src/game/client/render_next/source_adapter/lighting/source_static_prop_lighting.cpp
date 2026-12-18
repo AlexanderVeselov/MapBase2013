@@ -662,9 +662,10 @@ int LeafFlagsAt(Vector const& point)
     return leaf >= 0 && leaf < int(g_world.leafs.size()) ? g_world.leafs[leaf].flags : 0;
 }
 
+// Emissive surfaces are baked completely (rtlight::RuntimeRadius): models keep them whole.
 bool IsRuntimeLocalLight(dworldlight_t const& light)
 {
-    return !light.style && (light.type == emit_point || light.type == emit_spotlight || light.type == emit_surface);
+    return !light.style && (light.type == emit_point || light.type == emit_spotlight);
 }
 
 // The share of a static local light that RenderNext lights per pixel at this

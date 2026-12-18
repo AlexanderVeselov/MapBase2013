@@ -193,8 +193,8 @@ Console commands:
 ### Light editor
 
 The editor lists the map's style zero `light` and `light_spot` entities and shows them in the view:
-a dot in the light's color and the spotlight's cone. Emissive surfaces
-are left out. Its window takes the colors and the Tahoma font of the VGUI scheme
+a dot in the light's color and the spotlight's cone. Emissive surfaces are baked completely, so the
+editor leaves them out. Its window takes the colors and the Tahoma font of the VGUI scheme
 (`SourceSchemeBase.res`).
 
 - Click a light, or a row of the list, to select it.

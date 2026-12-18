@@ -33,7 +33,7 @@ def sidecar(path, mode):
     data = path.with_suffix(suffix).read_bytes()
     payload = data[32:]
     assert struct.unpack_from("<4sIIIQQ", data) == (
-        b"RTLM", 1, mode, len(lump(bsp, 8)), fnv(bsp), fnv(payload))
+        b"RTLM", 2, mode, len(lump(bsp, 8)), fnv(bsp), fnv(payload))
     assert len(payload) == len(lump(bsp, 8))
     return payload
 
@@ -306,7 +306,7 @@ with tempfile.TemporaryDirectory() as temp:
             data = dual_path.with_suffix('.'+suffix+('.hdr' if hdr else '')+'.lmp').read_bytes()
             payload = data[32:]
             assert struct.unpack_from('<4sIIIQQ', data) == (
-                b'RTLM', 1, mode+(256 if hdr else 0), len(lump(direct,8)), fnv(dual), fnv(payload))
+                b'RTLM', 2, mode+(256 if hdr else 0), len(lump(direct,8)), fnv(dual), fnv(payload))
             if hdr:
                 payload = payload[324:]+payload[:324]
             assert payload == [lump(direct,8), bytes(len(local)), local, no_sun][mode]
@@ -326,7 +326,7 @@ with tempfile.TemporaryDirectory() as temp:
         depths = (cache/f'dual.depth{tag}.lmp').read_bytes()
         bounce = (cache/f'dual.bounce{tag}.lmp').read_bytes()[32:]
         assert struct.unpack_from('<4sIIIQQ', depths) == (
-            b'RTLM', 1, 6 + (256 if tag else 0), len(depths)-32, fnv(dual), fnv(depths[32:]))
+            b'RTLM', 2, 6 + (256 if tag else 0), len(depths)-32, fnv(dual), fnv(depths[32:]))
         assert struct.unpack_from('<QI', depths, 32) == (fnv(bounce), 4)
         # +X sees the wall, -Z the floor. Neither local direct nor the sun
         # survives in the diffuse sky + GI layer at zero bounces.
@@ -340,6 +340,27 @@ with tempfile.TemporaryDirectory() as temp:
         assert rgb(bounce,12)[:2] == (0,0) and rgb(bounce,14) == rgb(no_sun,14)
         for p in cache.iterdir():
             assert p.read_bytes() == (root/p.name).read_bytes()
+
+    # An emissive surface has no runtime radius: all of its light is in the bounce layer, which
+    # RenderNext adds to the lightmap. The green lamp becomes a surface facing the floor.
+    surface = bytearray(dual)
+    lights = bytearray(lump(direct, 15))
+    struct.pack_into('<3f', lights, 24, 0, 0, -1)
+    struct.pack_into('<i', lights, 40, 0)
+    # 1 / distance^2, 32 units above the floor: as bright there as the lamp.
+    struct.pack_into('<3f', lights, 12, *(c * 1024 for c in struct.unpack_from('<3f', lights, 12)))
+    struct.pack_into('<4i', surface, 8+16*15, len(surface), len(lights), 0, 0)
+    surface.extend(lights)
+    surface_path = root/'surface.bsp'
+    surface_path.write_bytes(surface)
+    cache = root/'surface cache'
+    subprocess.run([EXE, 'bake', surface_path, '--dir', cache, '--layout', 'ldr', '--sidecar', 'none',
+                    '--bounces', '0'], check=True)
+    bounce = (cache/'surface.bounce.lmp').read_bytes()[32:]
+    surface_local = (cache/'surface.nosun.lmp').read_bytes()[32:]
+    assert rgb(surface_local, 12)[1] > 0 and rgb(surface_local, 12)[0] == 100
+    assert abs(rgb(bounce, 12)[1] / rgb(surface_local, 12)[1] - 1) < .01
+    assert rgb(bounce, 12)[0] == 0  # the spotlight stays per pixel
 
     # Add a second style to the first face and an extra switched light.
     # It must not be baked into the static pass or lost from either CSM layer.

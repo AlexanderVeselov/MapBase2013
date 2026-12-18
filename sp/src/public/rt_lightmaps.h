@@ -22,31 +22,31 @@ constexpr uint32_t maxDepthBytes = 100u * 1024 * 1024;
 // Mirrors VradRuntimeRadius and VradRuntimeWeight (vrad_light.hlsli): the
 // distance within which RenderNext lights a style-zero local source per pixel.
 // The shader is the reference; the client uses this to cull and split.
+// Emissive surfaces (type 0) have none: they are baked completely.
 constexpr float runtimeThreshold = 1.f / 256;
 constexpr float runtimeMaxRadius = 4096;
 
 inline float RuntimeRadius(uint32_t type, float peak, float c, float l, float q, float fadeStart, float fadeEnd,
     float cap)
 {
+    if (type == 0)
+        return 0;
     float target = peak / runtimeThreshold;
     float radius = runtimeMaxRadius;
-    if (type == 0)
-        radius = std::sqrt(target);
-    else
-    {
-        bool capped = cap > 0 && c + cap * (l + cap * q) < target;
-        if (!capped && q > 0)
-            radius = (std::sqrt((std::max)(l*l - 4*q*(c - target), 0.f)) - l) / (2*q);
-        else if (!capped && l > 0)
-            radius = (target - c) / l;
-        if (fadeEnd > fadeStart)
-            radius = (std::min)(radius, fadeEnd);
-    }
+    bool capped = cap > 0 && c + cap * (l + cap * q) < target;
+    if (!capped && q > 0)
+        radius = (std::sqrt((std::max)(l*l - 4*q*(c - target), 0.f)) - l) / (2*q);
+    else if (!capped && l > 0)
+        radius = (target - c) / l;
+    if (fadeEnd > fadeStart)
+        radius = (std::min)(radius, fadeEnd);
     return (std::min)((std::max)(radius, 1.f), runtimeMaxRadius);
 }
 
 inline float RuntimeWeight(float distance, float radius)
 {
+    if (radius <= 0)
+        return 0;
     float t = (std::min)((std::max)((distance - .5f * radius) / (.5f * radius), 0.f), 1.f);
     return 1 - t * t * (3 - 2 * t);
 }
@@ -75,7 +75,8 @@ inline char const* Suffix(Mode mode, bool hdr = false)
 struct Header
 {
     uint32_t magic = 0x4d4c5452; // RTLM, little endian
-    uint32_t version = 1;
+    // 2: BounceSky holds all of the emissive surfaces' light (RuntimeRadius).
+    uint32_t version = 2;
     Mode mode = Mode::Full;
     uint32_t bytes = 0;
     uint64_t bspHash = 0;

@@ -325,6 +325,8 @@ void BuildStaticProjections(RenderScene& scene)
 
     for (auto const& light : scene.lightmap_atlas.local_sources)
     {
+        if (light.type == LocalSource::kSurface)
+            continue;
         bool const spot = SingleProjection(light);
         GatherNearCasters(scene, light, spot, casters, near);
         for (int face = 0; face < (spot ? 1 : 6); ++face)
@@ -555,7 +557,8 @@ void SelectLocalLights(RenderTaskContext& context, LocalSelection& out)
         // immediately on a world change, even for lights without a shadow tile.
         bool const visible = WorldPartition::Matches(scene.active_world, light.world);
         bindings[light.id].faces = visible ? 0u : RenderScene::kLocalDisabled;
-        if (!visible)
+        // Emissive surfaces are baked completely and shadow models only through their cubes.
+        if (!visible || light.type == LocalSource::kSurface)
         {
             scene.local_fades[light.id] = 0;
             continue;
@@ -571,7 +574,6 @@ void SelectLocalLights(RenderTaskContext& context, LocalSelection& out)
             float radius = (std::min)(light.radius, 768.f);
             importance = radius / (dist + 64.f) * std::sqrt((std::min)(light.peak, 4.f));
             if (spot) importance *= 1.6f;
-            if (light.type == LocalSource::kSurface) importance *= .5f;
             if (local.only_light >= 0 && int(light.id) != local.only_light) importance = 0;
         }
         uint32_t cost = 0;

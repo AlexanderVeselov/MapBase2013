@@ -169,6 +169,9 @@ static bool BuildLightGrid(LightmapAtlas& atlas, float cell)
     size_t entries = 0;
     for (auto& light : atlas.local_sources)
     {
+        // Emissive surfaces are baked completely; their cubes only shadow the model lights
+        // Source selects (ModelFalloff).
+        if (light.type == LocalSource::kSurface) continue;
         auto record = data.data() + LightmapAtlas::kStaticDepthRecordWords * light.id;
         int edge = int(record[1]);
         if (!edge) continue;

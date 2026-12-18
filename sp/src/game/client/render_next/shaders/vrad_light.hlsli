@@ -38,33 +38,32 @@ float VradFalloff(uint type, float distance2, float cone, float3 attenuation,
 // most kVradRuntimeMaxRadius. VradRuntimeWeight goes from 1 at half the radius
 // to 0 at the radius, and vrad_rt bakes the remaining 1 - weight into the
 // BounceSky layer, so runtime and baked parts always sum to the full light.
+// Emissive surfaces (type 0) have no runtime radius: vrad_rt bakes all of their
+// light, with its static shadows, into BounceSky.
 // rtlight::RuntimeRadius (rt_lightmaps.h) mirrors this for CPU culling.
 static const float kVradRuntimeThreshold = 1.0 / 256;
 static const float kVradRuntimeMaxRadius = 4096;
 
 float VradRuntimeRadius(uint type, float peak, float3 attenuation, float3 fade)
 {
+    if (type == 0)
+        return 0;
     float target = peak / kVradRuntimeThreshold;
     float radius = kVradRuntimeMaxRadius;
-    if (type == 0)
-        radius = sqrt(target);
-    else
-    {
-        float c = attenuation.x, l = attenuation.y, q = attenuation.z;
-        bool capped = fade.z > 0 && dot(attenuation, float3(1, fade.z, fade.z*fade.z)) < target;
-        if (!capped && q > 0)
-            radius = (sqrt(max(l*l - 4*q*(c - target), 0)) - l) / (2*q);
-        else if (!capped && l > 0)
-            radius = (target - c) / l;
-        if (fade.y > fade.x)
-            radius = min(radius, fade.y);
-    }
+    float c = attenuation.x, l = attenuation.y, q = attenuation.z;
+    bool capped = fade.z > 0 && dot(attenuation, float3(1, fade.z, fade.z*fade.z)) < target;
+    if (!capped && q > 0)
+        radius = (sqrt(max(l*l - 4*q*(c - target), 0)) - l) / (2*q);
+    else if (!capped && l > 0)
+        radius = (target - c) / l;
+    if (fade.y > fade.x)
+        radius = min(radius, fade.y);
     return clamp(radius, 1, kVradRuntimeMaxRadius);
 }
 
 float VradRuntimeWeight(float distance, float radius)
 {
-    return 1 - smoothstep(.5 * radius, radius, distance);
+    return radius > 0 ? 1 - smoothstep(.5 * radius, radius, distance) : 0;
 }
 
 // Static cubemap axes: +X, -X, +Y, -Y, +Z, -Z, with cyclic U and V.

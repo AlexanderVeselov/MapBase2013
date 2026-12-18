@@ -79,7 +79,7 @@ def run(sdk, baker, root):
     # Without bounces BounceSky holds only the local light beyond each
     # source's runtime radius. The pixel loop must supply the rest.
     layer = bsp.with_suffix('.bounce.lmp').read_bytes()
-    assert struct.unpack_from('<4sIIIQ', layer) == (b'RTLM', 1, 5, len(original), fnv(data))
+    assert struct.unpack_from('<4sIIIQ', layer) == (b'RTLM', 2, 5, len(original), fnv(data))
     bounce = decode(layer[32:])
     rects, _, flat, _ = charts(data, False, len(original)//4)
     reference = decode(original)

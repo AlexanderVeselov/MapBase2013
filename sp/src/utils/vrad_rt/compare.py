@@ -28,7 +28,7 @@ def load_rt(path, bsp_hash, size, hdr):
     file = path.read_bytes()
     payload = file[32:]
     header = struct.unpack_from('<4sIIIQQ', file)
-    if len(payload) != size or header != (b'RTLM', 1, 256 if hdr else 0, size, bsp_hash, fnv(payload)):
+    if len(payload) != size or header != (b'RTLM', 2, 256 if hdr else 0, size, bsp_hash, fnv(payload)):
         raise ValueError(f'{path} does not match the map or lighting mode')
     return payload
 
