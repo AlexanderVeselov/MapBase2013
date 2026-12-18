@@ -41,6 +41,8 @@ render_next/
   source_adapter/      Everything that reads Source: BSP and lightmaps, materials and VTF textures,
                        models, decals, lights, the flashlight, console variables, and the DX9 interop
   shaders/             HLSL, compiled at run time with DXC
+  editor/              The light editor: Dear ImGui in a VGUI popup, drawn with Source's material
+                       system, and ImGuizmo (thirdparty/ImGuizmo)
 ```
 
 Only `source_adapter/` and `render_next.cpp` include Source headers for engine data. The core,
@@ -185,6 +187,48 @@ Console commands:
 - `bakemap <paths>` bakes this map's lightmaps again with `vrad_rt`, using the given number of
   indirect paths per sample, and reloads them.
 - `reloadpipelines` recompiles the shaders.
+- `rendernext_light_editor` opens or closes the light editor. Bind it to a key to close the editor
+  with the same key. `rendernext_light_editor_select <number>` opens it with that light selected.
+
+### Light editor
+
+The editor lists the map's style zero `light` and `light_spot` entities and shows them in the view:
+a dot in the light's color and the spotlight's cone. Emissive surfaces
+are left out. Its window takes the colors and the Tahoma font of the VGUI scheme
+(`SourceSchemeBase.res`).
+
+- Click a light, or a row of the list, to select it.
+- Drag the gizmo to move the light, or to turn a spotlight. W moves, E turns,
+  Q switches between world and local axes. Snap steps the gizmo in units and degrees.
+- The inspector edits the position, pitch and yaw, color, brightness, attenuation, and a spotlight's
+  inner and outer angles and exponent. "Place at crosshair" moves the light in front of the surface
+  under the crosshair, "Aim along view" points it where the camera looks.
+- Hold the right mouse button outside the window to look and move; release it to edit again.
+  Escape closes the editor.
+
+Edits change the per-pixel local lights, which show with `r_dynamic_shadows 1` and
+`r_dynamic_shadows_local 1`, and the lighting Source selects for models. They are lost with the
+level. After each edit the shadow maps task rebuilds the light's static data, one light per frame,
+also for edits made while the per-pixel lights are off and again after the lightmaps are reloaded:
+
+- It renders the light's depth cube again from the new position. The six faces draw the world's
+  merged opaque batches (with the invisible casters), its alpha-tested faces and its sky faces, the
+  geometry vrad_rt traces. `light_depth_cube.cs` converts them to FP16 axial depths, and the result
+  replaces the baked cube in the light grid buffer. For the unedited lights on d1_canals_01 it
+  matches the baked cube to a mean of 0.25 units or less, with under 0.01% of the texels more
+  than 2% apart. A light inside a `func_detail` brush differs: vrad_rt traces the brush, whose faces
+  VBSP removed.
+- It reads the cube back and replaces the light's cells in the light grid (`UpdateLightGridCells`),
+  with its runtime and grid radii, from the position the cube was rendered at. The client keeps a
+  CPU copy of the grid and the depth records for this, and the buffer leaves room for eight times as
+  many cells. Without room the light keeps its old cells and radii.
+- It replaces the light's cached static prop projections, again once the radius is known.
+
+The models' lighting follows the edit right away (`EditWorldLight`): their light cache entries and
+the static props' base lighting are computed again with the edited light.
+
+The part of the light beyond half its runtime radius, which vrad_rt bakes into the bounce layer,
+and its bounce light stay where the light was baked until the lightmaps are baked again.
 
 ## Limitations
 

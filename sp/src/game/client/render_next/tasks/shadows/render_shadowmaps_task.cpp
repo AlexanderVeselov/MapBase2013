@@ -7,6 +7,7 @@
 #include "../../core/render_settings.h"
 #include "../../core/log.h"
 #include "../../core/flashlight.h"
+#include "../../backend/gpu_scene_resources.h"
 
 #include "local_shadow_budget.h"
 #include "mathlib/vmatrix.h"
@@ -351,6 +352,91 @@ void BuildStaticProjections(RenderScene& scene)
             range.count = uint32_t(cache.projections.size()) - range.first;
         }
     }
+}
+
+// The light editor moved or reshaped a light: replace its cached prop projections. Its faces
+// are contiguous, as BuildStaticProjections appends them; the new ones go to the end.
+void RebuildLightProjections(RenderScene& scene, LocalSource const& light)
+{
+    auto& cache = scene.local_projections;
+    if (cache.faces.empty() || cache.instance_count != scene.static_instance_count
+        || 6 * size_t(light.id) + 6 > cache.faces.size())
+        return;
+    auto* ranges = &cache.faces[6 * light.id];
+    uint32_t first = UINT32_MAX, count = 0;
+    for (int face = 0; face < 6; ++face)
+        if (ranges[face].count)
+        {
+            first = (std::min)(first, ranges[face].first);
+            count += ranges[face].count;
+        }
+    if (count)
+    {
+        cache.projections.erase(cache.projections.begin() + first, cache.projections.begin() + first + count);
+        for (auto& range : cache.faces)
+            if (range.count && range.first > first)
+                range.first -= count;
+    }
+    for (int face = 0; face < 6; ++face)
+        ranges[face] = {};
+
+    std::vector<Caster> casters, near;
+    auto const& bounds = scene.static_casters;
+    for (uint32_t i = scene.world_instance_count; i < scene.static_instance_count && i < bounds.size(); ++i)
+        if (bounds[i].extent.LengthSqr() > 0)
+            casters.push_back({i, bounds[i].extent.Length()});
+    bool const spot = SingleProjection(light);
+    GatherNearCasters(scene, light, spot, casters, near);
+    for (int face = 0; face < (spot ? 1 : 6); ++face)
+    {
+        Frame const f = FaceFrame(light, face, !spot);
+        auto& range = ranges[face];
+        range.first = uint32_t(cache.projections.size());
+        for (auto const& c : near)
+        {
+            auto const& box = bounds[c.instance];
+            int16_t r[4];
+            if (CasterRect(f, box.center - light.origin, box.extent, r))
+                cache.projections.push_back({c.instance, local_shadows::StaticProjection::Pack(r)});
+        }
+        range.count = uint32_t(cache.projections.size()) - range.first;
+    }
+}
+
+// Face of a static depth cube as vrad_rt traces it (VradCubeRay): +X, -X, +Y, -Y, +Z, -Z with
+// cyclic U and V, texel rows along V. Depth is the axial distance, at most FP16's 65504.
+constexpr float kCubeNear = .25f;
+constexpr float kCubeFar = 65504.f;
+
+void CubeFaceMatrix(Vector const& origin, int face, ShadowMatrix& dst)
+{
+    int z = face / 2, x = (z + 1) % 3, y = (z + 2) % 3;
+    Vector forward(0, 0, 0), right(0, 0, 0), down(0, 0, 0);
+    forward[z] = (face & 1) ? -1.f : 1.f;
+    right[x] = 1.f;
+    down[y] = -1.f;  // NDC y is up, texel rows go down
+    float const a = kCubeFar / (kCubeFar - kCubeNear);
+    // Row-vector, D3D depth [0,1], as MakeTile.
+    Vector rows[] = {right, down, forward * a, forward};
+    dst = {};
+    for (int j = 0; j < 4; ++j)
+    {
+        for (int i = 0; i < 3; ++i) dst.m[i][j] = rows[j][i];
+        dst.m[3][j] = -DotProduct(rows[j], origin);
+    }
+    dst.m[3][2] -= kCubeNear * a;
+}
+
+// vrad_rt's depth cubes stop at the world's opaque brushes and faces, displacements and
+// alpha-tested cutouts. The merged world batches hold the opaque ones with the invisible casters;
+// $translucent brushes are window contents that let the light through.
+bool CubeCaster(RenderScene const& scene, uint32_t index)
+{
+    RenderInstance const& instance = scene.instances[index];
+    if (instance.index_count == 0 || instance.material_index >= scene.materials.Size())
+        return false;
+    return instance.is_visible == RenderInstance::kShadowOnly
+        || (instance.is_visible == RenderInstance::kVisible && scene.materials[instance.material_index].alpha_test);
 }
 
 struct LocalSelection
@@ -834,6 +920,25 @@ void RenderShadowmapsTask::Initialize(gpu::DevicePtr const& device, RenderScene 
 
     descriptor_set_ = pipeline_->CreateDescriptorSet();
     UpdateSceneBindings(scene, texture_table);
+
+    cube_pipeline_ = device->CreateComputePipeline("light_depth_cube.cs");
+    cube_set_ = cube_pipeline_->CreateDescriptorSet();
+    gpu::GraphicsPipelineDesc sky_desc = pipeline_desc;
+    sky_desc.vs_filename = "light_depth_sky.vs";
+    sky_desc.ps_filename = "light_depth_sky.ps";
+    sky_pipeline_ = device->CreateGraphicsPipeline(sky_desc);
+    sky_set_ = sky_pipeline_->CreateDescriptorSet();
+}
+
+void RenderShadowmapsTask::ResetLevel()
+{
+    // The image layouts are cleared with the level: make the cube image again.
+    cube_depth_.reset();
+    cube_depth_edge_ = 0;
+    cube_pending_ = {};
+    cube_sky_.reset();
+    cube_sky_vertices_ = 0;
+    cube_sky_uploaded_ = false;
 }
 
 void RenderShadowmapsTask::UpdateSceneBindings(RenderScene const& scene, TextureTable const& texture_table)
@@ -875,6 +980,8 @@ void RenderShadowmapsTask::Execute(RenderTaskContext& context)
         return;
     }
 
+    LightCube cube;
+    if (local) cube = BeginLightCube(context);
     LocalSelection selection;
     if (local) SelectLocalLights(context, selection);
     if (sun) UpdateCascades(context);
@@ -977,6 +1084,18 @@ void RenderShadowmapsTask::Execute(RenderTaskContext& context)
         for (auto const& tile : selection.tiles)
             local_dynamic_draws.push_back(collect(tile.slot, &tile.frustum, scene.static_instance_count, scene.instances.Size()));
     }
+    TargetDraws cube_draws;
+    if (cube.active)
+    {
+        draws_.Split();
+        cube_draws.first = draws_.DrawCount();
+        ForEachInstanceGrouped(scene, 0, scene.world_instance_count, [&](uint32_t instance_index)
+        {
+            if (CubeCaster(scene, instance_index))
+                draws_.Add(instance_index, scene.instances[instance_index]);
+        });
+        cube_draws.end = draws_.DrawCount();
+    }
     // Targets are cleared even without draws.
     draws_.Sync(context.backend.device, commands, context.settings.indirect_draws);
     draws_.Bind(*descriptor_set_, bound_ids_);
@@ -1074,8 +1193,156 @@ void RenderShadowmapsTask::Execute(RenderTaskContext& context)
         }
     }
 
+    if (cube.active)
+    {
+        uint32_t const edge = cube.edge;
+        if (!cube_depth_ || cube_depth_edge_ < edge)
+        {
+            if (cube_depth_)
+                context.backend.image_layouts.erase(cube_depth_.get());
+            cube_depth_ = context.backend.device->CreateImage(6 * edge, edge, gpu::ImageFormat::kR32_Typeless,
+                gpu::ImageFlags::kShaderResource | gpu::ImageFlags::kDepthStencil);
+            cube_depth_edge_ = edge;
+        }
+        target(cube_depth_);
+        for (uint32_t face = 0; face < 6; ++face)
+        {
+            viewport(int(face * edge), 0, int(edge));
+            TargetDraws face_draws = cube_draws;
+            face_draws.matrix = scene.light_cube_slot + face;
+            record(face_draws);
+        }
+        // Last: the world draws share one pipeline binding.
+        if (cube_sky_vertices_)
+        {
+            commands.BindPipeline(sky_pipeline_);
+            commands.BindDescriptorSet(sky_set_);
+            for (uint32_t face = 0; face < 6; ++face)
+            {
+                viewport(int(face * edge), 0, int(edge));
+                uint32_t const constants[2] = {0, scene.light_cube_slot + face};
+                commands.SetRootConstants(constants, sizeof(constants));
+                commands.Draw(cube_sky_vertices_, 1, 0, 0);
+            }
+        }
+        TransitionRenderImage(context.backend, cube_depth_, gpu::ImageLayout::kShaderRead);
+        PackLightCube(context, cube);
+    }
+
     context.backend.cmd_buffer->SetViewport(gpu::Viewport{0.0f, 0.0f, static_cast<float>(context.viewport_width),
         static_cast<float>(context.viewport_height), 0.0f, 1.0f});
     context.backend.cmd_buffer->SetScissor(gpu::Rect{0, 0, static_cast<int32_t>(context.viewport_width),
         static_cast<int32_t>(context.viewport_height)});
+}
+
+RenderShadowmapsTask::LightCube RenderShadowmapsTask::BeginLightCube(RenderTaskContext& context)
+{
+    auto& scene = context.scene;
+    auto find = [&](uint32_t id) -> LocalSource*
+    {
+        for (auto& light : scene.lightmap_atlas.local_sources)
+            if (light.id == id)
+                return &light;
+        return nullptr;
+    };
+    // Frames are submitted and waited for: last frame's cube has arrived.
+    if (cube_pending_.active)
+    {
+        LightCube const done = cube_pending_;
+        cube_pending_ = {};
+        LocalSource* light = find(done.light);
+        void const* words = cube_readback_.Map();
+        if (light && words)
+        {
+            if (UpdateLightGridCells(scene, *light, static_cast<uint32_t const*>(words), done.edge, done.origin,
+                    done.direction))
+            {
+                UploadLightGrid(context.backend.device, *context.backend.cmd_buffer, scene);
+                // The cached prop projections cover the new radius.
+                RebuildLightProjections(scene, *light);
+            }
+            else
+                rn::Log(rn::LogLevel::kWarning, "RenderNext: no room in the light grid for edited light %u.\n", done.light);
+        }
+        if (words)
+            cube_readback_.Unmap();
+    }
+
+    size_t const stride = LightmapAtlas::kStaticDepthRecordWords;
+    while (!scene.edited_lights.empty())
+    {
+        uint32_t const id = scene.edited_lights.front();
+        scene.edited_lights.erase(scene.edited_lights.begin());
+        LocalSource* light = find(id);
+        if (!light || !scene.has_light_grid || stride * (size_t(id) + 1) > scene.light_depth_records.size()
+            || scene.light_cube_slot == 0 || !cube_pipeline_)
+            continue;
+        uint32_t const* record = &scene.light_depth_records[stride * id];
+        if (!record[1])
+            continue;
+        // Surface lights are not edited, so the cube origin is the light's.
+        Vector const origin = light->origin;
+        // The projections follow the new position now (they only cover the old radius until the
+        // grid update), the cached tiles must not keep the old position's shadows.
+        RebuildLightProjections(scene, *light);
+        for (int face = 0; face < 6; ++face)
+            CubeFaceMatrix(origin, face, scene.shadow_matrices.Data()[scene.light_cube_slot + face]);
+        scene.shadow_matrices.MarkDirtyRange(scene.light_cube_slot, 6);
+        if (!cube_sky_uploaded_)
+        {
+            // The sky faces of the level, once.
+            auto const& sky = scene.sky_triangles;
+            cube_sky_vertices_ = uint32_t(sky.size() / 3 * 3);
+            cube_sky_uploaded_ = true;
+            if (cube_sky_vertices_)
+            {
+                cube_sky_ = context.backend.device->CreateBuffer(cube_sky_vertices_ * sizeof(Vector), sizeof(Vector),
+                    gpu::BufferFlags::kShaderResource);
+                UploadBufferData(context.backend.device, *context.backend.cmd_buffer, cube_sky_staging_, cube_sky_,
+                    sky.data(), cube_sky_vertices_ * sizeof(Vector));
+                sky_set_->BindBuffer(*cube_sky_, 0);
+            }
+        }
+        if (cube_sky_vertices_)
+            sky_set_->BindBuffer(*scene.shadow_matrices.GpuBuffer(), 9);
+        LightCube cube;
+        cube.active = true;
+        cube.light = id;
+        cube.offset = record[0];
+        cube.edge = record[1];
+        cube.origin = origin;
+        cube.direction = light->direction;
+        return cube;
+    }
+    return {};
+}
+
+void RenderShadowmapsTask::PackLightCube(RenderTaskContext& context, LightCube const& cube)
+{
+    auto& commands = *context.backend.cmd_buffer;
+    uint32_t const words = 3 * cube.edge * cube.edge;
+    size_t const bytes = size_t(words) * sizeof(uint32_t);
+    if (!cube_words_ || cube_words_->GetSize() != bytes)
+        cube_words_ = context.backend.device->CreateBuffer(bytes, sizeof(uint32_t),
+            gpu::BufferFlags::kShaderResource | gpu::BufferFlags::kStorage);
+    struct
+    {
+        uint32_t edge;
+        float a;       // far / (far - near)
+        float near_a;  // near * a
+        uint32_t words;
+    } constants{cube.edge, kCubeFar / (kCubeFar - kCubeNear), 0.f, words};
+    constants.near_a = kCubeNear * constants.a;
+
+    ToUnorderedAccess(context.backend, cube_words_);
+    cube_set_->BindImage(*cube_depth_, 0);
+    cube_set_->BindBuffer(*cube_words_, 1);
+    commands.BindPipeline(cube_pipeline_);
+    commands.BindDescriptorSet(cube_set_);
+    commands.SetRootConstants(&constants, sizeof(constants));
+    commands.Dispatch((words + 63) / 64, 1, 1);
+    // The shaders see the new cube this frame, the grid follows once it is read back.
+    commands.CopyBuffer(cube_words_, 0, context.scene.light_grid, uint64_t(cube.offset) * sizeof(uint32_t), bytes);
+    cube_readback_.Record(context.backend, cube_words_);
+    cube_pending_ = cube;
 }

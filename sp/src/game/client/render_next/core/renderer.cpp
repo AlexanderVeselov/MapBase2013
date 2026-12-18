@@ -106,6 +106,7 @@ void Renderer::ReleaseLevelTargets()
         resources->depth_texture.reset();
     }
     taa_task_.ResetHistory(backend_);
+    render_shadowmaps_task_.ResetLevel();
     backend_.image_layouts.clear();
     ray_tracing_task_.Reset();
 }

@@ -133,6 +133,12 @@ public:
         flashlight_frame_ = gpGlobals->framecount;
     }
 
+    // The loaded level's scene while RenderNext draws it, for the light editor.
+    RenderScene* EditableScene()
+    {
+        return ready_ && level_loaded_ && r_rendernext.GetBool() ? &renderer_.Scene() : nullptr;
+    }
+
     bool DrawsEntity(IClientRenderable const* renderable) const
     {
         return adapter_.DrawsEntity(renderable);
@@ -599,6 +605,11 @@ void SourceRenderNext::UpdateRenderableEntities(CClientRenderablesList const* re
 }
 
 static std::unique_ptr<SourceRenderNext> renderer;
+
+RenderScene* GetRenderNextEditableScene()
+{
+    return renderer ? renderer->EditableScene() : nullptr;
+}
 
 namespace
 {

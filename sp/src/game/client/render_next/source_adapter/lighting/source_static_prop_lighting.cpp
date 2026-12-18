@@ -124,6 +124,9 @@ struct LightingWorld
     // Entries for models not drawn by Source yet, which must not claim a cell.
     std::unordered_map<uint64_t, DynamicCacheEntry> provisional_cache;
     int num_clusters = 0;
+    bool hdr = false;
+    // Light editor changes (EditWorldLight). Static prop base lighting records the count it saw.
+    uint32_t edits = 0;
     int head_node = 0;
 };
 
@@ -783,10 +786,8 @@ float ComputeLightRadius(dworldlight_t const& light, bool hdr)
 }
 
 // The fixups Mod_LoadWorldlights applies to the lump.
-void LoadWorldLights(bool hdr)
+void FixUpWorldLight(dworldlight_t& light, bool hdr)
 {
-    g_world.lights = GetSourceWorldLights();
-    for (dworldlight_t& light : g_world.lights)
     {
         bool const no_attenuation = light.constant_attn == 0.0f && light.linear_attn == 0.0f
             && light.quadratic_attn == 0.0f;
@@ -802,6 +803,13 @@ void LoadWorldLights(bool hdr)
         if (light.radius < 1.0f)
             light.radius = ComputeLightRadius(light, hdr);
     }
+}
+
+void LoadWorldLights(bool hdr)
+{
+    g_world.lights = GetSourceWorldLights();
+    for (dworldlight_t& light : g_world.lights)
+        FixUpWorldLight(light, hdr);
 }
 
 void LoadDisplacements(uint8_t const* file_data, size_t file_size, dheader_t const& header,
@@ -1306,14 +1314,54 @@ void LoadStaticPropLightingWorld(uint8_t const* file_data, size_t file_size, dhe
             ? texdata_reflectivity[tex.texdata] : Vector(1, 1, 1);
     }
     LoadDisplacements(file_data, file_size, header, faces);
+    g_world.hdr = hdr;
     LoadWorldLights(hdr);
     g_world.loaded = true;
+}
+
+void EditWorldLight(uint32_t id, Vector const& origin, Vector const& direction, Vector const& intensity,
+    Vector const& attenuation, float stopdot, float stopdot2, float exponent)
+{
+    std::vector<dworldlight_t> const& lump = GetSourceWorldLights();
+    if (!g_world.loaded || lump.size() != g_world.lights.size())
+        return;
+    uint32_t style_zero = 0;
+    for (size_t i = 0; i < lump.size(); ++i)
+    {
+        if (lump[i].style != 0 || ++style_zero != id)
+            continue;
+        // The edited entry as the lump would hold it, then the load-time fixups.
+        dworldlight_t light = lump[i];
+        light.origin = origin;
+        light.normal = direction;
+        light.intensity = intensity;
+        light.constant_attn = attenuation.x;
+        light.linear_attn = attenuation.y;
+        light.quadratic_attn = attenuation.z;
+        light.stopdot = stopdot;
+        light.stopdot2 = stopdot2;
+        light.exponent = exponent;
+        int const leaf = PointLeaf(origin);
+        light.cluster = leaf >= 0 && leaf < int(g_world.leafs.size()) ? g_world.leafs[leaf].cluster : -1;
+        FixUpWorldLight(light, g_world.hdr);
+        g_world.lights[i] = light;
+        break;
+    }
+    g_world.dynamic_cache.clear();
+    g_world.provisional_cache.clear();
+    ++g_world.edits;
+}
+
+uint32_t WorldLightEdits()
+{
+    return g_world.edits;
 }
 
 void ComputeStaticPropBaseLighting(Vector const& lighting_origin, Vector const& mins, Vector const& maxs,
     StaticPropBaseLighting& out_base)
 {
     out_base = StaticPropBaseLighting();
+    out_base.edits = g_world.edits;
     if (!g_world.loaded || !engine || !enginetrace)
         return;
 

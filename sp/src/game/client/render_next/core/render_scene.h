@@ -97,6 +97,15 @@ struct RenderScene
     gpu::ImagePtr flashlight_depth;  // created on first use
     uint32_t flashlight_slot = 0;    // its matrix, after the CSM and local slots
     bool has_light_grid = false;
+    // Lights moved or reshaped since the load (the light editor): their depth cubes, grid cells
+    // and static prop projections are rebuilt from the edited LocalSource, one light per frame.
+    std::vector<uint32_t> edited_lights;     // LocalSource::id, waiting
+    std::vector<uint32_t> edited_light_ids;  // every light edited in this level, queued again on a lightmap reload
+    uint32_t light_cube_slot = 0;         // six shadow matrices for a depth cube, after the flashlight
+    // CPU copies of the light grid, which starts at word light_grid_base of light_grid, and of the
+    // depth records (LightmapAtlas::static_depths), which the edits rewrite. Empty without a grid.
+    std::vector<uint32_t> light_grid_cpu, light_depth_records;
+    uint32_t light_grid_base = 0, light_grid_capacity = 0;  // words; the buffer holds base + capacity
     MirroredBuffer<ShadowMatrix> shadow_matrices{gpu::BufferFlags::kShaderResource};
     MirroredBuffer<RenderInstance> instances{gpu::BufferFlags::kShaderResource, 512};
     MirroredBuffer<Material> materials{gpu::BufferFlags::kShaderResource};
@@ -171,6 +180,12 @@ struct RenderScene
         flashlight_depth.reset();
         flashlight_slot = 0;
         has_light_grid = false;
+        edited_lights.clear();
+        edited_light_ids.clear();
+        light_cube_slot = 0;
+        light_grid_cpu.clear();
+        light_depth_records.clear();
+        light_grid_base = light_grid_capacity = 0;
         instances.Reset();
         materials.Reset();
         face_lightmaps.Reset();

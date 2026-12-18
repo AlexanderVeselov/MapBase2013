@@ -297,8 +297,8 @@ void SourceRenderableEntityAdapter::UpdateRenderableEntities(RenderScene& scene,
     // group by distance fading. Never suppress the native draw for an unhandled prop.
     if (renderables && !build_cache.props.empty())
     {
-        // Static prop lighting only changes with light styles, dynamic lights or the shadow map
-        // mode; rebuild it (engine samples plus traces) only then.
+        // Static prop lighting only changes with light styles, dynamic lights, the shadow map
+        // mode or the light editor; rebuild it (engine samples plus traces) only then.
         uint64_t lighting_signature = 14695981039346656037ull;
         auto hash = [&](uint32_t value) { lighting_signature = (lighting_signature ^ value) * 1099511628211ull; };
         for (int style : build_cache.prop_light_styles)
@@ -310,6 +310,7 @@ void SourceRenderableEntityAdapter::UpdateRenderableEntities(RenderScene& scene,
         }
         hash(scene.shadowmap_textures.empty() ? 0u : 1u);
         hash(scene.local_atlas ? 1u : 0u);
+        hash(WorldLightEdits());  // the light editor
         dlight_t* active_dlights[MAX_DLIGHTS];
         bool const dynamic_lights = effects && effects->CL_GetActiveDLights(active_dlights) != 0;
 
@@ -341,7 +342,7 @@ void SourceRenderableEntityAdapter::UpdateRenderableEntities(RenderScene& scene,
                 if (visible && (range.ambient_lit || shadows)
                     && range.lighting_generation != build_cache.lighting_generation)
                 {
-                    if (!range.base_lighting.valid)
+                    if (!range.base_lighting.valid || range.base_lighting.edits != WorldLightEdits())
                         ComputeStaticPropBaseLighting(range.lighting_origin, range.bounds_min, range.bounds_max,
                             range.base_lighting);
                     range.lighting_offset = scene.ambient_cubes.Size();

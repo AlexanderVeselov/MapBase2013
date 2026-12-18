@@ -43,11 +43,20 @@ struct StaticPropBaseLighting
     bool valid = false;
     StaticPropLightingState state; // the static part, computed once as the engine does
     std::vector<int> style_lights; // PropLightcache_t::m_LightStyleWorldLights
+    uint32_t edits = 0;            // WorldLightEdits when computed
 };
 
 // Reads the world data R_LightVec needs from the BSP the world lights come from.
 void LoadStaticPropLightingWorld(uint8_t const* file_data, size_t file_size, dheader_t const& header, bool hdr);
 void ResetStaticPropLightingWorld();
+
+// The light editor changed the style-zero local light with this LocalSource::id, the id-th
+// style-zero entry of WORLDLIGHTS: models take its Source lighting from the edited light.
+// Drops the cached dynamic model lighting; static prop base lighting older than
+// WorldLightEdits must be computed again.
+void EditWorldLight(uint32_t id, Vector const& origin, Vector const& direction, Vector const& intensity,
+    Vector const& attenuation, float stopdot, float stopdot2, float exponent);
+uint32_t WorldLightEdits();
 
 void ComputeStaticPropBaseLighting(Vector const& lighting_origin, Vector const& mins, Vector const& maxs,
     StaticPropBaseLighting& out_base);

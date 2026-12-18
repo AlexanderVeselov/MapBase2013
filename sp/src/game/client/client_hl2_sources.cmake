@@ -36,6 +36,8 @@ set(CLIENT_HL2_RENDER_NEW_SOURCES
     "${SOURCE_SDK_ROOT}/game/client/render_next/tasks/postprocess/taa_task.cpp"
     "${SOURCE_SDK_ROOT}/game/client/render_next/tasks/postprocess/post_process_task.cpp"
     "${SOURCE_SDK_ROOT}/game/client/render_next/tasks/postprocess/auto_exposure_task.cpp"
+    "${SOURCE_SDK_ROOT}/game/client/render_next/editor/imgui_source_panel.cpp"
+    "${SOURCE_SDK_ROOT}/game/client/render_next/editor/light_editor.cpp"
 )
 
 set(CLIENT_HL2_REPLAY_SOURCES
