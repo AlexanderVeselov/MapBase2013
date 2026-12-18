@@ -1,6 +1,9 @@
 #pragma once
 #include "bake.h"
 
+#include <array>
+#include <memory>
+
 namespace bake
 {
 // PC VBSP disk layout, independent of the SDK ABI. All offsets are bytes.
@@ -148,6 +151,22 @@ struct Layout
 Layout BuildScene(Bsp& bsp, Scene& scene, bool external);
 MaterialLibrary LoadMaterials(Bsp const& bsp, Options const& options);
 uint32_t DecodeTexture(std::span<uint8_t const> bytes, std::vector<uint32_t>& pixels);
+// The leaf ambient lighting of the BSP's leaves (ambient.cpp): job goes to Trace, then Encode
+// returns the rtlight::Mode::Ambient payload.
+struct LeafAmbient
+{
+    LeafAmbient(Bsp const& bsp, Scene const& scene);
+    ~LeafAmbient();
+    LeafAmbient(LeafAmbient const&) = delete;
+    LeafAmbient& operator=(LeafAmbient const&) = delete;
+    AmbientJob job;
+    std::vector<uint8_t> Encode() const;
+private:
+    struct Data;
+    std::unique_ptr<Data> data;
+};
+// ColorRGBExp32 whose mantissa times two to the exponent is v.
+std::array<uint8_t, 4> EncodeColor(Vec v);
 void Export(Bsp& bsp, Layout const& layout, std::vector<Light> const& lights, std::vector<Lighting> const& result,
-    Options const& options, std::vector<uint32_t>& depths);
+    Options const& options, std::vector<uint32_t>& depths, std::vector<uint8_t> const* ambient = nullptr);
 }  // namespace bake

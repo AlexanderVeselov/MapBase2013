@@ -60,10 +60,15 @@ void EditWorldLight(uint32_t id, Vector const& origin, Vector const& direction, 
 void EditSunLight(Vector const& direction, Vector const& intensity);
 uint32_t WorldLightEdits();
 
-// The light_environment's ambient light (emit_skyambient). vrad_rt bakes it into the lightmaps, and
-// the models' leaf ambient lighting holds it as compiled, so an edit shows after a bake.
+// The light_environment's ambient light (emit_skyambient). vrad_rt bakes it into the lightmaps and
+// the models' leaf ambient lighting, so an edit shows after a bake.
 bool GetSkyAmbient(Vector& out_intensity);
 void EditSkyAmbient(Vector const& intensity);
+
+// The leaf ambient lighting vrad_rt baked with the lightmaps (LightmapAtlas::leaf_ambient) replaces
+// the BSP's for the models; an empty one brings the BSP's back. Like an edit, it makes the static
+// prop base lighting older than WorldLightEdits.
+void ApplyBakedLeafAmbient(std::vector<uint8_t> const& payload);
 
 struct dworldlight_t;
 // The WORLDLIGHTS lump with the light editor's changes, for vrad_rt to bake. False without changes,

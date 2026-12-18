@@ -362,6 +362,44 @@ with tempfile.TemporaryDirectory() as temp:
     assert abs(rgb(bounce, 12)[1] / rgb(surface_local, 12)[1] - 1) < .01
     assert rgb(bounce, 12)[0] == 0  # the spotlight stays per pixel
 
+    # Leaf ambient lighting: a node on the floor plane splits the room's empty leaf from the solid
+    # one below, which borrows the room's samples.
+    tree = bytearray(dual)
+    def append_lump(index, data, version=0):
+        struct.pack_into('<4i', tree, 8+16*index, len(tree), len(data), version, 0)
+        tree.extend(data)
+    append_lump(5, struct.pack('<3i6h2Hhh', 0, -1, -2, -64, -64, -16, 64, 64, 128, 0, 0, 0, 0))
+    leaf = lambda contents, area, z0, z1: struct.pack('<ihh6h4Hh2x', contents, 0, area,
+                                                      -64, -64, z0, 64, 64, z1, 0, 0, 0, 0, -1)
+    append_lump(10, leaf(0, 1, 0, 128) + leaf(1, 0, -16, 0), 1)
+    tree_path = root/'tree.bsp'
+    tree_path.write_bytes(tree)
+    cache = root/'tree cache'
+    subprocess.run([EXE, 'bake', tree_path, '--dir', cache, '--layout', 'ldr', '--sidecar', 'none',
+                    '--rays', '64'], check=True)
+    ambient = (cache/'tree.ambient.lmp').read_bytes()
+    payload = ambient[32:]
+    assert struct.unpack_from('<4sIIIQQ', ambient) == (b'RTLM', 2, 7, len(payload), fnv(tree), fnv(payload))
+    assert struct.unpack_from('<I', payload) == (2,)
+    (count, first), solid = struct.unpack_from('<2H', payload, 4), struct.unpack_from('<2H', payload, 8)
+    assert count >= 1 and first == 0 and solid == (0, 0)
+    assert len(payload) == 12 + 28 * count
+    samples = []
+    for o in range(12, len(payload), 28):
+        position = [lo + f / 255 * 128 for lo, f in zip((-64, -64, 0), payload[o+24:o+27])]
+        cube = [[v * 2.0 ** e for v in (r, g, b)] for r, g, b, e in struct.iter_unpack('<3Bb', payload[o:o+24])]
+        samples.append((position, cube))
+    lights = lump(direct, 15)
+    sky = next(struct.unpack_from('<3f', lights, i + 12) for i in range(0, len(lights), 88)
+               if struct.unpack_from('<i', lights, i + 40)[0] == 5)
+    right = [cube for p, cube in samples if p[0] > 4]
+    floor = [cube for p, cube in samples if p[0] < -4 and p[2] < 20]
+    assert right and floor
+    # Up from the right of the wall: only the sky ceiling, in the units of its WORLDLIGHTS intensity.
+    assert all(c[4][:2] == [0, 0] and 0 < c[4][2] <= sky[2] * 1.02 for c in right)
+    # Down near the floor left of the wall: both lamps reflected, the spot only below it.
+    assert all(c[5][1] > c[5][2] / 2 > 0 for c in floor) and max(c[5][0] for c in floor) > 0
+
     # Add a second style to the first face and an extra switched light.
     # It must not be baked into the static pass or lost from either CSM layer.
     faces = bytearray(lump(direct, 7))

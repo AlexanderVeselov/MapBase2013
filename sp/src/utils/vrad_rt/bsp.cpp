@@ -212,8 +212,14 @@ static void UpdateMap(Bsp& bsp, Layout const& layout, std::vector<Light> const& 
     std::memcpy(bsp.bytes.data(), &bsp.header, sizeof(Header));
 }
 
+std::array<uint8_t, 4> EncodeColor(Vec v)
+{
+    Color c = Encode(v);
+    return {c.r, c.g, c.b, uint8_t(c.exponent)};
+}
+
 void Export(Bsp& bsp, Layout const& layout, std::vector<Light> const& lights, std::vector<Lighting> const& result,
-    Options const& options, std::vector<uint32_t>& depths)
+    Options const& options, std::vector<uint32_t>& depths, std::vector<uint8_t> const* ambient)
 {
     if (!options.external)
         UpdateMap(bsp, layout, lights, result, options);
@@ -246,6 +252,8 @@ void Export(Bsp& bsp, Layout const& layout, std::vector<Light> const& lights, st
             depths[0] = uint32_t(bounce);
             depths[1] = uint32_t(bounce >> 32);
             writeLayer(Mode::Depth, depths);
+            if (ambient)
+                writeLayer(Mode::Ambient, *ambient);
         }
     }
     if (!options.external)

@@ -505,6 +505,10 @@ bool LoadBspLightingLumps(uint8_t const* file_data, size_t file_size, dheader_t 
     }
     atlas.requested_mode = RequestedLightmaps();
     atlas.autobake_requested = ShouldBakeShadows();
+    atlas.leaf_ambient.clear();
+    lump_t const& leaf_lump = header.lumps[LUMP_LEAFS];
+    uint32_t const leaf_count = uint32_t(leaf_lump.filelen
+        / (leaf_lump.version == 0 ? sizeof(dleaf_version_0_t) : sizeof(dleaf_t)));
     auto load = [&](rtlight::Mode mode, std::vector<ColorRGBExp32>& target)
     {
         std::string path = atlas.source_path.substr(0, atlas.source_path.rfind('.')) + rtlight::Suffix(mode, atlas.hdr);
@@ -542,7 +546,19 @@ bool LoadBspLightingLumps(uint8_t const* file_data, size_t file_size, dheader_t 
                     && g_pFullFileSystem->ReadFile(path.c_str(), "GAME", data)
                     && rtlight::LoadDepth(data.Base(), data.TellPut(), atlas.hdr, atlas.source_hash,
                         bounce.data(), bounce.size()*sizeof(ColorRGBExp32), atlas.static_depths))
+                {
+                    // A manual pair's leaf ambient lighting is optional: without it, the BSP's.
+                    auto ambient_path = atlas.source_path.substr(0, atlas.source_path.rfind('.'))
+                        + rtlight::Suffix(rtlight::Mode::Ambient, atlas.hdr);
+                    CUtlBuffer ambient(0, 0, CUtlBuffer::READ_ONLY);
+                    if (g_pFullFileSystem->Size(ambient_path.c_str(), "GAME") <= rtlight::maxAmbientBytes
+                        && g_pFullFileSystem->ReadFile(ambient_path.c_str(), "GAME", ambient)
+                        && !rtlight::LoadAmbient(ambient.Base(), ambient.TellPut(), atlas.hdr, atlas.source_hash,
+                            leaf_count, atlas.leaf_ambient))
+                        Warning("RenderNext lightmaps: invalid %s, using the BSP's leaf ambient lighting.\n",
+                            ambient_path.c_str());
                     return true;
+                }
                 bounce.clear();
                 Msg("RenderNext: manual pair without matching per-light depths, using baked local lighting.\n");
                 return true;
@@ -583,7 +599,7 @@ bool LoadBspLightingLumps(uint8_t const* file_data, size_t file_size, dheader_t 
                 return LoadOrBakeShadowLightmaps(engine->GetGameDirectory(), hash, atlas.hdr, data, file_size,
                     out_data.lighting.size() * sizeof(ColorRGBExp32), out_data.lighting.data(), no_sun.data(),
                     allow_bake, rebake ? g_rebake_rays : r_dynamic_shadows_bake_rays.GetInt(),
-                    bounce.data(), atlas.static_depths, rebake && allow_bake);
+                    bounce.data(), atlas.static_depths, leaf_count, atlas.leaf_ambient, rebake && allow_bake);
             };
             // Without a bake of the changes, the map's own lightmaps are better than none.
             if ((!loaded || r_dynamic_shadows.GetBool() || rebake) && engine
@@ -779,6 +795,7 @@ bool RefreshLightmapAtlas(LightmapAtlas& atlas, bool has_sun_pair)
     atlas.no_sun_pixels.swap(next.no_sun_pixels);
     atlas.bounce_pixels.swap(next.bounce_pixels);
     atlas.static_depths.swap(next.static_depths);
+    atlas.leaf_ambient.swap(next.leaf_ambient);
     SetRuntimeRadii(atlas);
     return true;
 }

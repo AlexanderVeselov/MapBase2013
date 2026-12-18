@@ -11,7 +11,7 @@ set(GPU_API_BUILD_SAMPLES OFF CACHE BOOL "" FORCE)
 get_filename_component(GPU "${CMAKE_CURRENT_SOURCE_DIR}/../../thirdparty/GpuApi" ABSOLUTE)
 add_subdirectory("${GPU}" gpuapi)
 
-add_executable(vrad_rt main.cpp bsp.cpp scene.cpp materials.cpp vtf.cpp lights.cpp gpu.cpp)
+add_executable(vrad_rt main.cpp bsp.cpp scene.cpp ambient.cpp materials.cpp vtf.cpp lights.cpp gpu.cpp)
 target_compile_features(vrad_rt PRIVATE cxx_std_20)
 target_compile_definitions(vrad_rt PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
 target_compile_definitions(vrad_rt PRIVATE $<$<CONFIG:Debug>:_HAS_ITERATOR_DEBUGGING=0>)

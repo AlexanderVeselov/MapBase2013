@@ -10,7 +10,8 @@
 // Shared by the x64 baker and Win32 renderer. Color layers follow LUMP_LIGHTING.
 namespace rtlight
 {
-enum class Mode : uint32_t { Full = 0, Indirect = 1, NoEnvironmentDirect = 2, NoSun = 3, BounceSky = 5, Depth = 6 };
+enum class Mode : uint32_t { Full = 0, Indirect = 1, NoEnvironmentDirect = 2, NoSun = 3, BounceSky = 5, Depth = 6,
+    Ambient = 7 };
 
 // Depth payload in uint32 words. Record zero references the matching
 // BounceSky layer. Records 1..N follow style-zero WORLDLIGHTS, including sky.
@@ -18,6 +19,13 @@ enum class Mode : uint32_t { Full = 0, Indirect = 1, NoEnvironmentDirect = 2, No
 // Six faces follow, two positive FP16 axial depths per word.
 constexpr uint32_t depthStride = 5;
 constexpr uint32_t maxDepthBytes = 100u * 1024 * 1024;
+
+// Ambient payload: VRAD's leaf ambient lighting (ComputePerLeafAmbientLighting) for the
+// style-zero lights of the baked BSP. A uint32 leaf count, then the LEAF_AMBIENT_INDEX lump
+// ({uint16 count, uint16 first} per leaf; a leaf without samples names the leaf whose samples
+// it borrows), then the LEAF_AMBIENT_LIGHTING lump (six RGBE sides, x, y, z, pad per sample).
+constexpr uint32_t ambientSampleBytes = 28;
+constexpr uint32_t maxAmbientBytes = 64u * 1024 * 1024;
 
 // Mirrors VradRuntimeRadius and VradRuntimeWeight (vrad_light.hlsli): the
 // distance within which RenderNext lights a style-zero local source per pixel.
@@ -69,6 +77,8 @@ inline char const* Suffix(Mode mode, bool hdr = false)
         return hdr ? ".indirect.hdr.lmp" : ".indirect.lmp";
     if (mode == Mode::NoSun)
         return hdr ? ".nosun.hdr.lmp" : ".nosun.lmp";
+    if (mode == Mode::Ambient)
+        return hdr ? ".ambient.hdr.lmp" : ".ambient.lmp";
     return hdr ? ".noenv.hdr.lmp" : ".noenv.lmp";
 }
 
@@ -98,7 +108,7 @@ inline bool Load(void const* file, size_t size, Mode requested, uint64_t bspHash
 {
     const uint32_t mode = uint32_t(requested) & ~0x100u;
     if (!file || !lighting || !lightingBytes || size < sizeof(Header) ||
-        size - sizeof(Header) != lightingBytes || mode == 4 || mode > uint32_t(Mode::Depth))
+        size - sizeof(Header) != lightingBytes || mode == 4 || mode > uint32_t(Mode::Ambient))
         return false;
     Header h;
     std::memcpy(&h, file, sizeof(h));
@@ -134,6 +144,31 @@ inline bool LoadDepth(void const* file, size_t size, bool hdr, uint64_t bspHash,
     }
     if (offset != data.size()) return false;
     depths.swap(data);
+    return true;
+}
+
+inline bool LoadAmbient(void const* file, size_t size, bool hdr, uint64_t bspHash, uint32_t leafCount,
+    std::vector<uint8_t>& payload)
+{
+    if (size < sizeof(Header) + 4 || size > maxAmbientBytes)
+        return false;
+    std::vector<uint8_t> data(size - sizeof(Header));
+    if (!Load(file, size, FileMode(Mode::Ambient, hdr), bspHash, data.data(), data.size()))
+        return false;
+    uint32_t leaves;
+    std::memcpy(&leaves, data.data(), 4);
+    size_t const table = 4 + size_t(leaves) * 4;
+    if (leaves != leafCount || table > data.size() || (data.size() - table) % ambientSampleBytes)
+        return false;
+    size_t const samples = (data.size() - table) / ambientSampleBytes;
+    for (uint32_t i = 0; i < leaves; ++i)
+    {
+        uint16_t entry[2];
+        std::memcpy(entry, data.data() + 4 + i * 4, 4);
+        if (entry[0] ? size_t(entry[1]) + entry[0] > samples : entry[1] >= leaves)
+            return false;
+    }
+    payload.swap(data);
     return true;
 }
 }

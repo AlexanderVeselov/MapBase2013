@@ -69,7 +69,8 @@ cbuffer g_RootConstants : register(b5)
     float skyScale;
     uint opaqueCount;
     uint maxBounces;
-    uint passMode;          // 0: direct light only, 1: indirect light only, from the cache
+    uint passMode;          // 0: direct light only, 1: indirect light only, from the cache,
+                            // 2: light depth cubes, 3: leaf ambient cube sides, 4: leaf ambient positions
     uint cacheMask;         // light cache slots - 1
     float3 skyIrradiance;   // uniform sky: irradiance of an unoccluded plane, pi times its radiance
     float cacheCell;        // light cache cell size in world units
@@ -336,12 +337,40 @@ void main(uint3 id : SV_DispatchThreadID)
         return;
     }
     SamplePoint s = samples[id.x];
+    // GenerateLeafSamplePosition (leaf_ambient_lighting.cpp): a candidate is rejected when a ray
+    // from it to a face of the leaf bounds (normal: mins, basis: maxs) starts in a solid or hits
+    // the back of a surface. VRAD traces the leaf's brushes and displacements; here every
+    // surface, whose solid brush faces and one-sided displacements show their back from inside.
+    if (passMode == 4)
+    {
+        Lighting valid = (Lighting)0;
+        valid.local.x = 1;
+        for (uint j = 0; j < 6; ++j)
+        {
+            uint axis = j % 3;
+            float3 end = s.position;
+            end[axis] = j < 3 ? s.normal[axis] : s.basis[axis];
+            float3 delta = end - s.position;
+            float length = sqrt(dot(delta, delta));
+            if (length <= 0.001) continue;
+            float t;
+            uint hit = Trace(s.position, delta / length, length, t);
+            if (hit != miss && (t <= 0.002 || dot(delta, surfaces[hit].normal) > 0))
+            {
+                valid.local.x = 0;
+                break;
+            }
+        }
+        outputLight[id.x] = valid;
+        return;
+    }
     if (s.flags & 8)
     {
         outputLight[id.x] = (Lighting)0;
         return;
     }
-    float3 p = s.position + s.normal * bias;
+    // A leaf ambient sample is a point in space, which VRAD traces from without an offset.
+    float3 p = s.position + s.normal * (passMode == 3 ? 0 : bias);
     Lighting result = (Lighting)0;
     if (passMode == 0)
     {
@@ -370,11 +399,24 @@ void main(uint3 id : SV_DispatchThreadID)
             float t;
             float2 bary;
             uint hit = Trace(origin, d, farDistance, t, bary);
+            // A leaf ambient ray (CalcRayAmbientLighting, CLightSurface) meets only the drawn
+            // faces from the front: it passes nodraw sides and the back of surfaces.
+            if (passMode == 3 && bounce == 0)
+                for (uint skip = 0; skip < 16 && hit != miss && !surfaces[hit].sky
+                    && (surfaces[hit].material == 0 || dot(surfaces[hit].normal, d) >= 0); ++skip)
+                {
+                    origin += d * (t + 0.03125);
+                    hit = Trace(origin, d, farDistance, t, bary);
+                }
             if (hit == miss) break;
             Surface surface = surfaces[hit];
             if (surface.sky)
             {
-                if (bounce > 0 && PassesSkybox(origin, d, s.flags & 4))
+                // VRAD's leaf ambient rays take the sky ambient at any sky face, the 3D skybox
+                // does not block them.
+                if (passMode == 3 && bounce == 0)
+                    result.indirect += throughput * skyIrradiance;
+                else if (bounce > 0 && PassesSkybox(origin, d, s.flags & 4))
                     result.indirect += throughput * skyIrradiance;
                 break;
             }
@@ -411,5 +453,29 @@ void main(uint3 id : SV_DispatchThreadID)
         }
     }
     result.indirect /= max(total, 0.0001);
+    // A leaf ambient cube side (ComputeAmbientFromSphericalSamples): the light reflected by the
+    // surfaces and the sky seen around the normal, then the direct light of the dim emissive
+    // surfaces the engine leaves to the cube (AddEmitSurfaceLights, IsLeafAmbientSurfaceLight:
+    // peak / 512^2 < 0.005 in WORLDLIGHTS units, 255 times smaller than these).
+    if (passMode == 3)
+    {
+        for (uint j = 0; j < lightCount; ++j)
+        {
+            Light l = lights[j];
+            if (l.type != 0 || max(l.intensity.x, max(l.intensity.y, l.intensity.z)) >= 0.005 * 262144 * 255)
+                continue;
+            float3 delta = l.origin - s.position;
+            float d2 = dot(delta, delta);
+            if (d2 <= 1.e-8 || (l.radius != 0 && d2 > l.radius * l.radius)) continue;
+            float dist = sqrt(d2);
+            float3 d = delta / dist;
+            float angle = -dot(d, l.direction);
+            float side = dot(s.normal, d);
+            if (angle <= 0.01 || side <= 0) continue;
+            float t;
+            if (Trace(s.position, d, max(0.002, dist - 0.03125), t) != miss) continue;
+            result.indirect += l.intensity * (side * angle / max(1, d2));
+        }
+    }
     outputLight[id.x] = result;
 }

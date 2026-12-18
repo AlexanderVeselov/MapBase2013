@@ -92,7 +92,8 @@ std::vector<CacheEntry> BuildLightCache(Scene const& scene, std::vector<Lighting
 }
 }  // namespace
 
-std::vector<Lighting> Trace(Scene const& scene, Options const& options, std::vector<uint32_t>& depths)
+std::vector<Lighting> Trace(Scene const& scene, Options const& options, std::vector<uint32_t>& depths,
+    AmbientJob* ambient)
 {
     using namespace gpu;
     std::unique_ptr<Api> api(Api::Create(ApiType::kD3D12));
@@ -249,10 +250,11 @@ std::vector<Lighting> Trace(Scene const& scene, Options const& options, std::vec
 
     // Pass 0 writes the direct light of every sample. Pass 1 path traces the indirect light,
     // reading the direct light of path vertices from the cache built out of pass 0.
-    auto run = [&](uint32_t pass, BufferPtr const& cache, uint32_t cacheMask, std::vector<Lighting>& out) {
+    auto run = [&](uint32_t pass, BufferPtr const& cache, uint32_t cacheMask, std::vector<Lighting>& out,
+        std::span<Sample const> input, uint32_t rays) {
         // Cached vertices cost a lookup. Russian roulette ends most paths after two or three.
-        size_t work = pass == 0 ? options.skyRays + scene.lights.size()
-            : options.rays * std::min(options.bounces, 3u) * (options.cacheCell > 0 ? 8 : scene.lights.size());
+        size_t work = pass == 0 ? options.skyRays + scene.lights.size() : pass == 4 ? 6
+            : rays * std::min(options.bounces, 3u) * (options.cacheCell > 0 ? 8 : scene.lights.size());
         auto limit = [work](size_t budget) {
             return std::clamp<size_t>(budget / std::max<size_t>(work, 1) / 64, 1, 1024) * 64;
         };
@@ -267,7 +269,7 @@ std::vector<Lighting> Trace(Scene const& scene, Options const& options, std::vec
             size_t count = std::min(batch, out.size() - first);
             auto cmd = queue.CreateCommandBuffer();
             Uploads upload{*device, *cmd};
-            auto samples = upload.Copy<Sample>(std::span(scene.samples).subspan(first, count));
+            auto samples = upload.Copy<Sample>(input.subspan(first, count));
             auto output = device->CreateBuffer(count * sizeof(Lighting), sizeof(Lighting), BufferFlags::kStorage);
             Transition(*cmd, *output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             auto bindings = pipeline->CreateDescriptorSet();
@@ -289,7 +291,7 @@ std::vector<Lighting> Trace(Scene const& scene, Options const& options, std::vec
                 uint32_t opaqueCount, maxBounces, pass, cacheMask;
                 Vec skyIrradiance;
                 float cacheCell;
-            } constants{uint32_t(count), uint32_t(scene.lights.size()), options.rays, options.skyRays,
+            } constants{uint32_t(count), uint32_t(scene.lights.size()), rays, options.skyRays,
                 scene.skyOrigin, scene.skyScale, opaqueCount, options.bounces, pass, cacheMask, skyIrradiance,
                 options.cacheCell};
             static_assert(sizeof(Constants) == 64);
@@ -299,9 +301,10 @@ std::vector<Lighting> Trace(Scene const& scene, Options const& options, std::vec
             cmd->Dispatch(uint32_t((count + 63) / 64), 1, 1);
             SubmitAndRead(*device, queue, std::move(cmd), *output, std::span(out).subspan(first, count));
             first += count;
-            done += count;
+            // The leaf ambient passes are not part of the progress RenderNext reads.
+            done += pass <= 1 ? count : 0;
             auto now = Clock::now();
-            if (now - lastReport >= std::chrono::seconds(2) || done == total)
+            if (pass <= 1 && (now - lastReport >= std::chrono::seconds(2) || done == total))
             {
                 std::fprintf(stderr, "DXR: %zu%% (%zu/%zu samples, batch %zu)\n",
                     done * 100 / total, done, total, batch);
@@ -328,7 +331,7 @@ std::vector<Lighting> Trace(Scene const& scene, Options const& options, std::vec
     };
     std::vector<CacheEntry> empty(1);
     auto none = upload(empty);
-    run(0, none, 0, result);
+    run(0, none, 0, result, scene.samples, options.rays);
     if (!indirect)
         return result;
 
@@ -341,9 +344,20 @@ std::vector<Lighting> Trace(Scene const& scene, Options const& options, std::vec
         cache = upload(entries);
     }
     std::vector<Lighting> paths(result.size());
-    run(1, cache, mask, paths);
+    run(1, cache, mask, paths, scene.samples, options.rays);
     for (size_t i = 0; i < result.size(); ++i)
         result[i].indirect = paths[i].indirect;
+    if (ambient && !ambient->candidates.empty())
+    {
+        std::vector<Lighting> valid(ambient->candidates.size());
+        run(4, cache, mask, valid, ambient->candidates, 1);
+        auto sides = ambient->select(valid);
+        ambient->sides.resize(sides.size());
+        // VRAD casts 162 rays per sample. Few samples need little time: trace four times the
+        // lightmaps' paths per side to keep the noise out of the sample selection.
+        if (!sides.empty())
+            run(3, cache, mask, ambient->sides, sides, std::min(options.rays * 4, 1024u));
+    }
     return result;
 }
 }  // namespace bake

@@ -161,7 +161,9 @@ to `ISceneRenderer`.
 ## Running
 
 The mod's `bin` needs `client.dll`, `dxcompiler.dll` and `dxil.dll`. `vrad_rt/` is needed only
-for `bakemap`. RenderNext keeps its baked lightmaps in `<mod>/rendernext/lightmaps`.
+for `bakemap`. RenderNext keeps its baked lightmaps in `<mod>/rendernext/lightmaps`. With them
+vrad_rt bakes the leaf ambient lighting the models are lit with (`ApplyBakedLeafAmbient`), which
+replaces the BSP's while those lightmaps are loaded.
 
 Main console variables:
 
@@ -240,7 +242,7 @@ holds the edited lights and sun (`GetEditedWorldLights`). vrad_rt bakes that cop
 the cache, so the edited bake is kept apart from the map's own and the map's own loads again with
 the next level load. Without a bake of the edits, a reload uses the map's own lightmaps. vrad_rt
 finds a light's `_hardfalloff` distances by its position, so a moved light with a hard falloff is
-baked without them. The leaf ambient lighting of the models stays as compiled.
+baked without them. The models' leaf ambient lighting is baked from the edits too.
 
 The sun is the `light_environment`'s direct light. Its inspector edits the pitch and yaw, color and
 brightness, a rotation gizmo in front of the camera turns it, and "Sun where the view looks" puts it
@@ -249,7 +251,7 @@ ray-traced shadows and the models' lighting (`EditSunLight`) follow the edit. Be
 maps' range the world keeps the baked sun, and the sky light and the bounce stay as baked. Without
 the sun's shadow maps (`r_dynamic_shadows 0`) only the models follow. The sun's inspector also edits
 the `light_environment`'s ambient color and brightness; it is in the lightmaps and the models' leaf
-ambient lighting, so the world shows it after "Bake lightmaps", and the models keep it as compiled.
+ambient lighting, so the world and the models show it after "Bake lightmaps".
 
 ## Limitations
 

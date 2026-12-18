@@ -119,6 +119,11 @@ struct LightingWorld
     std::vector<dworldlight_t> lights; // with the engine's load-time fixups
     std::vector<dworldlight_t> edited_lump; // the WORLDLIGHTS lump with the light editor's changes
     std::vector<AmbientSample> ambient_samples;
+    // The BSP's leaf ambient lighting while a baked one (ApplyBakedLeafAmbient) replaces it:
+    // its samples and each leaf's {first, count}.
+    bool baked_ambient = false;
+    std::vector<AmbientSample> bsp_ambient_samples;
+    std::vector<std::pair<int, int>> bsp_ambient_leafs;
     // The engine's dynamic light cache: an entry's lighting origin comes from the first model
     // drawn in its cell, so entries are only created in draw order (ClaimDynamicModelLighting).
     std::unordered_map<uint64_t, DynamicCacheEntry> dynamic_cache;
@@ -900,6 +905,30 @@ void ReadCompressedLightCube(uint8_t const* in, Vector (&cube)[6])
     }
 }
 
+constexpr size_t kAmbientSampleSize = 6 * 4 + 4;
+
+// LUMP_LEAF_AMBIENT_INDEX and LUMP_LEAF_AMBIENT_LIGHTING.
+void ReadLeafAmbientTable(uint8_t const* table, size_t table_count, uint8_t const* samples, size_t sample_count)
+{
+    g_world.ambient_samples.resize(sample_count);
+    for (size_t i = 0; i < sample_count; ++i)
+    {
+        uint8_t const* in = samples + i * kAmbientSampleSize;
+        ReadCompressedLightCube(in, g_world.ambient_samples[i].cube);
+        g_world.ambient_samples[i].x = in[24];
+        g_world.ambient_samples[i].y = in[25];
+        g_world.ambient_samples[i].z = in[26];
+    }
+    for (size_t i = 0; i < table_count; ++i)
+    {
+        uint16_t count, first;
+        std::memcpy(&count, table + i * 4, 2);
+        std::memcpy(&first, table + i * 4 + 2, 2);
+        g_world.leafs[i].ambient_count = count;
+        g_world.leafs[i].first_ambient = first;
+    }
+}
+
 // Mod_LoadLeafs: the per-leaf ambient samples dynamic models are lit with.
 void LoadLeafAmbientLighting(uint8_t const* file_data, size_t file_size, dheader_t const& header, bool hdr)
 {
@@ -952,26 +981,8 @@ void LoadLeafAmbientLighting(uint8_t const* file_data, size_t file_size, dheader
         return;
     }
 
-    size_t const sample_size = 6 * 4 + 4;
-    size_t const sample_count = samples ? size_t(samples_lump.filelen) / sample_size : 0;
-    g_world.ambient_samples.resize(sample_count);
-    for (size_t i = 0; i < sample_count; ++i)
-    {
-        uint8_t const* in = samples + i * sample_size;
-        ReadCompressedLightCube(in, g_world.ambient_samples[i].cube);
-        g_world.ambient_samples[i].x = in[24];
-        g_world.ambient_samples[i].y = in[25];
-        g_world.ambient_samples[i].z = in[26];
-    }
-    size_t const table_count = (std::min)(size_t(table_lump.filelen) / 4, leaf_count);
-    for (size_t i = 0; i < table_count; ++i)
-    {
-        uint16_t count, first;
-        std::memcpy(&count, table + i * 4, 2);
-        std::memcpy(&first, table + i * 4 + 2, 2);
-        g_world.leafs[i].ambient_count = count;
-        g_world.leafs[i].first_ambient = first;
-    }
+    ReadLeafAmbientTable(table, (std::min)(size_t(table_lump.filelen) / 4, leaf_count),
+        samples, samples ? size_t(samples_lump.filelen) / kAmbientSampleSize : 0);
 }
 
 // Mod_LeafAmbientColorAtPos
@@ -1344,6 +1355,16 @@ void EditWorldLight(uint32_t id, Vector const& origin, Vector const& direction, 
         light.stopdot = stopdot;
         light.stopdot2 = stopdot2;
         light.exponent = exponent;
+        // IsLeafAmbientSurfaceLight (leaf_ambient_lighting.cpp): a dim emissive surface is in the
+        // leaf ambient lighting, not among the lights the cache selects.
+        if (light.type == emit_surface)
+        {
+            float const peak = (std::max)({intensity.x, intensity.y, intensity.z});
+            if (light.style == 0 && peak / (512.f * 512.f) < 0.005f)
+                light.flags |= DWL_FLAGS_INAMBIENTCUBE;
+            else
+                light.flags &= ~DWL_FLAGS_INAMBIENTCUBE;
+        }
         int const leaf = PointLeaf(origin);
         light.cluster = leaf >= 0 && leaf < int(g_world.leafs.size()) ? g_world.leafs[leaf].cluster : -1;
         if (i < g_world.edited_lump.size())
@@ -1402,6 +1423,46 @@ void EditSkyAmbient(Vector const& intensity)
         if (i < g_world.edited_lump.size())
             g_world.edited_lump[i].intensity = intensity;
         break;
+    }
+    g_world.dynamic_cache.clear();
+    g_world.provisional_cache.clear();
+    ++g_world.edits;
+}
+
+void ApplyBakedLeafAmbient(std::vector<uint8_t> const& payload)
+{
+    if (!g_world.loaded || (payload.empty() && !g_world.baked_ambient))
+        return;
+    if (!g_world.baked_ambient)
+    {
+        g_world.bsp_ambient_samples = g_world.ambient_samples;
+        g_world.bsp_ambient_leafs.clear();
+        for (WorldLeaf const& leaf : g_world.leafs)
+            g_world.bsp_ambient_leafs.emplace_back(leaf.first_ambient, leaf.ambient_count);
+    }
+    uint32_t leaf_count = 0;
+    if (payload.size() >= 4)
+        std::memcpy(&leaf_count, payload.data(), 4);
+    size_t const table = 4 + size_t(leaf_count) * 4;
+    if (!payload.empty() && leaf_count == g_world.leafs.size() && table <= payload.size())
+    {
+        // rtlight::LoadAmbient checked the table against the samples.
+        ReadLeafAmbientTable(payload.data() + 4, leaf_count, payload.data() + table,
+            (payload.size() - table) / kAmbientSampleSize);
+        g_world.baked_ambient = true;
+        DevMsg("RenderNext: leaf ambient lighting from the bake, %u samples.\n",
+            unsigned(g_world.ambient_samples.size()));
+    }
+    else
+    {
+        g_world.ambient_samples = g_world.bsp_ambient_samples;
+        for (size_t i = 0; i < g_world.leafs.size() && i < g_world.bsp_ambient_leafs.size(); ++i)
+        {
+            g_world.leafs[i].first_ambient = g_world.bsp_ambient_leafs[i].first;
+            g_world.leafs[i].ambient_count = g_world.bsp_ambient_leafs[i].second;
+        }
+        g_world.baked_ambient = false;
+        DevMsg("RenderNext: leaf ambient lighting from the BSP.\n");
     }
     g_world.dynamic_cache.clear();
     g_world.provisional_cache.clear();

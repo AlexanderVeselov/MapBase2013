@@ -124,27 +124,28 @@ void RunBaker(fs::path const& game, fs::path const& input, bool hdr, unsigned ra
 struct BakeFiles
 {
     fs::path input;
-    fs::path full, no_sun, bounce, depth;
+    fs::path full, no_sun, bounce, depth, ambient;
 
     BakeFiles(fs::path const& base, bool hdr)
         : input(base.string() + ".bsp"),
           full(base.string() + rtlight::Suffix(rtlight::Mode::Full, hdr)),
           no_sun(base.string() + rtlight::Suffix(rtlight::Mode::NoSun, hdr)),
           bounce(base.string() + rtlight::Suffix(rtlight::Mode::BounceSky, hdr)),
-          depth(base.string() + rtlight::Suffix(rtlight::Mode::Depth, hdr)) {}
+          depth(base.string() + rtlight::Suffix(rtlight::Mode::Depth, hdr)),
+          ambient(base.string() + rtlight::Suffix(rtlight::Mode::Ambient, hdr)) {}
 };
 }
 
 bool LoadOrBakeShadowLightmaps(char const* game_dir, uint64_t hash, bool hdr, void const* bsp, size_t bsp_size,
     size_t bytes, void* full, void* no_sun, bool allow_bake, unsigned rays,
-    void* bounce, std::vector<uint32_t>& depths, bool rebake)
+    void* bounce, std::vector<uint32_t>& depths, uint32_t leaf_count, std::vector<uint8_t>& ambient, bool rebake)
 try
 {
     if (!game_dir || !*game_dir || !bytes)
         return false;
     fs::path game = fs::absolute(game_dir).lexically_normal();
     if (game.filename().empty()) game = game.parent_path();
-    auto cache = game / "rendernext" / "lightmaps" / "v10";
+    auto cache = game / "rendernext" / "lightmaps" / "v11";
     auto key = std::to_string(hash) + "_r" + std::to_string(rays);
     BakeFiles cached(cache / key, hdr);
     auto load = [&](fs::path const& path, rtlight::Mode mode, void* target)
@@ -159,6 +160,16 @@ try
     };
     auto loadSet = [&](BakeFiles const& files)
     {
+        std::vector<uint8_t> leaf_ambient;
+        {
+            std::ifstream in(files.ambient, std::ios::binary | std::ios::ate);
+            if (!in || in.tellg() <= 0 || in.tellg() > rtlight::maxAmbientBytes) return false;
+            std::vector<char> data(static_cast<size_t>(in.tellg()));
+            in.seekg(0);
+            if (!in.read(data.data(), data.size())
+                || !rtlight::LoadAmbient(data.data(), data.size(), hdr, hash, leaf_count, leaf_ambient))
+                return false;
+        }
         if (!load(files.no_sun, rtlight::Mode::NoSun, no_sun)) return false;
         if (!load(files.bounce, rtlight::Mode::BounceSky, bounce)) return false;
         std::ifstream in(files.depth, std::ios::binary | std::ios::ate);
@@ -170,6 +181,7 @@ try
             || !rtlight::LoadDepth(data.data(), data.size(), hdr, hash, bounce, bytes, checked)
             || !load(files.full, rtlight::Mode::Full, full)) return false;
         depths.swap(checked);
+        ambient.swap(leaf_ambient);
         return true;
     };
     if (!rebake && loadSet(cached))
@@ -195,6 +207,7 @@ try
             fs::remove(files.no_sun, ec);
             fs::remove(files.bounce, ec);
             fs::remove(files.depth, ec);
+            fs::remove(files.ambient, ec);
         }
     } cleanup{job};
     std::ofstream out(job.input, std::ios::binary);
@@ -209,7 +222,8 @@ try
         throw std::runtime_error("Invalid vrad_rt output");
     // rename replaces the files of an earlier bake with the same key.
     std::error_code ec;
-    fs::rename(job.depth, cached.depth, ec);
+    fs::rename(job.ambient, cached.ambient, ec);
+    if (!ec) fs::rename(job.depth, cached.depth, ec);
     if (!ec) fs::rename(job.bounce, cached.bounce, ec);
     if (!ec) fs::rename(job.no_sun, cached.no_sun, ec);
     if (!ec) fs::rename(job.full, cached.full, ec);

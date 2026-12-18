@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <filesystem>
+#include <functional>
 #include <span>
 #include <stdexcept>
 #include <vector>
@@ -147,7 +148,17 @@ struct Options
     unsigned bounces = 8, rays = 16, skyRays = 32;
     float cacheCell = 16;  // light cache cell for path vertices, 0 traces every light there
 };
-std::vector<Lighting> Trace(Scene const& scene, Options const& options, std::vector<uint32_t>& depths);
+// Leaf ambient lighting, traced after the lightmaps with their light cache. Candidate positions
+// (normal: leaf mins, basis: leaf maxs) come back with local.x 1 where valid; select turns that
+// into the cube sides to trace, one sample per side with the side's axis as the normal.
+struct AmbientJob
+{
+    std::vector<Sample> candidates;
+    std::function<std::vector<Sample>(std::vector<Lighting> const& valid)> select;
+    std::vector<Lighting> sides;  // indirect: the light of each side, in select's order
+};
+std::vector<Lighting> Trace(Scene const& scene, Options const& options, std::vector<uint32_t>& depths,
+    AmbientJob* ambient = nullptr);
 void RestoreFades(std::string const& entities, std::vector<Light>& lights);
 std::vector<Light> ParseLights(std::string const& entities);
 void FindSkyCamera(std::string const& entities, Scene& scene);

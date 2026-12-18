@@ -190,10 +190,17 @@ void Bake(Bsp& bsp, Options const& options, MaterialLibrary const& materials)
               << scene.lights.size() << " lights, " << scene.samples.size() << " samples, "
               << options.bounces << " diffuse bounce(s)\n";
     std::vector<uint32_t> depths;
-    auto result = Trace(scene, options, depths);
+    // The leaf ambient lighting is the light of the bounce: it needs the paths.
+    std::unique_ptr<LeafAmbient> ambient;
+    if (options.external && options.bounces && options.rays && bsp.header.lumps[Leaves].length)
+        ambient = std::make_unique<LeafAmbient>(bsp, scene);
+    auto result = Trace(scene, options, depths, ambient ? &ambient->job : nullptr);
     if (bsp.header.lumps[Brushes].length)
         Gather(bsp, layout, scene, result);
-    Export(bsp, layout, scene.lights, result, options, depths);
+    std::vector<uint8_t> leafAmbient;
+    if (ambient)
+        leafAmbient = ambient->Encode();
+    Export(bsp, layout, scene.lights, result, options, depths, ambient ? &leafAmbient : nullptr);
 }
 }  // namespace bake
 

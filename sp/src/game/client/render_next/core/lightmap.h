@@ -61,6 +61,9 @@ struct LightmapAtlas
     // offset, two positive FP16 axial depths per word.
     static constexpr uint32_t kStaticDepthRecordWords = 5;
     std::vector<uint32_t> static_depths;
+    // The leaf ambient lighting baked with these lightmaps (rtlight::Mode::Ambient payload), which
+    // models are lit with in place of the BSP's. Empty with the BSP's lightmaps.
+    std::vector<uint8_t> leaf_ambient;
     Vector world_min, world_max;
     std::vector<LocalSource> local_sources;
     uint32_t world_light_count = 0;

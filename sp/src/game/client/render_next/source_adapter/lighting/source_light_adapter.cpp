@@ -175,6 +175,7 @@ void SourceLightAdapter::LoadWorldLights(char const* level_name, RenderScene& io
 
     g_world_lights = world_lights;
     LoadStaticPropLightingWorld(file_data, file_size, header, hdr);
+    ApplyBakedLeafAmbient(io_scene.lightmap_atlas.leaf_ambient);
     for (dworldlight_t const& world_light : world_lights)
     {
         if (world_light.type != emit_skylight || world_light.normal.LengthSqr() < 1e-10f)

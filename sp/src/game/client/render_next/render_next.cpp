@@ -11,6 +11,7 @@
 #include "source_adapter/source_render_settings.h"
 #include "source_adapter/bsp/bsp_loader.h"
 #include "source_adapter/lighting/source_flashlight.h"
+#include "source_adapter/lighting/source_static_prop_lighting.h"
 #include "source_adapter/materials/source_material_manager.h"
 #include "source_adapter/materials/source_texture_manager.h"
 #include "iscenerenderer.h"
@@ -367,7 +368,10 @@ bool SourceRenderNext::RenderView(CViewSetup const& view_setup, float fog_max_de
             return false;
         RenderScene& scene = renderer_.Scene();
         if (RefreshLightmapAtlas(scene.lightmap_atlas, scene.no_sun_texture != nullptr))
+        {
+            ApplyBakedLeafAmbient(scene.lightmap_atlas.leaf_ambient);
             renderer_.ReloadLightmaps();
+        }
         bool const flashlight = gpGlobals->framecount - flashlight_frame_ <= 1;
         renderer_.SelectMainView(settings_, view_setup.origin, flashlight ? &flashlight_ : nullptr);
         if (flashlight)
