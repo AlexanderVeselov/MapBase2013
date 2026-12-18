@@ -294,7 +294,7 @@ void ApplySourceSchemeStyle()
     ImVec4* colors = style.Colors;
     colors[ImGuiCol_Text] = off_white;                                  // Label.TextColor
     colors[ImGuiCol_TextDisabled] = SchemeColor(117, 117, 117, 255);    // Label.DisabledFgColor1
-    colors[ImGuiCol_WindowBg] = SchemeColor(160, 160, 160, 128);        // Frame.BgColor
+    colors[ImGuiCol_WindowBg] = SchemeColor(160, 160, 160, 255);        // Frame.BgColor, opaque
     colors[ImGuiCol_ChildBg] = blank;
     colors[ImGuiCol_PopupBg] = SchemeColor(112, 112, 112, 240);         // Menu.BgColor over a frame, opaque
     colors[ImGuiCol_Border] = border_bright;                            // Border.Bright

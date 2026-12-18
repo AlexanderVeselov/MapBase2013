@@ -28,6 +28,7 @@
 #include <cmath>
 #include <string>
 #include <unordered_map>
+#include <utility>
 
 // The loaded level's scene when RenderNext draws it, else null (render_next.cpp).
 RenderScene* GetRenderNextEditableScene();
@@ -37,6 +38,7 @@ namespace
 constexpr char kToggleCommand[] = "rendernext_light_editor";
 constexpr float kPickRadius = 10.0f;
 constexpr float kGamma = 2.2f;
+constexpr int kSun = -2;  // selected_ for the sun, RenderScene::lights[0]
 ImU32 const kOrange = IM_COL32(255, 155, 0, 255);
 
 char const* TypeName(uint32_t type)
@@ -114,13 +116,15 @@ protected:
             pending_click_ = false;
             return;
         }
-        if (scene != scene_ || scene->lightmap_atlas.local_sources.size() != light_count_)
+        if (scene != scene_ || scene->level_serial != level_serial_)
         {
             // A new level: the indices and originals belong to the old one.
             scene_ = scene;
-            light_count_ = scene->lightmap_atlas.local_sources.size();
+            level_serial_ = scene->level_serial;
             selected_ = -1;
             originals_.clear();
+            sun_edited_ = false;
+            ambient_edited_ = false;
         }
 
         VMatrix world_to_view, view_to_projection, world_to_pixels;
@@ -151,7 +155,10 @@ protected:
         if (pending_click_ && !ImGuizmo::IsOver())
             Pick(*scene);
         pending_click_ = false;
-        DrawGizmo(*scene, world_to_view, view_to_projection);
+        if (selected_ == kSun)
+            DrawSunGizmo(*scene, world_to_view, view_to_projection);
+        else
+            DrawGizmo(*scene, world_to_view, view_to_projection);
         DrawWindow(*scene);
     }
 
@@ -289,6 +296,160 @@ private:
             local_axes_ = !local_axes_;
     }
 
+    // The sun: the light_environment's direct light. RenderNext lights the world with it per pixel
+    // (with the no-sun lightmaps and the sun's shadow maps) and Source lights the models with it.
+    static bool HasSun(RenderScene const& scene) { return scene.lights.Size() != 0; }
+
+    static Vector SunDirection(RenderScene const& scene)
+    {
+        SceneLight const& sun = scene.lights[0];
+        return Vector(sun.direction[0], sun.direction[1], sun.direction[2]);
+    }
+
+    static Vector SunIntensity(RenderScene const& scene)
+    {
+        SceneLight const& sun = scene.lights[0];
+        return Vector(sun.radiance[0], sun.radiance[1], sun.radiance[2]);
+    }
+
+    void CommitSun(RenderScene& scene, Vector direction, Vector const& intensity)
+    {
+        if (VectorNormalize(direction) < 1e-4f)
+            return;
+        SceneLight& sun = scene.lights.Data()[0];
+        if (!sun_edited_)
+        {
+            sun_original_ = sun;
+            sun_edited_ = true;
+        }
+        ApplySun(scene, direction, intensity);
+    }
+
+    static void ApplySun(RenderScene& scene, Vector const& direction, Vector const& intensity)
+    {
+        SceneLight& sun = scene.lights.Data()[0];
+        for (int i = 0; i < 3; ++i)
+        {
+            sun.direction[i] = direction[i];
+            sun.radiance[i] = intensity[i];
+        }
+        scene.lights.MarkDirtyRange(0, 1);
+        EditSunLight(direction, intensity);
+    }
+
+    void RevertAmbient()
+    {
+        if (!ambient_edited_)
+            return;
+        ambient_edited_ = false;
+        EditSkyAmbient(ambient_original_);
+    }
+
+    void RevertSun(RenderScene& scene)
+    {
+        if (!sun_edited_ || !HasSun(scene))
+            return;
+        sun_edited_ = false;
+        SceneLight const& sun = sun_original_;
+        ApplySun(scene, Vector(sun.direction[0], sun.direction[1], sun.direction[2]),
+            Vector(sun.radiance[0], sun.radiance[1], sun.radiance[2]));
+    }
+
+    // A rotation gizmo in front of the camera; the line shows where the sunlight goes.
+    void DrawSunGizmo(RenderScene& scene, VMatrix const& world_to_view, VMatrix const& view_to_projection)
+    {
+        if (!HasSun(scene))
+            return;
+        Vector forward = SunDirection(scene), right, up;
+        VectorNormalize(forward);
+        VectorVectors(forward, right, up);
+        Vector const left = -right;
+        Vector const center = eye_ + eye_forward_ * 96.0f;
+        Line3D(ImGui::GetBackgroundDrawList(), center, center + forward * 24.0f, kOrange, 2.0f);
+        float model[16] = {
+            forward.x, forward.y, forward.z, 0.0f,
+            left.x, left.y, left.z, 0.0f,
+            up.x, up.y, up.z, 0.0f,
+            center.x, center.y, center.z, 1.0f};
+        float view_matrix[16], projection[16];
+        ToRowVectorMatrix(world_to_view, view_matrix);
+        ToRowVectorMatrix(view_to_projection, projection);
+        float const snap[3] = {snap_angle_, snap_angle_, snap_angle_};
+        if (ImGuizmo::Manipulate(view_matrix, projection, ImGuizmo::ROTATE,
+                local_axes_ ? ImGuizmo::LOCAL : ImGuizmo::WORLD, model, nullptr, snap_ ? snap : nullptr))
+            CommitSun(scene, Vector(model[0], model[1], model[2]), SunIntensity(scene));
+    }
+
+    void DrawSunInspector(RenderScene& scene)
+    {
+        ImGui::SeparatorText("Sun");
+        ImGui::TextUnformatted("light_environment");
+        ImGui::Checkbox("Local (Q)", &local_axes_);
+        ImGui::SameLine();
+        ImGui::Checkbox("Snap", &snap_);
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(70);
+        ImGui::DragFloat("degrees", &snap_angle_, 0.5f, 1.0f, 90.0f, "%.0f");
+
+        Vector direction = SunDirection(scene), intensity = SunIntensity(scene);
+        bool changed = false;
+        QAngle angles;
+        VectorAngles(direction, angles);
+        float pitch_yaw[2] = {angles.x, angles.y};
+        if (ImGui::DragFloat2("Pitch, yaw", pitch_yaw, 0.5f, 0.0f, 0.0f, "%.1f"))
+        {
+            AngleVectors(QAngle(pitch_yaw[0], pitch_yaw[1], 0.0f), &direction);
+            changed = true;
+        }
+        float color[3], brightness;
+        SplitIntensity(intensity, color, brightness);
+        bool color_changed = ImGui::ColorEdit3("Color", color, ImGuiColorEditFlags_NoAlpha);
+        color_changed |= ImGui::DragFloat("Brightness", &brightness, (std::max)(brightness * 0.01f, 0.01f), 0.0f,
+            1e7f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+        if (color_changed)
+        {
+            intensity = JoinIntensity(color, brightness);
+            changed = true;
+        }
+        if (ImGui::Button("Sun where the view looks"))
+        {
+            direction = -eye_forward_;
+            changed = true;
+        }
+        ImGui::SameLine();
+        ImGui::BeginDisabled(!sun_edited_ && !ambient_edited_);
+        bool const revert = ImGui::Button("Revert");
+        ImGui::EndDisabled();
+        if (revert)
+        {
+            RevertSun(scene);
+            RevertAmbient();
+        }
+        else if (changed)
+            CommitSun(scene, direction, intensity);
+
+        // The light_environment's _ambient: the sky's light from every direction.
+        Vector ambient;
+        if (GetSkyAmbient(ambient))
+        {
+            ImGui::SeparatorText("Ambient");
+            float ambient_color[3], ambient_brightness;
+            SplitIntensity(ambient, ambient_color, ambient_brightness);
+            bool ambient_changed = ImGui::ColorEdit3("Ambient color", ambient_color, ImGuiColorEditFlags_NoAlpha);
+            ambient_changed |= ImGui::DragFloat("Ambient brightness", &ambient_brightness,
+                (std::max)(ambient_brightness * 0.01f, 0.001f), 0.0f, 1e7f, "%.3f", ImGuiSliderFlags_AlwaysClamp);
+            if (ambient_changed && !revert)
+            {
+                if (!ambient_edited_)
+                {
+                    ambient_original_ = ambient;
+                    ambient_edited_ = true;
+                }
+                EditSkyAmbient(JoinIntensity(ambient_color, ambient_brightness));
+            }
+        }
+    }
+
     void DrawGizmo(RenderScene& scene, VMatrix const& world_to_view, VMatrix const& view_to_projection)
     {
         auto& lights = Lights(scene);
@@ -398,23 +559,52 @@ private:
 
         static ConVarRef shadows("r_dynamic_shadows");
         static ConVarRef local_shadows("r_dynamic_shadows_local");
+        // Static shadows are the baked ones; the dynamic sun and local shadows draw over them.
+        ImGui::TextUnformatted("Shadows");
+        int mode = shadows.GetInt();
+        for (auto const& [label, value] : {std::pair<char const*, int>{"Static", 0}, {"Dynamic", 1},
+                 {"Ray traced", 2}})
+        {
+            ImGui::SameLine();
+            if (ImGui::RadioButton(label, mode == value))
+                shadows.SetValue(value);
+        }
+        bool local = local_shadows.GetBool();
+        ImGui::BeginDisabled(mode == 0);
+        if (ImGui::Checkbox("Per-pixel local lights", &local))
+            local_shadows.SetValue(local ? 1 : 0);
+        ImGui::EndDisabled();
+        ImGui::Separator();
         if (!shadows.GetBool() || !local_shadows.GetBool() || scene.local_bindings.Size() <= 1)
         {
-            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.61f, 0.0f, 1.0f));
             ImGui::TextWrapped("Per-pixel local lights are off (r_dynamic_shadows, r_dynamic_shadows_local): "
                 "edits show after the lightmaps are baked again.");
-            ImGui::PopStyleColor();
+        }
+        if (HasSun(scene) && scene.shadowmap_textures.empty())
+        {
+            ImGui::TextWrapped("The sun's shadow maps are off (r_dynamic_shadows): the world keeps the baked sun.");
         }
 
-        int visible = 0;
+        int visible = HasSun(scene) ? 1 : 0;
         for (auto const& light : lights)
             visible += Visible(scene, light);
-        ImGui::Text("%d lights, %d edited", visible, int(originals_.size()));
+        ImGui::Text("%d lights, %d edited", visible, int(originals_.size()) + (sun_edited_ || ambient_edited_ ? 1 : 0));
         ImGui::SetNextItemWidth(-FLT_MIN);
         ImGui::InputTextWithHint("##filter", "Filter by number or type", filter_, sizeof(filter_));
 
         if (ImGui::BeginChild("##lights", ImVec2(0, 180), ImGuiChildFlags_Borders))
         {
+            char const* sun_label = sun_edited_ || ambient_edited_ ? "Sun  (edited)##sun" : "Sun##sun";
+            if (HasSun(scene) && (!filter_[0] || Q_stristr(sun_label, filter_)))
+            {
+                bool const selected = selected_ == kSun;
+                if (selected)
+                    ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(0, 0, 0, 255));
+                if (ImGui::Selectable(sun_label, selected))
+                    selected_ = kSun;
+                if (selected)
+                    ImGui::PopStyleColor();
+            }
             for (int i = 0; i < int(lights.size()); ++i)
             {
                 LocalSource const& light = lights[i];
@@ -442,19 +632,40 @@ private:
         }
         ImGui::EndChild();
 
-        if (selected_ >= 0 && selected_ < int(lights.size()))
+        if (selected_ == kSun && HasSun(scene))
+            DrawSunInspector(scene);
+        else if (selected_ >= 0 && selected_ < int(lights.size()))
             DrawInspector(scene, selected_);
         else
             ImGui::TextWrapped("Click a light or pick one from the list.");
 
         ImGui::Separator();
-        ImGui::BeginDisabled(originals_.empty());
+        ImGui::BeginDisabled(originals_.empty() && !sun_edited_ && !ambient_edited_);
         if (ImGui::Button("Revert all"))
+        {
             for (int i = 0; i < int(lights.size()); ++i)
                 Revert(scene, i);
+            RevertSun(scene);
+            RevertAmbient();
+        }
         ImGui::EndDisabled();
         ImGui::SameLine();
-        ImGui::TextWrapped("Hold the right mouse button to look and move.");
+
+        // bakemap: vrad_rt bakes the map again, with the edited lights (GetEditedWorldLights), and the
+        // lightmaps are reloaded.
+        ImGui::SeparatorText("Lightmaps");
+        static ConVarRef bake_rays("r_dynamic_shadows_bake_rays");
+        if (bake_paths_ <= 0)
+            bake_paths_ = bake_rays.IsValid() ? bake_rays.GetInt() : 64;
+        ImGui::SetNextItemWidth(70);
+        ImGui::DragInt("paths per sample", &bake_paths_, 1.0f, 1, 1024, "%d", ImGuiSliderFlags_AlwaysClamp);
+        ImGui::SameLine();
+        if (ImGui::Button("Bake lightmaps"))
+        {
+            char command[32];
+            Q_snprintf(command, sizeof(command), "bakemap %d\n", bake_paths_);
+            engine->ClientCmd_Unrestricted(command);
+        }
         ImGui::End();
         if (!open)
             Close();
@@ -562,17 +773,21 @@ private:
 
         if (changed)
             Commit(scene, index, light);
-        ImGui::TextWrapped("Per-pixel light and its world shadows follow the edit. The far light and the bounce stay as baked.");
     }
 
     RenderScene* scene_ = nullptr;
-    size_t light_count_ = 0;
+    uint32_t level_serial_ = 0;  // RenderScene::level_serial
     int selected_ = -1;
     bool scroll_to_selected_ = false;
     bool pending_click_ = false;
     int64_t pending_select_ = -1;
     ImVec2 click_;
     std::unordered_map<uint32_t, LocalSource> originals_;
+    bool sun_edited_ = false;
+    bool ambient_edited_ = false;
+    Vector ambient_original_;
+    int bake_paths_ = 0;  // bakemap's paths per sample
+    SceneLight sun_original_;
     char filter_[64] = {};
 
     ImGuizmo::OPERATION operation_ = ImGuizmo::TRANSLATE;

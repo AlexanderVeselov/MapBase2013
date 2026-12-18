@@ -9,6 +9,7 @@
 #include "../decals/decal_geometry.h"
 #include "../../core/render_scene.h"
 #include "../../backend/gpu_scene_resources.h"
+#include "../lighting/source_static_prop_lighting.h"
 #include "../source_scene_utils.h"
 #include "bspfile.h"
 #include "gamebspfile.h"
@@ -561,12 +562,33 @@ bool LoadBspLightingLumps(uint8_t const* file_data, size_t file_size, dheader_t 
             if (rebake && !supported)
                 Warning("bakemap: vrad_rt supports one static sun, or no sun and local lights.\n");
             bool bake = (atlas.autobake_requested || rebake) && supported;
+            // The light editor's changes go to vrad_rt in a copy of the BSP with them in its
+            // WORLDLIGHTS lump. The copy's hash keys the cache, apart from the map's own bake.
+            lump_t const& lights_lump = header.lumps[atlas.hdr ? LUMP_WORLDLIGHTS_HDR : LUMP_WORLDLIGHTS];
+            std::vector<dworldlight_t> edited;
+            std::vector<uint8_t> edited_bsp;
+            uint8_t const* bake_data = file_data;
+            uint64_t bake_hash = atlas.source_hash;
+            if (lights_lump.fileofs > 0 && size_t(lights_lump.fileofs) + size_t(lights_lump.filelen) <= file_size
+                && GetEditedWorldLights(file_data + lights_lump.fileofs, size_t(lights_lump.filelen), edited))
+            {
+                edited_bsp.assign(file_data, file_data + file_size);
+                std::memcpy(edited_bsp.data() + lights_lump.fileofs, edited.data(), size_t(lights_lump.filelen));
+                bake_data = edited_bsp.data();
+                bake_hash = rtlight::Hash(bake_data, file_size);
+                Msg("RenderNext lightmaps: with the light editor's changes.\n");
+            }
+            auto load_or_bake = [&](uint8_t const* data, uint64_t hash, bool allow_bake)
+            {
+                return LoadOrBakeShadowLightmaps(engine->GetGameDirectory(), hash, atlas.hdr, data, file_size,
+                    out_data.lighting.size() * sizeof(ColorRGBExp32), out_data.lighting.data(), no_sun.data(),
+                    allow_bake, rebake ? g_rebake_rays : r_dynamic_shadows_bake_rays.GetInt(),
+                    bounce.data(), atlas.static_depths, rebake && allow_bake);
+            };
+            // Without a bake of the changes, the map's own lightmaps are better than none.
             if ((!loaded || r_dynamic_shadows.GetBool() || rebake) && engine
-                && LoadOrBakeShadowLightmaps(engine->GetGameDirectory(), atlas.source_hash, atlas.hdr,
-                    file_data, file_size, out_data.lighting.size() * sizeof(ColorRGBExp32),
-                    out_data.lighting.data(), no_sun.data(), bake,
-                    rebake ? g_rebake_rays : r_dynamic_shadows_bake_rays.GetInt(),
-                    bounce.data(), atlas.static_depths, rebake && bake))
+                && (load_or_bake(bake_data, bake_hash, bake)
+                    || (bake_data != file_data && !bake && load_or_bake(file_data, atlas.source_hash, false))))
             {
                 g_rebake_done = rebake && bake;
                 return true;

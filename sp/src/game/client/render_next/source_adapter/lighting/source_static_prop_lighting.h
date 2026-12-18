@@ -56,7 +56,19 @@ void ResetStaticPropLightingWorld();
 // WorldLightEdits must be computed again.
 void EditWorldLight(uint32_t id, Vector const& origin, Vector const& direction, Vector const& intensity,
     Vector const& attenuation, float stopdot, float stopdot2, float exponent);
+// The light editor changed the sun, RenderScene::lights[0]: models take its Source lighting from it.
+void EditSunLight(Vector const& direction, Vector const& intensity);
 uint32_t WorldLightEdits();
+
+// The light_environment's ambient light (emit_skyambient). vrad_rt bakes it into the lightmaps, and
+// the models' leaf ambient lighting holds it as compiled, so an edit shows after a bake.
+bool GetSkyAmbient(Vector& out_intensity);
+void EditSkyAmbient(Vector const& intensity);
+
+struct dworldlight_t;
+// The WORLDLIGHTS lump with the light editor's changes, for vrad_rt to bake. False without changes,
+// or when lump (the lump of the BSP about to be baked) is not the one the editor changed.
+bool GetEditedWorldLights(void const* lump, size_t lump_size, std::vector<dworldlight_t>& out);
 
 void ComputeStaticPropBaseLighting(Vector const& lighting_origin, Vector const& mins, Vector const& maxs,
     StaticPropBaseLighting& out_base);

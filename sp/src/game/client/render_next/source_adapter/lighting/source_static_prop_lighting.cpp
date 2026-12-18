@@ -117,6 +117,7 @@ struct LightingWorld
     std::vector<DispSurface> disps;
     std::vector<uint8_t> visibility;
     std::vector<dworldlight_t> lights; // with the engine's load-time fixups
+    std::vector<dworldlight_t> edited_lump; // the WORLDLIGHTS lump with the light editor's changes
     std::vector<AmbientSample> ambient_samples;
     // The engine's dynamic light cache: an entry's lighting origin comes from the first model
     // drawn in its cell, so entries are only created in draw order (ClaimDynamicModelLighting).
@@ -809,6 +810,7 @@ void FixUpWorldLight(dworldlight_t& light, bool hdr)
 void LoadWorldLights(bool hdr)
 {
     g_world.lights = GetSourceWorldLights();
+    g_world.edited_lump = g_world.lights;
     for (dworldlight_t& light : g_world.lights)
         FixUpWorldLight(light, hdr);
 }
@@ -1344,6 +1346,8 @@ void EditWorldLight(uint32_t id, Vector const& origin, Vector const& direction, 
         light.exponent = exponent;
         int const leaf = PointLeaf(origin);
         light.cluster = leaf >= 0 && leaf < int(g_world.leafs.size()) ? g_world.leafs[leaf].cluster : -1;
+        if (i < g_world.edited_lump.size())
+            g_world.edited_lump[i] = light;
         FixUpWorldLight(light, g_world.hdr);
         g_world.lights[i] = light;
         break;
@@ -1351,6 +1355,70 @@ void EditWorldLight(uint32_t id, Vector const& origin, Vector const& direction, 
     g_world.dynamic_cache.clear();
     g_world.provisional_cache.clear();
     ++g_world.edits;
+}
+
+void EditSunLight(Vector const& direction, Vector const& intensity)
+{
+    if (!g_world.loaded)
+        return;
+    // The skylight RenderScene::lights[0] comes from (SourceLightAdapter::LoadWorldLights).
+    for (size_t i = 0; i < g_world.lights.size(); ++i)
+    {
+        dworldlight_t& light = g_world.lights[i];
+        if (light.type != emit_skylight || light.normal.LengthSqr() < 1e-10f)
+            continue;
+        light.normal = direction;
+        light.intensity = intensity;
+        if (i < g_world.edited_lump.size())
+        {
+            g_world.edited_lump[i].normal = direction;
+            g_world.edited_lump[i].intensity = intensity;
+        }
+        break;
+    }
+    g_world.dynamic_cache.clear();
+    g_world.provisional_cache.clear();
+    ++g_world.edits;
+}
+
+bool GetSkyAmbient(Vector& out_intensity)
+{
+    for (dworldlight_t const& light : g_world.lights)
+        if (light.type == emit_skyambient)
+        {
+            out_intensity = light.intensity;
+            return true;
+        }
+    return false;
+}
+
+void EditSkyAmbient(Vector const& intensity)
+{
+    for (size_t i = 0; i < g_world.lights.size(); ++i)
+    {
+        if (g_world.lights[i].type != emit_skyambient)
+            continue;
+        g_world.lights[i].intensity = intensity;
+        if (i < g_world.edited_lump.size())
+            g_world.edited_lump[i].intensity = intensity;
+        break;
+    }
+    g_world.dynamic_cache.clear();
+    g_world.provisional_cache.clear();
+    ++g_world.edits;
+}
+
+bool GetEditedWorldLights(void const* lump, size_t lump_size, std::vector<dworldlight_t>& out)
+{
+    std::vector<dworldlight_t> const& source = GetSourceWorldLights();
+    size_t const bytes = source.size() * sizeof(dworldlight_t);
+    // The lump must be the one the edits were made to: another level, or the other HDR mode, is not.
+    if (!g_world.loaded || source.empty() || g_world.edited_lump.size() != source.size() || lump_size != bytes
+        || std::memcmp(lump, source.data(), bytes) != 0
+        || std::memcmp(g_world.edited_lump.data(), source.data(), bytes) == 0)
+        return false;
+    out = g_world.edited_lump;
+    return true;
 }
 
 uint32_t WorldLightEdits()

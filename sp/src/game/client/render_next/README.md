@@ -192,11 +192,14 @@ Console commands:
 
 ### Light editor
 
-The editor lists the map's style zero `light` and `light_spot` entities and shows them in the view:
+The editor lists the sun and the map's style zero `light` and `light_spot` entities, and shows the
+lights in the view:
 a dot in the light's color and the spotlight's cone. Emissive surfaces are baked completely, so the
 editor leaves them out. Its window takes the colors and the Tahoma font of the VGUI scheme
 (`SourceSchemeBase.res`).
 
+- The top of the window switches the shadows between static (baked), dynamic (cascaded) and ray
+  traced (`r_dynamic_shadows`), and the per-pixel local lights (`r_dynamic_shadows_local`).
 - Click a light, or a row of the list, to select it.
 - Drag the gizmo to move the light, or to turn a spotlight. W moves, E turns,
   Q switches between world and local axes. Snap steps the gizmo in units and degrees.
@@ -205,6 +208,8 @@ editor leaves them out. Its window takes the colors and the Tahoma font of the V
   under the crosshair, "Aim along view" points it where the camera looks.
 - Hold the right mouse button outside the window to look and move; release it to edit again.
   Escape closes the editor.
+- "Bake lightmaps" runs `bakemap` with the paths per sample set beside it. The bake includes the
+  edits (below).
 
 Edits change the per-pixel local lights, which show with `r_dynamic_shadows 1` and
 `r_dynamic_shadows_local 1`, and the lighting Source selects for models. They are lost with the
@@ -229,6 +234,22 @@ the static props' base lighting are computed again with the edited light.
 
 The part of the light beyond half its runtime radius, which vrad_rt bakes into the bounce layer,
 and its bounce light stay where the light was baked until the lightmaps are baked again.
+
+Lightmaps loaded or baked while there are edits come from a copy of the BSP whose WORLDLIGHTS lump
+holds the edited lights and sun (`GetEditedWorldLights`). vrad_rt bakes that copy, and its hash keys
+the cache, so the edited bake is kept apart from the map's own and the map's own loads again with
+the next level load. Without a bake of the edits, a reload uses the map's own lightmaps. vrad_rt
+finds a light's `_hardfalloff` distances by its position, so a moved light with a hard falloff is
+baked without them. The leaf ambient lighting of the models stays as compiled.
+
+The sun is the `light_environment`'s direct light. Its inspector edits the pitch and yaw, color and
+brightness, a rotation gizmo in front of the camera turns it, and "Sun where the view looks" puts it
+where the camera looks. The world's per-pixel sun (with the no-sun lightmaps), its cascaded or
+ray-traced shadows and the models' lighting (`EditSunLight`) follow the edit. Beyond the shadow
+maps' range the world keeps the baked sun, and the sky light and the bounce stay as baked. Without
+the sun's shadow maps (`r_dynamic_shadows 0`) only the models follow. The sun's inspector also edits
+the `light_environment`'s ambient color and brightness; it is in the lightmaps and the models' leaf
+ambient lighting, so the world shows it after "Bake lightmaps", and the models keep it as compiled.
 
 ## Limitations
 

@@ -148,8 +148,14 @@ struct RenderScene
     std::array<SkyFace, 6> sky_faces{};
     float sky_exposure = 1.0f;
 
+    // Changes with every level load (Reset), also of the same map: the light editor's edits belong
+    // to one load.
+    uint32_t level_serial = 0;
+
     void Reset()
     {
+        static uint32_t loads = 0;
+        level_serial = ++loads;
         vertices.Reset();
         indices.Reset();
         transforms.Reset();
