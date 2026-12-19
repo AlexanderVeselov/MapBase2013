@@ -262,8 +262,21 @@ void View(Bsp& bsp, Options const& options, MaterialLibrary const& materials)
     Options trace = options;
     trace.external = false;
     std::vector<uint32_t> depths;
-    ViewHook hook = [&](ViewContext const& context) { RunViewer(context, scene, options, camera); };
-    Trace(scene, trace, depths, nullptr, &hook);
+    // The leaf ambient samples, shown as spheres: this bake's, traced before the viewer opens,
+    // and those VRAD stored in the BSP.
+    std::unique_ptr<LeafAmbient> ambient;
+    if (options.bounces && options.rays && lumps[Leaves].length)
+        ambient = std::make_unique<LeafAmbient>(bsp, scene);
+    ViewHook hook = [&](ViewContext const& context) {
+        std::vector<std::vector<AmbientProbe>> probes(2);
+        if (ambient)
+            probes[0] = DecodeLeafAmbient(bsp, ambient->Encode());
+        probes[1] = BspLeafAmbient(bsp);
+        std::cout << "Leaf ambient samples: " << probes[0].size() << " traced, " << probes[1].size()
+                  << " in the BSP\n";
+        RunViewer(context, scene, options, camera, probes, {"vrad_rt", "BSP (VRAD)"});
+    };
+    Trace(scene, trace, depths, ambient ? &ambient->job : nullptr, &hook);
 }
 }  // namespace bake
 

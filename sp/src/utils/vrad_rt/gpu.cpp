@@ -453,10 +453,23 @@ std::vector<Lighting> Trace(Scene const& scene, Options const& options, std::vec
         mask = uint32_t(entries.size() - 1);
         cache = upload(entries);
     }
+    auto traceAmbient = [&] {
+        if (!ambient || ambient->candidates.empty())
+            return;
+        std::vector<Lighting> valid(ambient->candidates.size());
+        run(4, cache, mask, valid, ambient->candidates, 1);
+        auto sides = ambient->select(valid);
+        ambient->sides.resize(sides.size());
+        // VRAD casts 162 rays per sample. Few samples need little time: trace four times the
+        // lightmaps' paths per side to keep the noise out of the sample selection.
+        if (!sides.empty())
+            run(3, cache, mask, ambient->sides, sides, std::min(options.rays * 4, 1024u));
+    };
     // The viewer can gather from the whole light of the luxels: trace their paths first.
     bool const viewGather = view && indirect && options.cacheCell > 0;
     if (view && !viewGather)
     {
+        traceAmbient();
         (*view)(ViewContext{*device, queue, *tlas, *surfaces, *lights, *materials, *pixels, *cache, mask,
             opaqueCount, skyIrradiance, false, nullptr});
         return result;
@@ -472,6 +485,7 @@ std::vector<Lighting> Trace(Scene const& scene, Options const& options, std::vec
         cache = upload(BuildLightCache(scene, result, options.cacheCell));
         if (view)
         {
+            traceAmbient();
             Refiner refiner(scene, result, cache, mask, options, upload, run, sweep);
             quiet = true;
             (*view)(ViewContext{*device, queue, *tlas, *surfaces, *lights, *materials, *pixels, *cache, mask,
@@ -482,17 +496,7 @@ std::vector<Lighting> Trace(Scene const& scene, Options const& options, std::vec
         for (size_t i = 0; i < result.size(); ++i)
             result[i].indirect = paths[i].indirect;
     }
-    if (ambient && !ambient->candidates.empty())
-    {
-        std::vector<Lighting> valid(ambient->candidates.size());
-        run(4, cache, mask, valid, ambient->candidates, 1);
-        auto sides = ambient->select(valid);
-        ambient->sides.resize(sides.size());
-        // VRAD casts 162 rays per sample. Few samples need little time: trace four times the
-        // lightmaps' paths per side to keep the noise out of the sample selection.
-        if (!sides.empty())
-            run(3, cache, mask, ambient->sides, sides, std::min(options.rays * 4, 1024u));
-    }
+    traceAmbient();
     return result;
 }
 }  // namespace bake

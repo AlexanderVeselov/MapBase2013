@@ -41,5 +41,7 @@ struct ViewCamera
     float yaw = 0, pitch = 0;  // degrees, pitch up
 };
 // Opens a window and path traces the scene from a free-flying camera until it is closed.
-void RunViewer(ViewContext const& context, Scene const& scene, Options const& options, ViewCamera camera);
+// probeSets: the leaf ambient samples to show, named by probeNames.
+void RunViewer(ViewContext const& context, Scene const& scene, Options const& options, ViewCamera camera,
+    std::vector<std::vector<AmbientProbe>> const& probeSets, std::vector<char const*> const& probeNames);
 }  // namespace bake

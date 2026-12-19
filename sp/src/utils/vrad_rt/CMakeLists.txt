@@ -21,7 +21,7 @@ set(DXC "${GPU}/third_party/dxc_2022_12_16/bin/x64")
 add_custom_target(bake_assets
     COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:vrad_rt>"
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different
-        "${CMAKE_CURRENT_SOURCE_DIR}/bake.hlsl" "${CMAKE_CURRENT_SOURCE_DIR}/view.hlsl" "${CMAKE_CURRENT_SOURCE_DIR}/../../game/client/render_next/shaders/vrad_light.hlsli" "${DXC}/dxcompiler.dll" "${DXC}/dxil.dll"
+        "${CMAKE_CURRENT_SOURCE_DIR}/bake.hlsl" "${CMAKE_CURRENT_SOURCE_DIR}/view.hlsl" "${CMAKE_CURRENT_SOURCE_DIR}/probes.hlsli" "${CMAKE_CURRENT_SOURCE_DIR}/probes_vs.hlsl" "${CMAKE_CURRENT_SOURCE_DIR}/probes_ps.hlsl" "${CMAKE_CURRENT_SOURCE_DIR}/../../game/client/render_next/shaders/vrad_light.hlsli" "${DXC}/dxcompiler.dll" "${DXC}/dxil.dll"
         "$<TARGET_FILE_DIR:vrad_rt>" VERBATIM)
 add_dependencies(vrad_rt bake_assets)
 

@@ -32,8 +32,12 @@ enum LumpId
     PakFile = 40,
     StringData = 43,
     StringTable = 44,
+    LeafAmbientIndexHdr = 51,
+    LeafAmbientIndex = 52,
     HdrLightData = 53,
     HdrWorldLights = 54,
+    LeafAmbientLightingHdr = 55,
+    LeafAmbientLighting = 56,
     HdrFaces = 58
 };
 struct Lump
@@ -165,6 +169,10 @@ private:
     struct Data;
     std::unique_ptr<Data> data;
 };
+// The samples of a leaf ambient payload (rtlight::Mode::Ambient), and those VRAD stored in the
+// BSP for its current layout (LDR or HDR), at their positions in the world.
+std::vector<AmbientProbe> DecodeLeafAmbient(Bsp const& bsp, std::span<uint8_t const> payload);
+std::vector<AmbientProbe> BspLeafAmbient(Bsp const& bsp);
 // ColorRGBExp32 whose mantissa times two to the exponent is v.
 std::array<uint8_t, 4> EncodeColor(Vec v);
 void Export(Bsp& bsp, Layout const& layout, std::vector<Light> const& lights, std::vector<Lighting> const& result,

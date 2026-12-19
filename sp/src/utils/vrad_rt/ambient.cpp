@@ -399,4 +399,63 @@ std::vector<uint8_t> LeafAmbient::Encode() const
     payload.insert(payload.end(), samples.begin(), samples.end());
     return payload;
 }
+namespace
+{
+std::vector<AmbientProbe> DecodeSamples(Bsp const& bsp, std::span<uint8_t const> index,
+    std::span<uint8_t const> samples)
+{
+    auto raw = bsp.Read<uint8_t>(Leaves);
+    size_t const stride = bsp.header.lumps[Leaves].version == 0 ? 56 : 32;
+    size_t const leaves = raw.size() / stride;
+    Check(index.size() == leaves * 4 && samples.size() % rtlight::ambientSampleBytes == 0,
+        "Invalid leaf ambient lighting");
+    std::vector<AmbientProbe> probes;
+    for (size_t i = 0; i < leaves; ++i)
+    {
+        uint16_t count, first;
+        std::memcpy(&count, index.data() + i * 4, 2);
+        std::memcpy(&first, index.data() + i * 4 + 2, 2);
+        if (!count)
+            continue;
+        Check((size_t(first) + count) * rtlight::ambientSampleBytes <= samples.size(),
+            "Invalid leaf ambient lighting");
+        int16_t bounds[6];
+        std::memcpy(bounds, raw.data() + i * stride + 8, sizeof(bounds));
+        for (uint32_t k = first; k < uint32_t(first) + count; ++k)
+        {
+            uint8_t const* in = samples.data() + k * rtlight::ambientSampleBytes;
+            AmbientProbe p;
+            for (int side = 0; side < 6; ++side)
+            {
+                float scale = std::ldexp(1.f, int8_t(in[side * 4 + 3]));
+                p.cube[side] = Vec{float(in[side * 4]), float(in[side * 4 + 1]), float(in[side * 4 + 2])} * scale;
+            }
+            float f[3];
+            for (int a = 0; a < 3; ++a)
+                f[a] = bounds[a] + in[24 + a] / 255.f * float(bounds[a + 3] - bounds[a]);
+            p.position = {f[0], f[1], f[2]};
+            probes.push_back(p);
+        }
+    }
+    return probes;
+}
+}  // namespace
+
+std::vector<AmbientProbe> DecodeLeafAmbient(Bsp const& bsp, std::span<uint8_t const> payload)
+{
+    uint32_t leaves = 0;
+    Check(payload.size() >= 4, "Invalid leaf ambient lighting");
+    std::memcpy(&leaves, payload.data(), 4);
+    Check(payload.size() >= 4 + size_t(leaves) * 4, "Invalid leaf ambient lighting");
+    return DecodeSamples(bsp, payload.subspan(4, size_t(leaves) * 4), payload.subspan(4 + size_t(leaves) * 4));
+}
+
+std::vector<AmbientProbe> BspLeafAmbient(Bsp const& bsp)
+{
+    auto index = bsp.Read<uint8_t>(bsp.hdr ? LeafAmbientIndexHdr : LeafAmbientIndex);
+    auto samples = bsp.Read<uint8_t>(bsp.hdr ? LeafAmbientLightingHdr : LeafAmbientLighting);
+    if (index.empty())
+        return {};  // version 0 leaves keep a single cube each, not read here
+    return DecodeSamples(bsp, index, samples);
+}
 }  // namespace bake

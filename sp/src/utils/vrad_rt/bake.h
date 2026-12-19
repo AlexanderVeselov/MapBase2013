@@ -163,6 +163,13 @@ struct AmbientJob
     std::function<std::vector<Sample>(std::vector<Lighting> const& valid)> select;
     std::vector<Lighting> sides;  // indirect: the light of each side, in select's order
 };
+// A leaf ambient sample: a lighting cube (+x, -x, +y, -y, +z, -z) in VRAD's units, the
+// lightmaps' over 255, as the engine decodes the BSP's or the bake's leaf ambient lighting.
+struct AmbientProbe
+{
+    Vec position;
+    Vec cube[6];
+};
 // The GPU scene of a bake, handed to the viewer (view.h) in place of the path tracing pass.
 struct ViewContext;
 using ViewHook = std::function<void(ViewContext const&)>;

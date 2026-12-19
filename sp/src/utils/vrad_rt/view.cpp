@@ -74,9 +74,49 @@ struct Window
 };
 
 double scrollDelta = 0;
+
+// probes.hlsli's ProbeConstants.
+struct ProbeConstants
+{
+    Vec position;
+    float radius;
+    Vec forward;
+    float exposure;
+    Vec right;
+    uint32_t firstProbe;
+    Vec up;
+    uint32_t padding;
+};
+static_assert(sizeof(ProbeConstants) == 64);
+
+// A unit icosphere of 320 triangles, as a triangle list.
+std::vector<Vec> Icosphere()
+{
+    float const g = 1.61803399f;
+    std::vector<Vec> v = {{-1, g, 0}, {1, g, 0}, {-1, -g, 0}, {1, -g, 0}, {0, -1, g}, {0, 1, g}, {0, -1, -g},
+        {0, 1, -g}, {g, 0, -1}, {g, 0, 1}, {-g, 0, -1}, {-g, 0, 1}};
+    std::vector<Vec> tris;
+    uint32_t const faces[] = {0, 11, 5, 0, 5, 1, 0, 1, 7, 0, 7, 10, 0, 10, 11, 1, 5, 9, 5, 11, 4, 11, 10, 2, 10, 7, 6,
+        7, 1, 8, 3, 9, 4, 3, 4, 2, 3, 2, 6, 3, 6, 8, 3, 8, 9, 4, 9, 5, 2, 4, 11, 6, 2, 10, 8, 6, 7, 9, 8, 1};
+    for (uint32_t i : faces)
+        tris.push_back(Normal(v[i]));
+    for (int level = 0; level < 2; ++level)
+    {
+        std::vector<Vec> next;
+        for (size_t t = 0; t < tris.size(); t += 3)
+        {
+            Vec a = tris[t], b = tris[t + 1], c = tris[t + 2];
+            Vec ab = Normal(a + b), bc = Normal(b + c), ca = Normal(c + a);
+            next.insert(next.end(), {a, ab, ca, b, bc, ab, c, ca, bc, ab, bc, ca});
+        }
+        tris.swap(next);
+    }
+    return tris;
+}
 }  // namespace
 
-void RunViewer(ViewContext const& context, Scene const& scene, Options const& options, ViewCamera camera)
+void RunViewer(ViewContext const& context, Scene const& scene, Options const& options, ViewCamera camera,
+    std::vector<std::vector<AmbientProbe>> const& probeSets, std::vector<char const*> const& probeNames)
 {
     Device& device = context.device;
     Queue& queue = context.queue;
@@ -107,6 +147,49 @@ void RunViewer(ViewContext const& context, Scene const& scene, Options const& op
     bindings->BindBuffer(*constants, 12);
     bindings->BindImage(*accumulation, 10);
     bindings->BindImage(*output, 11);
+    auto sceneDepth = device.CreateImage(width, height, ImageFormat::kR32_Float,
+        ImageFlags::kStorage | ImageFlags::kShaderResource);
+    bindings->BindImage(*sceneDepth, 13);
+
+    // The leaf ambient samples, rasterized over the image and hidden by the first hit's distance.
+    GraphicsPipelineDesc probeDesc;
+    probeDesc.vs_filename = "probes_vs.hlsl";
+    probeDesc.ps_filename = "probes_ps.hlsl";
+    probeDesc.cull_mode = CullMode::kNone;
+    probeDesc.depth_enabled = true;
+    probeDesc.depth_func = DepthFunc::kLess;
+    probeDesc.depth_attachment_format = ImageFormat::kD32_Float;
+    probeDesc.color_attachment_formats = {swapchain->GetFormat()};
+    auto probePipeline = device.CreateGraphicsPipeline(probeDesc);
+    auto probeDepth = device.CreateImage(width, height, ImageFormat::kD32_Float, ImageFlags::kDepthStencil);
+    std::vector<AmbientProbe> allProbes;
+    std::vector<uint32_t> firstProbe;
+    for (auto const& set : probeSets)
+    {
+        firstProbe.push_back(uint32_t(allProbes.size()));
+        allProbes.insert(allProbes.end(), set.begin(), set.end());
+    }
+    if (allProbes.empty())
+        allProbes.resize(1);
+    auto icosphere = Icosphere();
+    auto upload = [&](void const* data, size_t size, size_t stride) {
+        auto buffer = device.CreateBuffer(size, stride, BufferFlags::kCpuAccess | BufferFlags::kShaderResource);
+        std::memcpy(buffer->Map(), data, size);
+        buffer->Unmap();
+        return buffer;
+    };
+    auto probeBuffer = upload(allProbes.data(), allProbes.size() * sizeof(AmbientProbe), sizeof(AmbientProbe));
+    auto sphereBuffer = upload(icosphere.data(), icosphere.size() * sizeof(Vec), sizeof(Vec));
+    auto probeConstants = device.CreateBuffer(sizeof(ProbeConstants), sizeof(ProbeConstants),
+        BufferFlags::kConstant | BufferFlags::kCpuAccess);
+    auto probeBindings = probePipeline->CreateDescriptorSet();
+    probeBindings->BindBuffer(*probeConstants, 0);
+    probeBindings->BindBuffer(*probeBuffer, 1);
+    probeBindings->BindBuffer(*sphereBuffer, 2);
+    probeBindings->BindImage(*sceneDepth, 3);
+    int probeSet = 0;  // 0: none, else the set's index plus one
+    float probeRadius = 6;
+    ImageLayout probeDepthLayout = ImageLayout::kUndefined;
 
     int mode = 0, bounces = int(options.bounces), maxSamples = 4096;
     float exposure = 0, speed = 400, fov = 90;
@@ -154,6 +237,19 @@ void RunViewer(ViewContext const& context, Scene const& scene, Options const& op
             ImGui::EndDisabled();
         }
         reset |= ImGui::Checkbox("Random samples in place of Sobol (to compare)", &whiteNoise);
+        if (!probeSets.empty())
+        {
+            ImGui::RadioButton("No leaf ambient", &probeSet, 0);
+            for (size_t i = 0; i < probeSets.size(); ++i)
+            {
+                char label[96];
+                std::snprintf(label, sizeof(label), "%s: %zu samples", probeNames[i], probeSets[i].size());
+                ImGui::SameLine();
+                ImGui::RadioButton(label, &probeSet, int(i + 1));
+            }
+            if (probeSet)
+                ImGui::SliderFloat("Sphere radius", &probeRadius, 1, 32, "%.0f units");
+        }
         reset |= ImGui::SliderFloat("Field of view", &fov, 30, 120, "%.0f deg");
         ImGui::SliderFloat("Speed", &speed, 16, 4096, "%.0f units/s", ImGuiSliderFlags_Logarithmic);
         ImGui::SliderInt("Stop at samples", &maxSamples, 1, 65536, "%d", ImGuiSliderFlags_Logarithmic);
@@ -261,7 +357,10 @@ void RunViewer(ViewContext const& context, Scene const& scene, Options const& op
 
         auto cmd = queue.CreateCommandBuffer();
         if (firstFrame)
+        {
             cmd->TransitionBarrier(accumulation, ImageLayout::kUndefined, ImageLayout::kShaderReadWrite);
+            cmd->TransitionBarrier(sceneDepth, ImageLayout::kUndefined, ImageLayout::kShaderReadWrite);
+        }
         firstFrame = false;
         if (trace || redisplay || outputLayout == ImageLayout::kUndefined)
         {
@@ -279,6 +378,26 @@ void RunViewer(ViewContext const& context, Scene const& scene, Options const& op
         cmd->TransitionBarrier(target, ImageLayout::kPresent, ImageLayout::kCopyDst);
         cmd->CopyImage(target, output);
         cmd->TransitionBarrier(target, ImageLayout::kCopyDst, ImageLayout::kRenderTarget);
+        size_t const shownProbes = probeSet ? probeSets[probeSet - 1].size() : 0;
+        if (shownProbes)
+        {
+            ProbeConstants pc{camera.origin, probeRadius, forward, exposure, side * tanHalf,
+                firstProbe[probeSet - 1], up * (tanHalf * float(height) / float(width)), 0};
+            std::memcpy(probeConstants->Map(), &pc, sizeof(pc));
+            probeConstants->Unmap();
+            cmd->TransitionBarrier(sceneDepth, ImageLayout::kShaderReadWrite, ImageLayout::kShaderRead);
+            cmd->TransitionBarrier(probeDepth, probeDepthLayout, ImageLayout::kCopyDst);
+            cmd->ClearDepthImage(probeDepth, 1);
+            cmd->TransitionBarrier(probeDepth, ImageLayout::kCopyDst, ImageLayout::kRenderTarget);
+            probeDepthLayout = ImageLayout::kRenderTarget;
+            cmd->BindPipeline(probePipeline);
+            cmd->BindDescriptorSet(probeBindings);
+            cmd->SetViewport(Viewport{0, 0, float(width), float(height), 0, 1});
+            cmd->SetScissor(Rect{0, 0, int32_t(width), int32_t(height)});
+            cmd->SetRenderTarget(target, probeDepth);
+            cmd->Draw(uint32_t(icosphere.size()), uint32_t(shownProbes));
+            cmd->TransitionBarrier(sceneDepth, ImageLayout::kShaderRead, ImageLayout::kShaderReadWrite);
+        }
         imgui->Render(*cmd);
         cmd->TransitionBarrier(target, ImageLayout::kRenderTarget, ImageLayout::kPresent);
         queue.Submit(std::move(cmd));

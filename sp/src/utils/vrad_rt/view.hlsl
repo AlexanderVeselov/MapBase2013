@@ -22,6 +22,7 @@ cbuffer ViewConstants : register(b12)
 };
 RWTexture2D<float4> accumulation : register(u10);
 RWTexture2D<float4> output : register(u11);
+RWTexture2D<float> sceneDepth : register(u13);  // the distance of the pixel center's first hit, for the spheres
 
 uint Hash(uint x)
 {
@@ -110,6 +111,14 @@ void main(uint3 id : SV_DispatchThreadID)
     if (any(id.xy >= viewSize)) return;
     bool lighting = viewMode < 4;
     float4 sum = accumulation[id.xy];
+    if (!displayOnly && frame == 0)
+    {
+        float2 ndc = (float2(id.xy) + 0.5) / float2(viewSize) * 2 - 1;
+        float3 direction = normalize(cameraForward + ndc.x * cameraRight - ndc.y * cameraUp);
+        float t;
+        float2 bary;
+        sceneDepth[id.xy] = Trace(cameraPosition, direction, farDistance, t, bary) == miss ? 1e30 : t;
+    }
     if (!displayOnly)
     {
         float3 color = Shade(id.xy, lighting);
