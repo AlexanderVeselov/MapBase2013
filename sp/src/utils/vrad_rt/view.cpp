@@ -46,8 +46,9 @@ struct RootConstants
     uint32_t opaqueCount, maxBounces, pass, cacheMask;
     Vec skyIrradiance;
     float cacheCell;
+    uint32_t sampleOffset, padding[3];
 };
-static_assert(sizeof(RootConstants) == 64);
+static_assert(sizeof(RootConstants) == 80);
 
 constexpr char const* kModes[] = {"Lit: albedo x luxel", "Luxel: direct + indirect", "Direct", "Indirect",
     "Albedo", "Surfaces as rays see them"};
@@ -110,7 +111,7 @@ void RunViewer(ViewContext const& context, Scene const& scene, Options const& op
     int mode = 0, bounces = int(options.bounces), maxSamples = 4096;
     float exposure = 0, speed = 400, fov = 90;
     bool useCache = options.cacheCell > 0 && context.cacheMask > 0;
-    bool cacheAtHit = false, cacheCells = true, gather = false;
+    bool cacheAtHit = false, cacheCells = true, gather = false, whiteNoise = false;
     uint32_t frame = 0;
     bool firstFrame = true;
     ImageLayout outputLayout = ImageLayout::kUndefined;
@@ -152,6 +153,7 @@ void RunViewer(ViewContext const& context, Scene const& scene, Options const& op
                 reset |= ImGui::Checkbox("Final gather: paths end at a cell with its whole light", &gather);
             ImGui::EndDisabled();
         }
+        reset |= ImGui::Checkbox("Random samples in place of Sobol (to compare)", &whiteNoise);
         reset |= ImGui::SliderFloat("Field of view", &fov, 30, 120, "%.0f deg");
         ImGui::SliderFloat("Speed", &speed, 16, 4096, "%.0f units/s", ImGuiSliderFlags_Logarithmic);
         ImGui::SliderInt("Stop at samples", &maxSamples, 1, 65536, "%d", ImGuiSliderFlags_Logarithmic);
@@ -254,7 +256,8 @@ void RunViewer(ViewContext const& context, Scene const& scene, Options const& op
         constants->Unmap();
         RootConstants root{width * height, uint32_t(scene.lights.size()), options.rays, options.skyRays,
             scene.skyOrigin, scene.skyScale, context.opaqueCount, uint32_t(bounces), useCache && gather ? 5u : 1u,
-            useCache ? context.cacheMask : 0, context.skyIrradiance, useCache ? options.cacheCell : 0};
+            useCache ? context.cacheMask : 0, context.skyIrradiance, useCache ? options.cacheCell : 0, 0,
+            {0, whiteNoise ? 1u : 0u, 0}};
 
         auto cmd = queue.CreateCommandBuffer();
         if (firstFrame)

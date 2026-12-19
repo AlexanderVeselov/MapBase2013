@@ -75,6 +75,10 @@ cbuffer g_RootConstants : register(b5)
     uint cacheMask;         // light cache slots - 1
     float3 skyIrradiance;   // uniform sky: irradiance of an unoccluded plane, pi times its radiance
     float cacheCell;        // light cache cell size in world units
+    uint sampleOffset;      // sweep of the samples: sample indices start at it times the ray count
+    uint seedSalt;          // --seed: other random numbers for the whole bake
+    uint whiteNoise;        // the viewer's comparison: independent random samples in place of Sobol
+    uint rootPadding;
 };
 
 struct CacheEntry
@@ -209,16 +213,75 @@ float Random(uint seed)
     return float(seed >> 8) * (1.0 / 16777216.0);
 }
 
-// Cosine-weighted hemisphere, stratified in radius and rotated per luxel.
-float3 Hemisphere(float3 n, uint i, uint count, uint seed)
+uint Mix(uint x)
 {
-    float u = (float(i) + Random(seed)) / float(count);
-    float phi = 6.28318530718 * frac(i * 0.61803398875 + Random(seed ^ 0x9e3779b9));
-    float3 x = normalize(cross(abs(n.z) < 0.99 ? float3(0,0,1) : float3(0,1,0), n));
-    return sqrt(u) * (x * cos(phi) + cross(n, x) * sin(phi)) + n * sqrt(saturate(1-u));
+    x ^= x >> 16;
+    x *= 0x7feb352d;
+    x ^= x >> 15;
+    x *= 0x846ca68b;
+    x ^= x >> 16;
+    return x;
 }
 
-Lighting Direct(float3 p, float3 normal, float3 basis, uint seed, uint skyCount, uint flags)
+// Low-discrepancy samples: the Owen-scrambled Sobol (0,2)-sequence, one pair of dimensions per
+// use (Burley 2020, "Practical Hash-based Owen Scrambling"). Every prefix is well spread and the
+// first 2^k points stratify the square, so the same samples serve N rays and a progressive sum.
+// The order is shuffled per pair, which keeps the pairs independent of each other.
+// Pairs: 0 the sky, 1 + b the direction of a path after b bounces, 40 the viewer's subpixel.
+uint OwenScramble(uint x, uint seed)
+{
+    x = reversebits(x);
+    x += seed;
+    x ^= x * 0x6c50b47cu;
+    x ^= x * 0xb82f1e52u;
+    x ^= x * 0xc7afe638u;
+    x ^= x * 0x8d22f6e6u;
+    return reversebits(x);
+}
+
+float2 Sobol2(uint index, uint scramble, uint pair)
+{
+    uint seed = Mix(scramble ^ (pair * 0x9e3779b9u));
+    if (whiteNoise)
+    {
+        uint h = Mix(Mix(index) ^ seed);
+        return float2(Random(h), Random(h ^ 0x68bc21eb));
+    }
+    index = OwenScramble(index, seed);
+    // Dimension 1 of Sobol: the direction numbers follow v ^= v >> 1.
+    uint x = reversebits(index), y = 0;
+    for (uint v = 0x80000000u, i = index; i; i >>= 1, v ^= v >> 1)
+        if (i & 1) y ^= v;
+    x = OwenScramble(x, Mix(seed ^ 0xa511e9b3));
+    y = OwenScramble(y, Mix(seed ^ 0x63d83595));
+    return float2(x >> 8, y >> 8) * (1.0 / 16777216.0);
+}
+
+// Cosine-weighted direction around n from a point of the unit square. The concentric map keeps
+// the stratification of the square.
+float3 CosineDirection(float3 n, float2 u)
+{
+    u = u * 2 - 1;
+    float r, phi;
+    if (abs(u.x) > abs(u.y))
+    {
+        r = u.x;
+        phi = 0.78539816 * (u.y / u.x);
+    }
+    else if (u.y != 0)
+    {
+        r = u.y;
+        phi = 1.57079633 - 0.78539816 * (u.x / u.y);
+    }
+    else
+        return n;
+    float2 disk = r * float2(cos(phi), sin(phi));
+    float3 x = normalize(cross(abs(n.z) < 0.99 ? float3(0,0,1) : float3(0,1,0), n));
+    return disk.x * x + disk.y * cross(n, x) + n * sqrt(saturate(1 - dot(disk, disk)));
+}
+
+// first: index of the first sky sample, scramble: the sampler's seed of the luxel or pixel.
+Lighting Direct(float3 p, float3 normal, float3 basis, uint scramble, uint skyCount, uint flags, uint first = 0)
 {
     bool shadows = (flags & 1) == 0;
     Lighting result = (Lighting)0;
@@ -230,7 +293,7 @@ Lighting Direct(float3 p, float3 normal, float3 basis, uint seed, uint skyCount,
             float visible = 0, total = 0;
             for (uint i = 0; i < skyCount; ++i)
             {
-                float3 d = Hemisphere(normal, i, skyCount, seed);
+                float3 d = CosineDirection(normal, Sobol2(first + i, scramble, 0));
                 float weight = saturate(dot(basis, d)) / max(0.0001, dot(normal, d));
                 total += weight;
                 if (!shadows || SeesSky(p, d, flags)) visible += weight;
@@ -330,7 +393,9 @@ bool CachedDirect(float3 position, float3 n, uint seed, out float3 irradiance, b
 // Each vertex adds its direct light from the cache (shadow rays to every light where the cache has
 // no samples) and continues with one cosine ray. Rays that escape to the sky bring its radiance,
 // except from the first vertex, whose sky is the explicit primary estimate.
-float3 TracePath(float3 origin, float3 d, float3 throughput, uint seed, uint flags, bool ambient)
+// index, scramble: the path's sample of the sampler, for the directions after each bounce.
+float3 TracePath(float3 origin, float3 d, float3 throughput, uint seed, uint flags, bool ambient, uint index,
+    uint scramble)
 {
     float3 indirect = 0;
     float3 reflectance = 1;
@@ -394,8 +459,7 @@ float3 TracePath(float3 origin, float3 d, float3 throughput, uint seed, uint fla
             throughput /= survive;
             reflectance /= survive;
         }
-        seed = seed * 1664525u + 1013904223u;
-        d = Hemisphere(n, 0, 1, seed);
+        d = CosineDirection(n, Sobol2(index, scramble, 2 + bounce));
         origin = b;
     }
     return indirect;
@@ -465,19 +529,22 @@ void main(uint3 id : SV_DispatchThreadID)
     Lighting result = (Lighting)0;
     if (passMode == 0)
     {
-        outputLight[id.x] = Direct(p, s.normal, s.basis, s.seed, skyRays, s.flags);
+        outputLight[id.x] = Direct(p, s.normal, s.basis, Mix(s.seed ^ seedSalt * 0x9e3779b9u), skyRays, s.flags,
+            sampleOffset * skyRays);
         return;
     }
 
     // Diffuse path tracing, cosine-weighted around the normal (TracePath).
     float total = 0;
+    uint const scramble = Mix(s.seed ^ seedSalt * 0x9e3779b9u);
     for (uint i = 0; i < bounceRays; ++i)
     {
-        uint seed = s.seed * 1664525u + i * 0x9e3779b9u;
-        float3 d = Hemisphere(s.normal, i, bounceRays, s.seed ^ 0xa53b1f37);
+        uint seed = (s.seed ^ seedSalt * 0x85ebca77u) * 1664525u + i * 0x9e3779b9u;
+        uint index = sampleOffset * bounceRays + i;
+        float3 d = CosineDirection(s.normal, Sobol2(index, scramble, 1));
         float weight = saturate(dot(s.basis, d)) / max(0.0001, dot(s.normal, d));
         total += weight;
-        result.indirect += TracePath(p, d, weight, seed, s.flags, passMode == 3);
+        result.indirect += TracePath(p, d, weight, seed, s.flags, passMode == 3, index, scramble);
     }
     result.indirect /= max(total, 0.0001);
     // A leaf ambient cube side (ComputeAmbientFromSphericalSamples): the light reflected by the

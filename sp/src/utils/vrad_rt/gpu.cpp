@@ -120,31 +120,31 @@ std::vector<CacheEntry> BuildLightCache(Scene const& scene, std::vector<Lighting
     return table;
 }
 // The viewer's cache, refined while it runs: every sweep traces the direct light and the paths of
-// all luxels again with new random numbers, a slice per call, then averages them with the earlier
-// sweeps and rebuilds the cache. The table keeps its size: the cells do not change.
+// all luxels again with the next samples of their sequences, a slice per call, then averages them
+// with the earlier sweeps and rebuilds the cache. The table keeps its size: the cells do not change.
 using RunPass = std::function<void(uint32_t, BufferPtr const&, uint32_t, std::span<Lighting>,
     std::span<Sample const>, uint32_t)>;
 class Refiner final : public CacheRefiner
 {
 public:
     Refiner(Scene const& scene, std::vector<Lighting> const& first, BufferPtr cache, uint32_t mask,
-        Options const& options, std::function<BufferPtr(std::vector<CacheEntry> const&)> upload, RunPass run)
+        Options const& options, std::function<BufferPtr(std::vector<CacheEntry> const&)> upload, RunPass run,
+        uint32_t& sweep)
         : scene_(scene), first_(first), initial_(cache), cache_(cache), mask_(mask), options_(options),
-          upload_(std::move(upload)), run_(std::move(run)), seeded_(scene.samples)
+          upload_(std::move(upload)), run_(std::move(run)), sweep_(sweep)
     {
         Reset();
     }
     bool Step(size_t budget) override
     {
         size_t count = std::min(budget, scene_.samples.size() - cursor_);
-        if (cursor_ == 0)
-            for (size_t i = 0; i < seeded_.size(); ++i)
-                seeded_[i].seed = scene_.samples[i].seed ^ (sweeps_ * 0x9e3779b9u);
-        std::span<Sample const> input = std::span<Sample const>(seeded_).subspan(cursor_, count);
+        std::span<Sample const> input = std::span<Sample const>(scene_.samples).subspan(cursor_, count);
         direct_.resize(count);
         paths_.resize(count);
+        sweep_ = sweeps_;
         run_(0, cache_, mask_, direct_, input, options_.rays);
         run_(1, cache_, mask_, paths_, input, options_.rays);
+        sweep_ = 0;
         for (size_t k = 0; k < count; ++k)
         {
             Lighting& s = sum_[cursor_ + k];
@@ -190,7 +190,7 @@ private:
     Options const& options_;
     std::function<BufferPtr(std::vector<CacheEntry> const&)> upload_;
     RunPass run_;
-    std::vector<Sample> seeded_;
+    uint32_t& sweep_;
     std::vector<Lighting> sum_, direct_, paths_;
     uint32_t sweeps_ = 1;
     size_t cursor_ = 0;
@@ -328,7 +328,7 @@ std::vector<Lighting> Trace(Scene const& scene, Options const& options, std::vec
                 record[1] = edge;
                 std::memcpy(record + 2, &scene.lights[i].fade, sizeof(Vec));
                 uint32_t count = 3 * edge * edge;
-                uint32_t constants[16] = {count, uint32_t(edges.size()), edge, i, 0,0,0,0, opaqueCount,0,2,offset};
+                uint32_t constants[20] = {count, uint32_t(edges.size()), edge, i, 0,0,0,0, opaqueCount,0,2,offset};
                 cmd->SetRootConstants(constants, sizeof(constants));
                 cmd->Dispatch((count+63)/64,1,1);
                 offset += count;
@@ -357,6 +357,7 @@ std::vector<Lighting> Trace(Scene const& scene, Options const& options, std::vec
     // Pass 0 writes the direct light of every sample. Pass 1 path traces the indirect light,
     // reading the direct light of path vertices from the cache built out of pass 0.
     bool quiet = false;  // the viewer refines its cache without progress lines
+    uint32_t sweep = 0;  // the viewer's refinement continues the samples of the luxels
     auto run = [&](uint32_t pass, BufferPtr const& cache, uint32_t cacheMask, std::span<Lighting> out,
         std::span<Sample const> input, uint32_t rays) {
         // Cached vertices cost a lookup. Russian roulette ends most paths after two or three.
@@ -398,10 +399,11 @@ std::vector<Lighting> Trace(Scene const& scene, Options const& options, std::vec
                 uint32_t opaqueCount, maxBounces, pass, cacheMask;
                 Vec skyIrradiance;
                 float cacheCell;
+                uint32_t sampleOffset, padding[3];
             } constants{uint32_t(count), uint32_t(scene.lights.size()), rays, options.skyRays,
                 scene.skyOrigin, scene.skyScale, opaqueCount, options.bounces, pass, cacheMask, skyIrradiance,
-                options.cacheCell};
-            static_assert(sizeof(Constants) == 64);
+                options.cacheCell, sweep, {options.seed, 0, 0}};
+            static_assert(sizeof(Constants) == 80);
             cmd->BindPipeline(pipeline);
             cmd->BindDescriptorSet(bindings);
             cmd->SetRootConstants(&constants, sizeof(constants));
@@ -470,7 +472,7 @@ std::vector<Lighting> Trace(Scene const& scene, Options const& options, std::vec
         cache = upload(BuildLightCache(scene, result, options.cacheCell));
         if (view)
         {
-            Refiner refiner(scene, result, cache, mask, options, upload, run);
+            Refiner refiner(scene, result, cache, mask, options, upload, run, sweep);
             quiet = true;
             (*view)(ViewContext{*device, queue, *tlas, *surfaces, *lights, *materials, *pixels, *cache, mask,
                 opaqueCount, skyIrradiance, true, &refiner});

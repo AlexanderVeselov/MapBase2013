@@ -36,8 +36,11 @@ uint Hash(uint x)
 float3 Shade(uint2 pixel, out bool lighting)
 {
     lighting = viewMode < 4;
-    uint seed = Hash(Hash(pixel.x + pixel.y * viewSize.x) ^ (frame * 0x9e3779b9u));
-    float2 jitter = float2(Random(seed ^ 0x3c6ef372), Random(seed ^ 0xa54ff53a));
+    // The sampler gives each pixel its own scrambled sequence, one sample per frame; the
+    // remaining random choices (Russian roulette, cache jitter) take a hash per frame.
+    uint scramble = Hash(pixel.x + pixel.y * viewSize.x);
+    uint seed = Hash(scramble ^ (frame * 0x9e3779b9u));
+    float2 jitter = Sobol2(frame, scramble, 40);
     float2 ndc = (float2(pixel) + jitter) / float2(viewSize) * 2 - 1;
     float3 direction = normalize(cameraForward + ndc.x * cameraRight - ndc.y * cameraUp);
     float t;
@@ -79,7 +82,7 @@ float3 Shade(uint2 pixel, out bool lighting)
     float3 light = 0;
     if (viewMode != 3)
     {
-        Lighting direct = Direct(p, n, n, seed ^ 0x510e527f, 1, 0);
+        Lighting direct = Direct(p, n, n, scramble, 1, 0, frame);
         // The cache holds the lights and the sun, as a path vertex reads them; the sky stays
         // traced. Where the cache has no cell, the light is traced, as at a path vertex.
         float3 cached;
@@ -90,9 +93,8 @@ float3 Shade(uint2 pixel, out bool lighting)
     }
     if (viewMode != 2)
     {
-        uint path = Hash(seed ^ 0x9b05688c);
-        float3 d = Hemisphere(n, 0, 1, path ^ 0xa53b1f37);
-        light += TracePath(p, d, 1, path * 1664525u, 0, false);
+        float3 d = CosineDirection(n, Sobol2(frame, scramble, 1));
+        light += TracePath(p, d, 1, Hash(seed ^ 0x9b05688c), 0, false, frame, scramble);
     }
     return (viewMode == 0 ? albedo * light : light) / 255;
 }

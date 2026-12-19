@@ -150,6 +150,7 @@ struct Options
     // Final gather: after the paths, the cache takes the luxels' whole light, and a second path
     // pass ends at the first vertex with a cell, reading all its light there.
     bool cacheFull = false;
+    unsigned seed = 0;     // other random numbers, to measure the noise of a bake
     bool view = false;     // vrad_rt view: fly through the scene the bake traces
     unsigned width = 1280, height = 720;
 };

@@ -59,6 +59,8 @@ Options Parse(int argc, char** argv)
             opts.width = Integer(value.substr(0, x), 64, 7680);
             opts.height = Integer(value.substr(x + 1), 64, 4320);
         }
+        else if (key == "--seed")
+            opts.seed = Integer(value, 0, 1u << 30);
         else if (key == "--cache-mode")
         {
             Check(value == "direct" || value == "full", "Expected --cache-mode direct or full");
@@ -273,7 +275,7 @@ try
     {
         std::cout << "vrad_rt view map.bsp [--game mod-folder] [--layout ldr|hdr] [--bounces 0..64] [--rays 1..1024] [--sky-rays 1..1024] [--cache-cell 0..256] [--size 1280x720]\n"
                   << "             Fly through the scene the bake traces, each pixel lit like a luxel there.\n"
-                  << "vrad_rt bake map.bsp [--dir folder | --out new.bsp] [--bounces 0..64] [--rays 1..1024] [--sky-rays 1..1024] [--cache-cell 0..256] [--cache-mode direct|full]\n"
+                  << "vrad_rt bake map.bsp [--dir folder | --out new.bsp] [--bounces 0..64] [--rays 1..1024] [--sky-rays 1..1024] [--cache-cell 0..256] [--cache-mode direct|full] [--seed n]\n"
                   << "             Default: external RTLM files for each existing LDR/HDR layout. --out creates a new LDR BSP.\n"
                   << "             [--game mod-folder] [--layout ldr|hdr] [--log errors.log] [--bsp-mode full|indirect|noenv] [--sidecar both|indirect|noenv|none]\n";
         return argc == 1 ? 1 : 0;
