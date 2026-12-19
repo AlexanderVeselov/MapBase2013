@@ -4,6 +4,8 @@
 #include <cmath>
 #include <cstdio>
 #include <unordered_map>
+// windef.h defines far away, which hides Lighting::far.
+#undef far
 
 namespace bake
 {
@@ -37,12 +39,14 @@ struct Uploads
 // the unbumped samples in world-space cells, one per dominant normal axis, weighted by the area
 // of each luxel in the cell. The keys and the open-addressing table must match LightCacheKey
 // and CachedDirect in bake.hlsl.
+// full: the whole irradiance of the luxels (direct, sky and reflected), for the final gather.
 struct CacheEntry
 {
     uint32_t key[2];
     Vec irradiance;
+    Vec full;
 };
-static_assert(sizeof(CacheEntry) == 20);
+static_assert(sizeof(CacheEntry) == 32);
 
 uint32_t LightCacheHash(uint32_t a, uint32_t b)
 {
@@ -55,8 +59,9 @@ uint32_t LightCacheHash(uint32_t a, uint32_t b)
 
 std::vector<CacheEntry> BuildLightCache(Scene const& scene, std::vector<Lighting> const& direct, float cell)
 {
-    struct Sum { Vec irradiance; float count = 0; };
+    struct Sum { Vec irradiance, full; float count = 0; };
     std::unordered_map<uint64_t, Sum> cells;
+    cells.reserve(scene.samples.size());
     for (size_t i = 0; i < scene.samples.size(); ++i)
     {
         auto const& s = scene.samples[i];
@@ -81,6 +86,7 @@ std::vector<CacheEntry> BuildLightCache(Scene const& scene, std::vector<Lighting
         float const area = std::max(step, 1.f) * std::max(step, 1.f);
         Lighting const& l = direct[i];
         Vec const irradiance = (l.local + l.environment - l.sky) * area;
+        Vec const full = (l.local + l.environment + l.indirect) * area;
         auto floorCell = [cell](float v) { return uint32_t(int32_t(std::floor(v / cell))); };
         for (int u = 0; u < steps; ++u)
             for (int v = 0; v < steps; ++v)
@@ -94,6 +100,7 @@ std::vector<CacheEntry> BuildLightCache(Scene const& scene, std::vector<Lighting
                 uint32_t k1 = (floorCell(q[2]) & 0xffff) | ((axis * 2 + sign) << 16) | (1u << 24);
                 auto& sum = cells[uint64_t(k1) << 32 | k0];
                 sum.irradiance = sum.irradiance + irradiance;
+                sum.full = sum.full + full;
                 sum.count += area;
             }
     }
@@ -107,11 +114,87 @@ std::vector<CacheEntry> BuildLightCache(Scene const& scene, std::vector<Lighting
         size_t slot = LightCacheHash(k0, k1) & (size - 1);
         while (table[slot].key[1])
             slot = (slot + 1) & (size - 1);
-        table[slot] = {{k0, k1}, sum.irradiance * (1.f / sum.count)};
+        table[slot] = {{k0, k1}, sum.irradiance * (1.f / sum.count), sum.full * (1.f / sum.count)};
     }
     std::fprintf(stderr, "Light cache: %zu cells of %g units in %zu slots\n", cells.size(), cell, size);
     return table;
 }
+// The viewer's cache, refined while it runs: every sweep traces the direct light and the paths of
+// all luxels again with new random numbers, a slice per call, then averages them with the earlier
+// sweeps and rebuilds the cache. The table keeps its size: the cells do not change.
+using RunPass = std::function<void(uint32_t, BufferPtr const&, uint32_t, std::span<Lighting>,
+    std::span<Sample const>, uint32_t)>;
+class Refiner final : public CacheRefiner
+{
+public:
+    Refiner(Scene const& scene, std::vector<Lighting> const& first, BufferPtr cache, uint32_t mask,
+        Options const& options, std::function<BufferPtr(std::vector<CacheEntry> const&)> upload, RunPass run)
+        : scene_(scene), first_(first), initial_(cache), cache_(cache), mask_(mask), options_(options),
+          upload_(std::move(upload)), run_(std::move(run)), seeded_(scene.samples)
+    {
+        Reset();
+    }
+    bool Step(size_t budget) override
+    {
+        size_t count = std::min(budget, scene_.samples.size() - cursor_);
+        if (cursor_ == 0)
+            for (size_t i = 0; i < seeded_.size(); ++i)
+                seeded_[i].seed = scene_.samples[i].seed ^ (sweeps_ * 0x9e3779b9u);
+        std::span<Sample const> input = std::span<Sample const>(seeded_).subspan(cursor_, count);
+        direct_.resize(count);
+        paths_.resize(count);
+        run_(0, cache_, mask_, direct_, input, options_.rays);
+        run_(1, cache_, mask_, paths_, input, options_.rays);
+        for (size_t k = 0; k < count; ++k)
+        {
+            Lighting& s = sum_[cursor_ + k];
+            Lighting const& d = direct_[k];
+            s.local = s.local + d.local;
+            s.environment = s.environment + d.environment;
+            s.sky = s.sky + d.sky;
+            s.far = s.far + d.far;
+            s.indirect = s.indirect + paths_[k].indirect;
+        }
+        cursor_ += count;
+        if (cursor_ < scene_.samples.size())
+            return false;
+        cursor_ = 0;
+        ++sweeps_;
+        std::vector<Lighting> mean(sum_.size());
+        float const k = 1.f / float(sweeps_);
+        for (size_t i = 0; i < sum_.size(); ++i)
+        {
+            Lighting const& s = sum_[i];
+            mean[i] = {s.local * k, s.environment * k, s.indirect * k, s.sky * k, s.far * k};
+        }
+        auto entries = BuildLightCache(scene_, mean, options_.cacheCell);
+        Check(entries.size() - 1 == mask_, "The refined light cache changed its cells");
+        cache_ = upload_(entries);
+        return true;
+    }
+    void Reset() override
+    {
+        sum_ = first_;
+        sweeps_ = 1;
+        cursor_ = 0;
+        cache_ = initial_;
+    }
+    gpu::Buffer& Cache() override { return *cache_; }
+    uint32_t Paths() const override { return sweeps_ * options_.rays; }
+    float Progress() const override { return float(cursor_) / float(scene_.samples.size()); }
+private:
+    Scene const& scene_;
+    std::vector<Lighting> const& first_;
+    BufferPtr initial_, cache_;
+    uint32_t mask_;
+    Options const& options_;
+    std::function<BufferPtr(std::vector<CacheEntry> const&)> upload_;
+    RunPass run_;
+    std::vector<Sample> seeded_;
+    std::vector<Lighting> sum_, direct_, paths_;
+    uint32_t sweeps_ = 1;
+    size_t cursor_ = 0;
+};
 }  // namespace
 
 std::vector<Lighting> Trace(Scene const& scene, Options const& options, std::vector<uint32_t>& depths,
@@ -265,17 +348,19 @@ std::vector<Lighting> Trace(Scene const& scene, Options const& options, std::vec
     for (auto const& l : scene.lights)
         if (l.type == Sky) skyIrradiance = skyIrradiance + l.intensity;
     bool const indirect = options.bounces && options.rays;
-    size_t const total = result.size() * (indirect && !view ? 2 : 1);
+    bool const gather = indirect && options.cacheFull && options.cacheCell > 0;
+    size_t const total = result.size() * (view || !indirect ? 1 : gather ? 3 : 2);
     size_t done = 0;
     auto lastReport = Clock::now();
     std::fprintf(stderr, "DXR: 0%% (0/%zu samples, %zu lights)\n", total, scene.lights.size());
 
     // Pass 0 writes the direct light of every sample. Pass 1 path traces the indirect light,
     // reading the direct light of path vertices from the cache built out of pass 0.
-    auto run = [&](uint32_t pass, BufferPtr const& cache, uint32_t cacheMask, std::vector<Lighting>& out,
+    bool quiet = false;  // the viewer refines its cache without progress lines
+    auto run = [&](uint32_t pass, BufferPtr const& cache, uint32_t cacheMask, std::span<Lighting> out,
         std::span<Sample const> input, uint32_t rays) {
         // Cached vertices cost a lookup. Russian roulette ends most paths after two or three.
-        size_t work = pass == 0 ? options.skyRays + scene.lights.size() : pass == 4 ? 6
+        size_t work = pass == 0 ? options.skyRays + scene.lights.size() : pass == 4 ? 6 : pass == 5 ? rays * 2
             : rays * std::min(options.bounces, 3u) * (options.cacheCell > 0 ? 8 : scene.lights.size());
         auto limit = [work](size_t budget) {
             return std::clamp<size_t>(budget / std::max<size_t>(work, 1) / 64, 1, 1024) * 64;
@@ -321,12 +406,13 @@ std::vector<Lighting> Trace(Scene const& scene, Options const& options, std::vec
             cmd->BindDescriptorSet(bindings);
             cmd->SetRootConstants(&constants, sizeof(constants));
             cmd->Dispatch(uint32_t((count + 63) / 64), 1, 1);
-            SubmitAndRead(*device, queue, std::move(cmd), *output, std::span(out).subspan(first, count));
+            SubmitAndRead(*device, queue, std::move(cmd), *output, out.subspan(first, count));
             first += count;
             // The leaf ambient passes are not part of the progress RenderNext reads.
-            done += pass <= 1 ? count : 0;
+            bool const progress = !quiet && (pass <= 1 || pass == 5);
+            done += progress ? count : 0;
             auto now = Clock::now();
-            if (pass <= 1 && (now - lastReport >= std::chrono::seconds(2) || done == total))
+            if (progress && (now - lastReport >= std::chrono::seconds(2) || done == total))
             {
                 std::fprintf(stderr, "DXR: %zu%% (%zu/%zu samples, batch %zu)\n",
                     done * 100 / total, done, total, batch);
@@ -365,16 +451,35 @@ std::vector<Lighting> Trace(Scene const& scene, Options const& options, std::vec
         mask = uint32_t(entries.size() - 1);
         cache = upload(entries);
     }
-    if (view)
+    // The viewer can gather from the whole light of the luxels: trace their paths first.
+    bool const viewGather = view && indirect && options.cacheCell > 0;
+    if (view && !viewGather)
     {
         (*view)(ViewContext{*device, queue, *tlas, *surfaces, *lights, *materials, *pixels, *cache, mask,
-            opaqueCount, skyIrradiance});
+            opaqueCount, skyIrradiance, false, nullptr});
         return result;
     }
     std::vector<Lighting> paths(result.size());
     run(1, cache, mask, paths, scene.samples, options.rays);
     for (size_t i = 0; i < result.size(); ++i)
         result[i].indirect = paths[i].indirect;
+    // Final gather: the cache now holds the whole light of the luxels, and the paths end at the
+    // first vertex that finds a cell. The direct light in the cache is unchanged.
+    if (gather || viewGather)
+    {
+        cache = upload(BuildLightCache(scene, result, options.cacheCell));
+        if (view)
+        {
+            Refiner refiner(scene, result, cache, mask, options, upload, run);
+            quiet = true;
+            (*view)(ViewContext{*device, queue, *tlas, *surfaces, *lights, *materials, *pixels, *cache, mask,
+                opaqueCount, skyIrradiance, true, &refiner});
+            return result;
+        }
+        run(5, cache, mask, paths, scene.samples, options.rays);
+        for (size_t i = 0; i < result.size(); ++i)
+            result[i].indirect = paths[i].indirect;
+    }
     if (ambient && !ambient->candidates.empty())
     {
         std::vector<Lighting> valid(ambient->candidates.size());

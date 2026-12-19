@@ -147,6 +147,9 @@ struct Options
     bool indirectFile = true, noEnvFile = true;
     unsigned bounces = 8, rays = 16, skyRays = 32;
     float cacheCell = 16;  // light cache cell for path vertices, 0 traces every light there
+    // Final gather: after the paths, the cache takes the luxels' whole light, and a second path
+    // pass ends at the first vertex with a cell, reading all its light there.
+    bool cacheFull = false;
     bool view = false;     // vrad_rt view: fly through the scene the bake traces
     unsigned width = 1280, height = 720;
 };

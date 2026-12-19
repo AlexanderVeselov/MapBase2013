@@ -70,7 +70,8 @@ cbuffer g_RootConstants : register(b5)
     uint opaqueCount;
     uint maxBounces;
     uint passMode;          // 0: direct light only, 1: indirect light only, from the cache,
-                            // 2: light depth cubes, 3: leaf ambient cube sides, 4: leaf ambient positions
+                            // 2: light depth cubes, 3: leaf ambient cube sides, 4: leaf ambient positions,
+                            // 5: indirect light, gathered from the whole light in the cache
     uint cacheMask;         // light cache slots - 1
     float3 skyIrradiance;   // uniform sky: irradiance of an unoccluded plane, pi times its radiance
     float cacheCell;        // light cache cell size in world units
@@ -79,7 +80,8 @@ cbuffer g_RootConstants : register(b5)
 struct CacheEntry
 {
     uint2 key;
-    float3 irradiance;
+    float3 irradiance;  // lights and sun
+    float3 full;        // the luxels' whole light, for the final gather (passMode 5)
 };
 StructuredBuffer<CacheEntry> lightCache : register(t8);
 
@@ -286,9 +288,9 @@ uint LightCacheHash(uint2 key)
     return h;
 }
 
-bool CachedDirect(float3 position, float3 n, uint seed, out float3 irradiance, bool jittered = true)
+bool CachedLight(float3 position, float3 n, uint seed, out CacheEntry entry, bool jittered = true)
 {
-    irradiance = 0;
+    entry = (CacheEntry)0;
     if (cacheCell <= 0) return false;
     // Jitter within the surface plane: a stochastic bilinear filter across cells. Near the edge
     // of a surface the jittered cell can be empty, then fall back to the cell of the hit itself.
@@ -305,13 +307,21 @@ bool CachedDirect(float3 position, float3 n, uint seed, out float3 irradiance, b
             CacheEntry e = lightCache[slot];
             if (all(e.key == key))
             {
-                irradiance = e.irradiance;
+                entry = e;
                 return true;
             }
             if (e.key.y == 0) break;
         }
     }
     return false;
+}
+
+bool CachedDirect(float3 position, float3 n, uint seed, out float3 irradiance, bool jittered = true)
+{
+    CacheEntry e;
+    bool found = CachedLight(position, n, seed, e, jittered);
+    irradiance = e.irradiance;
+    return found;
 }
 
 // One diffuse path from a luxel (or a leaf ambient sample, ambient) along d. All quantities are
@@ -360,6 +370,13 @@ float3 TracePath(float3 origin, float3 d, float3 throughput, uint seed, uint fla
         throughput *= albedo;
         reflectance *= albedo;
         float3 b = origin + d * t + n * bias;
+        // Final gather: the cell's whole light ends the path. Without a cell it goes on.
+        CacheEntry cached;
+        if (passMode == 5 && CachedLight(b, n, seed, cached))
+        {
+            indirect += throughput * cached.full;
+            break;
+        }
         // Never mask secondary illumination. Even a realtime sun contributes GI.
         float3 incident;
         if (!CachedDirect(b, n, seed, incident))

@@ -1,7 +1,8 @@
 // vrad_rt view: a progressive first-person path tracer over the bake's own scene. Each pixel shows
 // what a luxel would compute at the surface its camera ray hits: the direct light of Direct (pass 0)
 // and the paths of TracePath (pass 1), with the same geometry, alpha test, textures, light cache
-// and sky. The root constants carry the bake's meaning (bake.hlsl); the camera comes from b6.
+// and sky. The root constants carry the bake's meaning (bake.hlsl), passMode 1 or 5 for the paths;
+// the camera comes from b12.
 #define VRAD_VIEW
 #include "bake.hlsl"
 
@@ -17,7 +18,7 @@ cbuffer ViewConstants : register(b12)
     float pixelAngle;       // angular size of a pixel at the center of the view
     uint2 viewSize;
     uint displayOnly;       // show the accumulated samples again, with a new exposure
-    uint cacheView;         // 1: the direct light at the camera hit from the light cache, 2: unfiltered
+    uint cacheView;         // 1: the light at the camera hit from the light cache, 2: unfiltered
 };
 RWTexture2D<float4> accumulation : register(u10);
 RWTexture2D<float4> output : register(u11);
@@ -70,6 +71,11 @@ float3 Shade(uint2 pixel, out bool lighting)
     // A luxel at the hit: the same offset along the normal, one stratum of the sky estimate and
     // one cosine path per frame.
     float3 p = cameraPosition + direction * t + n * bias;
+    // With the final gather, the cache holds the luxels' whole light: show it in place of the luxel.
+    CacheEntry entry;
+    if ((cacheView & 1) && passMode == 5 && viewMode <= 1
+        && CachedLight(p, n, seed ^ 0x1f83d9ab, entry, (cacheView & 2) == 0))
+        return (viewMode == 0 ? albedo * entry.full : entry.full) / 255;
     float3 light = 0;
     if (viewMode != 3)
     {

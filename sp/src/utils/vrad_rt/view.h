@@ -21,6 +21,19 @@ struct ViewContext
     uint32_t cacheMask;
     uint32_t opaqueCount;
     Vec skyIrradiance;
+    bool fullCache;  // the cache holds the luxels' whole light too
+    struct CacheRefiner* refiner;  // null without the full cache
+};
+// Refines the light cache while the viewer runs (gpu.cpp).
+struct CacheRefiner
+{
+    virtual ~CacheRefiner() = default;
+    // Traces the next budget samples of the sweep. True when a sweep ended and Cache() changed.
+    virtual bool Step(size_t budget) = 0;
+    virtual void Reset() = 0;  // back to the cache of the start
+    virtual gpu::Buffer& Cache() = 0;
+    virtual uint32_t Paths() const = 0;  // paths per luxel in the current cache
+    virtual float Progress() const = 0;  // of the sweep in progress
 };
 struct ViewCamera
 {

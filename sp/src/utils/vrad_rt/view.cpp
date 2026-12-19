@@ -99,7 +99,10 @@ void RunViewer(ViewContext const& context, Scene const& scene, Options const& op
     bindings->BindBuffer(context.lights, 2);
     bindings->BindBuffer(context.materials, 6);
     bindings->BindBuffer(context.pixels, 7);
-    bindings->BindBuffer(context.cache, 8);
+    CacheRefiner* refiner = context.refiner;
+    bindings->BindBuffer(refiner ? refiner->Cache() : context.cache, 8);
+    int cachePaths = int(options.rays);
+    size_t refineBudget = 16384;
     bindings->BindBuffer(*constants, 12);
     bindings->BindImage(*accumulation, 10);
     bindings->BindImage(*output, 11);
@@ -107,7 +110,7 @@ void RunViewer(ViewContext const& context, Scene const& scene, Options const& op
     int mode = 0, bounces = int(options.bounces), maxSamples = 4096;
     float exposure = 0, speed = 400, fov = 90;
     bool useCache = options.cacheCell > 0 && context.cacheMask > 0;
-    bool cacheAtHit = false, cacheCells = true;
+    bool cacheAtHit = false, cacheCells = true, gather = false;
     uint32_t frame = 0;
     bool firstFrame = true;
     ImageLayout outputLayout = ImageLayout::kUndefined;
@@ -145,11 +148,32 @@ void RunViewer(ViewContext const& context, Scene const& scene, Options const& op
             reset |= ImGui::Checkbox("Light cache at the camera hit", &cacheAtHit);
             ImGui::SameLine();
             reset |= ImGui::Checkbox("Show cells", &cacheCells);
+            if (context.fullCache)
+                reset |= ImGui::Checkbox("Final gather: paths end at a cell with its whole light", &gather);
             ImGui::EndDisabled();
         }
         reset |= ImGui::SliderFloat("Field of view", &fov, 30, 120, "%.0f deg");
         ImGui::SliderFloat("Speed", &speed, 16, 4096, "%.0f units/s", ImGuiSliderFlags_Logarithmic);
         ImGui::SliderInt("Stop at samples", &maxSamples, 1, 65536, "%d", ImGuiSliderFlags_Logarithmic);
+        if (refiner)
+        {
+            ImGui::SliderInt("Cache paths per luxel", &cachePaths, int(options.rays), 4096, "%d",
+                ImGuiSliderFlags_Logarithmic);
+            bool refining = refiner->Paths() < uint32_t(cachePaths);
+            ImGui::Text("Cache: %u paths per luxel%s", refiner->Paths(), refining ? ", refining" : "");
+            if (refining)
+            {
+                ImGui::SameLine();
+                ImGui::ProgressBar(refiner->Progress(), {120, 0});
+            }
+            if (ImGui::Button("Reset cache"))
+            {
+                refiner->Reset();
+                bindings->BindBuffer(refiner->Cache(), 8);
+                reset = true;
+            }
+            ImGui::SameLine();
+        }
         reset |= ImGui::Button("Restart");
         ImGui::TextDisabled("Right mouse: look. WASD, Space/Ctrl: move. Shift: faster. Wheel: speed.");
         ImGui::End();
@@ -198,11 +222,27 @@ void RunViewer(ViewContext const& context, Scene const& scene, Options const& op
                 reset = true;
             }
         }
-        if (reset)
-            frame = 0;
-
         // One frame in flight: the constants are rewritten while the GPU is idle.
         queue.WaitIdle();
+        // Refine the cache a slice at a time, about 20 ms per frame. A finished sweep brings a new
+        // cache, which restarts the image where the cache shows.
+        if (refiner && refiner->Paths() < uint32_t(cachePaths))
+        {
+            auto start = Clock::now();
+            if (refiner->Step(refineBudget))
+            {
+                bindings->BindBuffer(refiner->Cache(), 8);
+                reset |= useCache;
+            }
+            else
+            {
+                float ms = std::chrono::duration<float, std::milli>(Clock::now() - start).count();
+                refineBudget = std::clamp<size_t>(size_t(float(refineBudget) * 20.f / std::max(ms, 1.f)),
+                    4096, 1u << 20);
+            }
+        }
+        if (reset)
+            frame = 0;
         bool const trace = frame < uint32_t(maxSamples);
         bool const redisplay = !trace && exposure != shownExposure;
         shownExposure = exposure;
@@ -213,7 +253,7 @@ void RunViewer(ViewContext const& context, Scene const& scene, Options const& op
         std::memcpy(constants->Map(), &view, sizeof(view));
         constants->Unmap();
         RootConstants root{width * height, uint32_t(scene.lights.size()), options.rays, options.skyRays,
-            scene.skyOrigin, scene.skyScale, context.opaqueCount, uint32_t(bounces), 5,
+            scene.skyOrigin, scene.skyScale, context.opaqueCount, uint32_t(bounces), useCache && gather ? 5u : 1u,
             useCache ? context.cacheMask : 0, context.skyIrradiance, useCache ? options.cacheCell : 0};
 
         auto cmd = queue.CreateCommandBuffer();
